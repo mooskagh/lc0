@@ -844,7 +844,6 @@ TEST(Lc5SearchTest, TwoFoldDrawBacksUpToRoot) {
   }
   Metrics metrics;
   Visit visit{.id = {},
-              .state = VisitState::kReady,
               .tip_node_history = origins.front().history,
               .tip_node_key = origins.front().key,
               .path = {}};

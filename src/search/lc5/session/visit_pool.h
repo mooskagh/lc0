@@ -33,15 +33,13 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <vector>
 
 #include "search/lc5/visit.h"
 
 namespace lczero::lc5 {
 
-// Fixed-capacity pool of visits. A VisitId packs the slot index with a
-// per-slot epoch, so a stale id never resolves to a reused slot.
+// Fixed-capacity pool of visits, indexed by VisitId.
 //
 // A visit has a single owner from Allocate() to Release(): only the thread
 // that owns it reads or changes it, so slots need no lock. The pool's mutex
@@ -51,14 +49,13 @@ class VisitPool {
   explicit VisitPool(size_t capacity);
   size_t capacity() const { return slots_.size(); }
 
-  // Reserves the lowest free slot and initializes its visit from `origin`.
-  // Returns nullopt when the pool is full.
-  std::optional<VisitId> Allocate(const VisitOrigin& origin);
+  // Reserves the lowest free slot. Returns nullptr when the pool is full.
+  Visit* Allocate();
 
   // The live visit `id`.
   Visit& Get(VisitId id) {
-    assert(IsLive(id));
-    return slots_[id.slot()].visit;
+    assert(id.value < slots_.size());
+    return slots_[id.value].visit;
   }
   // Resets the live visit `id` and frees its slot.
   void Release(VisitId id);
@@ -67,15 +64,8 @@ class VisitPool {
   size_t active() const { return active_.load(std::memory_order_relaxed); }
 
  private:
-  // Whether `id` is a live visit, not a released or reused one.
-  bool IsLive(VisitId id) const {
-    if (id.slot() >= slots_.size()) return false;
-    const Slot& slot = slots_[id.slot()];
-    return slot.epoch == id.epoch() && slot.visit.state != VisitState::kFree;
-  }
   // Its own cache lines: neighbouring slots usually have different owners.
   struct alignas(64) Slot {
-    uint32_t epoch = 0;
     Visit visit;
   };
 

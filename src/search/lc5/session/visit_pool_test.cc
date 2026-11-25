@@ -39,81 +39,53 @@ namespace {
 
 TEST(Lc5VisitPoolTest, ExhaustionAndOrderedReuse) {
   VisitPool empty(0);
-  EXPECT_FALSE(empty.Allocate({}));
+  EXPECT_EQ(empty.Allocate(), nullptr);
   EXPECT_EQ(empty.active(), 0u);
 
   VisitPool pool(4);
   std::array<VisitId, 4> ids;
   for (uint32_t i = 0; i < ids.size(); ++i) {
-    auto id = pool.Allocate({});
-    ASSERT_TRUE(id);
-    ids[i] = *id;
-    EXPECT_EQ(id->slot(), i);
-    EXPECT_EQ(id->epoch(), 1u);
-    EXPECT_EQ(pool.Get(*id).id.value, id->value);
+    Visit* visit = pool.Allocate();
+    ASSERT_NE(visit, nullptr);
+    ids[i] = visit->id;
+    EXPECT_EQ(visit->id.value, i);
+    EXPECT_EQ(&pool.Get(visit->id), visit);
   }
   EXPECT_EQ(pool.capacity(), 4u);
   EXPECT_EQ(pool.active(), 4u);
-  EXPECT_FALSE(pool.Allocate({}));
+  EXPECT_EQ(pool.Allocate(), nullptr);
 
   for (uint32_t i : {3u, 1u, 2u}) pool.Release(ids[i]);
   EXPECT_EQ(pool.active(), 1u);
   for (uint32_t i = 1; i < ids.size(); ++i) {
-    auto id = pool.Allocate({});
-    ASSERT_TRUE(id);
-    EXPECT_EQ(id->slot(), i);
-    EXPECT_EQ(id->epoch(), 2u);
-    ids[i] = *id;
+    Visit* visit = pool.Allocate();
+    ASSERT_NE(visit, nullptr);
+    EXPECT_EQ(visit->id.value, i);
+    ids[i] = visit->id;
   }
-  EXPECT_FALSE(pool.Allocate({}));
+  EXPECT_EQ(pool.Allocate(), nullptr);
   for (VisitId id : ids) pool.Release(id);
   EXPECT_EQ(pool.active(), 0u);
 }
 
-TEST(Lc5VisitPoolTest, ReusedSlotAdvancesEpochWithoutDisturbingLivePeers) {
-  VisitPool pool(2);
-  auto old = pool.Allocate({});
-  auto other = pool.Allocate({});
-  ASSERT_TRUE(old);
-  ASSERT_TRUE(other);
-  pool.Release(*old);
-  EXPECT_EQ(pool.Get(*other).id.value, other->value);
-  EXPECT_EQ(pool.active(), 1u);
-  auto current = pool.Allocate({});
-  ASSERT_TRUE(current);
-  EXPECT_EQ(current->slot(), old->slot());
-  EXPECT_NE(current->epoch(), old->epoch());
-  EXPECT_NE(current->value, old->value);
-  EXPECT_EQ(pool.Get(*current).id.value, current->value);
-  EXPECT_EQ(pool.Get(*other).id.value, other->value);
-  pool.Release(*current);
-  pool.Release(*other);
-  EXPECT_EQ(pool.active(), 0u);
-}
-
 TEST(Lc5VisitPoolTest, InitializesAndResetsVisit) {
-  VisitOrigin origin{.key = NodeKey{42}, .history = {}};
-  origin.history.Reset(ChessBoard::kStartposBoard, 0, 0);
   VisitPool pool(1);
-  for (uint32_t epoch = 1; epoch <= 2; ++epoch) {
-    auto id = pool.Allocate(origin);
-    ASSERT_TRUE(id);
-    EXPECT_EQ(id->epoch(), epoch);
-    auto& visit = pool.Get(*id);
-    EXPECT_EQ(visit.id.value, id->value);
-    EXPECT_EQ(visit.state, VisitState::kReady);
-    EXPECT_EQ(visit.tip_node_history.GetLength(), 1);
-    EXPECT_EQ(visit.tip_node_history.Last(), origin.history.Last());
-    EXPECT_EQ(visit.tip_node_key, origin.key);
-    EXPECT_TRUE(visit.path.empty());
-    visit.path.push_back({.key = NodeKey{7}, .move = Move{}});
-    pool.Release(*id);
-    // The slot itself is reset, not only marked free.
-    EXPECT_EQ(visit.id.value, 0u);
-    EXPECT_EQ(visit.state, VisitState::kFree);
-    EXPECT_EQ(visit.tip_node_history.GetLength(), 0);
-    EXPECT_EQ(visit.tip_node_key, NodeKey{});
-    EXPECT_TRUE(visit.path.empty());
+  for (int reuse = 0; reuse < 2; ++reuse) {
+    Visit* visit = pool.Allocate();
+    ASSERT_NE(visit, nullptr);
+    EXPECT_EQ(visit->id.value, 0u);
+    EXPECT_EQ(visit->tip_node_history.GetLength(), 0);
+    EXPECT_EQ(visit->tip_node_key, NodeKey{});
+    EXPECT_TRUE(visit->path.empty());
+    visit->tip_node_history.Reset(ChessBoard::kStartposBoard, 0, 0);
+    visit->tip_node_key = NodeKey{42};
+    visit->path.push_back({.key = NodeKey{7}, .move = Move{}});
+    pool.Release(visit->id);
+    // The slot's mutable fields are reset, while its fixed id stays intact.
+    EXPECT_EQ(visit->id.value, 0u);
+    EXPECT_EQ(visit->tip_node_history.GetLength(), 0);
+    EXPECT_EQ(visit->tip_node_key, NodeKey{});
+    EXPECT_TRUE(visit->path.empty());
     EXPECT_EQ(pool.active(), 0u);
   }
 }
@@ -125,26 +97,25 @@ TEST(Lc5VisitPoolTest, ConcurrentAllocationAndRelease) {
   for (int worker = 0; worker < 4; ++worker) {
     workers.emplace_back([&] {
       for (int iteration = 0; iteration < 2000; ++iteration) {
-        std::optional<VisitId> id;
-        while (!(id = pool.Allocate({}))) std::this_thread::yield();
-        EXPECT_FALSE(owned[id->slot()].exchange(true));
-        const Visit& visit = pool.Get(*id);
-        EXPECT_EQ(visit.id.value, id->value);
-        EXPECT_EQ(visit.state, VisitState::kReady);
+        Visit* visit = nullptr;
+        while (!(visit = pool.Allocate())) std::this_thread::yield();
+        const VisitId id = visit->id;
+        EXPECT_FALSE(owned[id.value].exchange(true));
+        EXPECT_EQ(&pool.Get(id), visit);
         EXPECT_LE(pool.active(), pool.capacity());
-        EXPECT_TRUE(owned[id->slot()].exchange(false));
-        pool.Release(*id);
+        EXPECT_TRUE(owned[id.value].exchange(false));
+        pool.Release(id);
       }
     });
   }
   for (auto& worker : workers) worker.join();
   EXPECT_EQ(pool.active(), 0u);
   for (uint32_t i = 0; i < pool.capacity(); ++i) {
-    auto id = pool.Allocate({});
-    ASSERT_TRUE(id);
-    EXPECT_EQ(id->slot(), i);
+    Visit* visit = pool.Allocate();
+    ASSERT_NE(visit, nullptr);
+    EXPECT_EQ(visit->id.value, i);
   }
-  EXPECT_FALSE(pool.Allocate({}));
+  EXPECT_EQ(pool.Allocate(), nullptr);
 }
 
 }  // namespace

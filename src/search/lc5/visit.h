@@ -36,9 +36,8 @@
 namespace lczero::lc5 {
 
 struct VisitId {
-  uint64_t value = 0;
-  uint32_t slot() const { return static_cast<uint32_t>(value); }
-  uint32_t epoch() const { return static_cast<uint32_t>(value >> 32); }
+  uint32_t value = 0;
+  bool operator==(const VisitId&) const = default;
 };
 
 struct PathStep {
@@ -52,19 +51,12 @@ struct VisitOrigin {
   PositionHistory history;
 };
 
-enum class VisitState : uint8_t {
-  kFree,
-  kReady,
-  kWaitingForMaterialization,
-};
-
 struct Visit {
-  VisitId id;
-  VisitState state = VisitState::kFree;
-  PositionHistory tip_node_history;
-  NodeKey tip_node_key;
+  const VisitId id{};
+  PositionHistory tip_node_history{};
+  NodeKey tip_node_key{};
   // Reserved edges from the origin to tip_node_key.
-  std::vector<PathStep> path;
+  std::vector<PathStep> path{};
 };
 
 }  // namespace lczero::lc5

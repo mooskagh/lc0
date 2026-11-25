@@ -113,15 +113,17 @@ bool VisitWorker::IsDrained() {
 
 void VisitWorker::AdmitNewRootVisits() {
   // A modest per-worker share prevents one worker from monopolizing the pool.
-  const size_t share =
-      CeilDiv(context_.visits.capacity(), context_.visit_worker_inboxes.size());
+  const size_t share = CeilDiv(context_.visit_pool.capacity(),
+                               context_.visit_worker_inboxes.size());
   const size_t count =
       std::min(kVisitsPerPass, share - std::min(share, active_visits_));
   const size_t granted = context_.limiter.TryAcquireVisits(worker_id_, count);
   for (size_t i = 0; i < granted; ++i) {
-    const std::optional<VisitId> id = context_.visits.Allocate(context_.root);
-    assert(id.has_value());
-    ready_visits_.push_back({.id = *id});
+    Visit* visit = context_.visit_pool.Allocate();
+    assert(visit != nullptr);
+    visit->tip_node_history = context_.root.history;
+    visit->tip_node_key = context_.root.key;
+    ready_visits_.push_back({.id = visit->id});
   }
   active_visits_ += granted;
   RaiseHighWater(context_.metrics.visits_ready_high_water,
@@ -155,20 +157,18 @@ void VisitWorker::DeliverWakeup(const VisitWakeup& wakeup) {
 
 void VisitWorker::HandleWakeup(const VisitWakeup& wakeup) {
   // Each suspended visit waits on one materialization and is woken once.
-  Visit& visit = context_.visits.Get(wakeup.id);
-  assert(visit.state == VisitState::kWaitingForMaterialization);
+  Visit& visit = context_.visit_pool.Get(wakeup.id);
   // Even on stop, visits that already have a leaf value to back up may finish.
   if (wakeup.kind == VisitWakeup::Kind::kBackup) {
     context_.algorithm.BackupVisit(visit, wakeup.value, context_.metrics,
                                    wakeup.terminal);
-    FinishVisit(visit, true);
+    ReleaseVisit(visit.id, /*completed=*/true);
     return;
   }
   if (wakeup.kind == VisitWakeup::Kind::kCancel || IsStopping()) {
     CancelVisit(visit);
     return;
   }
-  visit.state = VisitState::kReady;
   context_.metrics.visits_resumed.fetch_add(1);
   ready_visits_.push_back(
       {.id = wakeup.id,
@@ -249,9 +249,7 @@ bool VisitWorker::HasReadyWork() const {
 }
 
 void VisitWorker::AdvanceVisit(QueuedVisit queued) {
-  // Only this worker releases its visits, and never one that is ready.
-  Visit& visit = context_.visits.Get(queued.id);
-  assert(visit.state == VisitState::kReady);
+  Visit& visit = context_.visit_pool.Get(queued.id);
   for (;;) {
     if (IsStopping()) {
       CancelVisit(visit);
@@ -261,19 +259,21 @@ void VisitWorker::AdvanceVisit(QueuedVisit queued) {
             visit, context_.metrics,
             std::exchange(queued.reselect_at_parent, false)) ==
         SearchAlgorithm::RunResult::kCompleted) {
-      FinishVisit(visit, true);
+      ReleaseVisit(visit.id, /*completed=*/true);
       return;
     }
+    // If the node happens to have appeared meanwhile, SuspendVisit will return
+    // false we continue the descent.
     if (SuspendVisit(visit)) return;
   }
 }
 
 void VisitWorker::CancelVisit(Visit& visit) {
   context_.algorithm.CancelVisit(visit);
-  FinishVisit(visit, false);
+  ReleaseVisit(visit.id, /*completed=*/false);
 }
 
-void VisitWorker::FinishVisit(Visit& visit, bool completed) {
+void VisitWorker::ReleaseVisit(VisitId id, bool completed) {
   if (completed) {
     const uint64_t count = context_.metrics.visits_completed.fetch_add(1) + 1;
     if (count >= context_.limiter.node_limit()) {
@@ -288,7 +288,7 @@ void VisitWorker::FinishVisit(Visit& visit, bool completed) {
   --active_visits_;
   // Release the pool slot before returning the permit so the next acquirer is
   // guaranteed a free slot.
-  context_.visits.Release(visit.id);
+  context_.visit_pool.Release(id);
   context_.limiter.ReleaseVisits(1);
   // Admission and the controller are signalled once per pass, not per visit.
   notify_admission_waiters_ = true;
@@ -313,7 +313,6 @@ bool VisitWorker::SuspendVisit(Visit& visit) {
     RaiseHighWater(context_.metrics.maximum_waiters_per_materialization,
                    result.waiters);
   }
-  visit.state = VisitState::kWaitingForMaterialization;
   context_.metrics.visits_suspended.fetch_add(1);
   if (owner) {
     MaybeRequestEviction();

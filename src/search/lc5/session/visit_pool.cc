@@ -32,17 +32,21 @@
 
 namespace lczero::lc5 {
 
-VisitPool::VisitPool(size_t capacity) : slots_(capacity) {
+VisitPool::VisitPool(size_t capacity) {
+  slots_.reserve(capacity);
   free_indices_.reserve(capacity);
   // Ascending indices already form a min-heap.
-  for (size_t i = 0; i < capacity; ++i) free_indices_.push_back(i);
+  for (uint32_t i = 0; i < capacity; ++i) {
+    slots_.push_back(Slot{.visit = Visit{.id = VisitId{i}}});
+    free_indices_.push_back(i);
+  }
 }
 
-std::optional<VisitId> VisitPool::Allocate(const VisitOrigin& origin) {
+Visit* VisitPool::Allocate() {
   uint32_t i;
   {
     absl::MutexLock lock(mutex_);
-    if (free_indices_.empty()) return std::nullopt;
+    if (free_indices_.empty()) return nullptr;
     std::pop_heap(free_indices_.begin(), free_indices_.end(),
                   std::greater<uint32_t>{});
     i = free_indices_.back();
@@ -50,24 +54,18 @@ std::optional<VisitId> VisitPool::Allocate(const VisitOrigin& origin) {
     // Count reservations too, so admission cannot overfill the pool.
     ++active_;
   }
-  // The slot is ours now; initialize it outside the lock.
-  Slot& slot = slots_[i];
-  ++slot.epoch;
-  const VisitId id{(static_cast<uint64_t>(slot.epoch) << 32) | i};
-  slot.visit = Visit{.id = id,
-                     .state = VisitState::kReady,
-                     .tip_node_history = origin.history,
-                     .tip_node_key = origin.key,
-                     .path = {}};
-  return id;
+  return &slots_[i].visit;
 }
 
 void VisitPool::Release(VisitId id) {
-  assert(IsLive(id));
-  slots_[id.slot()].visit = Visit{};
+  assert(id.value < slots_.size());
+  Visit& visit = slots_[id.value].visit;
+  visit.tip_node_history = {};
+  visit.tip_node_key = {};
+  visit.path.clear();
   // Publish only after resetting the visit.
   absl::MutexLock lock(mutex_);
-  free_indices_.push_back(id.slot());
+  free_indices_.push_back(id.value);
   std::push_heap(free_indices_.begin(), free_indices_.end(),
                  std::greater<uint32_t>{});
   active_.fetch_sub(1, std::memory_order_relaxed);

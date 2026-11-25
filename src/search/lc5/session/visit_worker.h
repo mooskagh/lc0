@@ -64,7 +64,7 @@ class VisitWorker {
     const NodeStore* store;
     const Settings::Resolved& settings;
     const VisitOrigin& root;
-    VisitPool& visits;
+    VisitPool& visit_pool;
     Metrics& metrics;
     VisitLimiter& limiter;
     MaterializationTable& materializations;
@@ -127,7 +127,7 @@ class VisitWorker {
   void AdvanceVisit(QueuedVisit queued);
   void HandleWakeup(const VisitWakeup& wakeup);
   void CancelVisit(Visit& visit);
-  void FinishVisit(Visit& visit, bool completed);
+  void ReleaseVisit(VisitId id, bool completed);
 
   // Materializations.
   // Opens or subscribes to a materialization for `visit.tip_node_key` and
