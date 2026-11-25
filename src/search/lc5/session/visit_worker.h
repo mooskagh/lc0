@@ -133,12 +133,14 @@ class VisitWorker {
   // Opens or subscribes to a materialization for `visit.tip_node_key` and
   // suspends `visit`. Returns false if the node is already materialized, so the
   // caller can descend.
-  bool SuspendVisit(Visit& visit);
-  void PrepareMaterialization(Materialization materialization);
-  void CompleteMaterialization(NodeKey key, NodeEval eval);
+  bool SuspendVisit(const Visit& visit);
+  // Resolves a materialization by evaluation: cancels if stopping, publishes
+  // immediately if terminal, or enqueues for async NN evaluation.
+  void EvaluateMaterialization(Materialization materialization);
+  void PublishMaterialization(NodeKey key, NodeEval eval);
   // Publishes a node restored from the store; returns false, with the
   // materialization still open, if the record was rejected.
-  bool RestoreMaterialization(NodeKey key, absl::Span<const uint8_t> record);
+  bool TryRestoreMaterialization(NodeKey key, absl::Span<const uint8_t> record);
   void CancelMaterialization(NodeKey key);
   void CancelQueuedMaterializations();
   void MaybeRequestEviction();

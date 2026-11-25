@@ -298,37 +298,34 @@ void VisitWorker::ReleaseVisit(VisitId id, bool completed) {
 // Materialization: waiters, materializations and jobs.
 //////////////////////////////////////////////////////////////////////////////
 
-bool VisitWorker::SuspendVisit(Visit& visit) {
-  const auto result = context_.materializations.OpenOrSubscribe(
+bool VisitWorker::SuspendVisit(const Visit& visit) {
+  const auto [status, waiters] = context_.materializations.OpenOrSubscribe(
       visit.tip_node_key, visit.id, worker_id_,
       [&] { return !context_.algorithm.ContainsNode(visit.tip_node_key); });
-  if (result.status == MaterializationTable::OpenStatus::kNotNeeded) {
-    return false;
-  }
-  const bool owner = result.status == MaterializationTable::OpenStatus::kOpened;
-  if (owner) {
-    context_.metrics.materializations_started.fetch_add(1);
-  } else {
+  if (status == MaterializationTable::OpenStatus::kNotNeeded) return false;
+
+  context_.metrics.visits_suspended.fetch_add(1);
+  if (status == MaterializationTable::OpenStatus::kSubscribed) {
     context_.metrics.materialization_waiters.fetch_add(1);
     RaiseHighWater(context_.metrics.maximum_waiters_per_materialization,
-                   result.waiters);
+                   waiters);
+    return true;
   }
-  context_.metrics.visits_suspended.fetch_add(1);
-  if (owner) {
-    MaybeRequestEviction();
-    Materialization materialization{.key = visit.tip_node_key,
-                                    .history = visit.tip_node_history};
-    // A stored node may hold statistics, even if terminal: look it up first.
-    if (context_.store) {
-      queued_loads_.push_back(std::move(materialization));
-    } else {
-      PrepareMaterialization(std::move(materialization));
-    }
+
+  context_.metrics.materializations_started.fetch_add(1);
+  MaybeRequestEviction();
+  Materialization materialization{.key = visit.tip_node_key,
+                                  .history = visit.tip_node_history};
+  // A stored node may hold statistics, even if terminal: look it up first.
+  if (context_.store) {
+    queued_loads_.push_back(std::move(materialization));
+  } else {
+    EvaluateMaterialization(std::move(materialization));
   }
   return true;
 }
 
-void VisitWorker::PrepareMaterialization(Materialization materialization) {
+void VisitWorker::EvaluateMaterialization(Materialization materialization) {
   if (IsStopping()) {
     CancelMaterialization(materialization.key);
     return;
@@ -336,8 +333,8 @@ void VisitWorker::PrepareMaterialization(Materialization materialization) {
   materialization.eval = DetectTerminal(
       materialization.history, materialization.key == context_.root.key);
   if (materialization.eval.terminal != TerminalKind::kNonTerminal) {
-    CompleteMaterialization(materialization.key,
-                            std::move(materialization.eval));
+    PublishMaterialization(materialization.key,
+                           std::move(materialization.eval));
     return;
   }
   materialization.eval.priors.resize(materialization.eval.moves.size());
@@ -346,7 +343,7 @@ void VisitWorker::PrepareMaterialization(Materialization materialization) {
   queued_evals_.push_back(std::move(materialization));
 }
 
-void VisitWorker::CompleteMaterialization(NodeKey key, NodeEval eval) {
+void VisitWorker::PublishMaterialization(NodeKey key, NodeEval eval) {
   const bool accepted = context_.algorithm.InsertNode(key, eval);
   const auto waiters = context_.materializations.Close(key);
   if (key == context_.root.key && accepted) notify_controller_ = true;
@@ -378,8 +375,8 @@ void VisitWorker::CompleteMaterialization(NodeKey key, NodeEval eval) {
   for (const auto& waiter : waiters.waiters) wake(waiter, false);
 }
 
-bool VisitWorker::RestoreMaterialization(NodeKey key,
-                                         absl::Span<const uint8_t> record) {
+bool VisitWorker::TryRestoreMaterialization(NodeKey key,
+                                            absl::Span<const uint8_t> record) {
   const bool is_root = key == context_.root.key;
   if (!context_.algorithm.RestoreNode(key, record, is_root)) return false;
   const auto waiters = context_.materializations.Close(key);
@@ -499,22 +496,22 @@ void VisitWorker::FinishJob(std::unique_ptr<AsyncJob> job) {
     switch (materialization.state) {
       case Materialization::State::kEvaluated:
         SortByPrior(materialization.eval);
-        CompleteMaterialization(materialization.key,
-                                std::move(materialization.eval));
+        PublishMaterialization(materialization.key,
+                               std::move(materialization.eval));
         break;
       case Materialization::State::kStoreHit:
         context_.metrics.node_store_hits.fetch_add(1);
-        if (!RestoreMaterialization(materialization.key,
-                                    materialization.record)) {
+        if (!TryRestoreMaterialization(materialization.key,
+                                       materialization.record)) {
           // Rejected record: evaluate the node instead.
           context_.metrics.restores_rejected.fetch_add(1);
           materialization.record.clear();
-          PrepareMaterialization(std::move(materialization));
+          EvaluateMaterialization(std::move(materialization));
         }
         break;
       case Materialization::State::kStoreMiss:
         context_.metrics.node_store_misses.fetch_add(1);
-        PrepareMaterialization(std::move(materialization));
+        EvaluateMaterialization(std::move(materialization));
         break;
       case Materialization::State::kPending:
       case Materialization::State::kQueued:
