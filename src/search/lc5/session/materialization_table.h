@@ -32,7 +32,7 @@
 
 #include <cassert>
 #include <cstddef>
-#include <optional>
+#include <cstdint>
 #include <vector>
 
 #include "search/lc5/graph/key.h"
@@ -41,11 +41,12 @@
 namespace lczero::lc5 {
 
 // Tracks in-flight node materializations, at most one per NodeKey. Any visit
-// worker may open or join a materialization; only its owner's worker closes it.
+// worker may open or subscribe to a materialization; only its owner's worker
+// closes it (after installing the node in the graph, or on cancel).
 //
-// Callbacks run under `mutex_` to check or install the node in the graph (lock
-// order: MaterializationTable -> one graph shard), preventing a lost wakeup
-// between checking the graph and joining the table.
+// `OpenOrSubscribe` runs `is_needed()` under `mutex_` (lock order:
+// MaterializationTable -> one graph shard), preventing a race between
+// `Close()` publishing a node and another worker opening a duplicate.
 class MaterializationTable {
  public:
   struct Waiter {
@@ -55,46 +56,46 @@ class MaterializationTable {
 
   struct Waiters {
     Waiter owner;                   // Visit that opened the materialization.
-    std::vector<Waiter> waiters{};  // Later visits that joined it.
+    std::vector<Waiter> waiters{};  // Later visits subscribed to it.
   };
 
-  struct Joined {
-    bool owner;          // True if this call opened the materialization.
-    size_t waiters = 0;  // Waiter count (excluding owner) when !owner.
+  enum class OpenStatus : uint8_t {
+    kNotNeeded,   // Not open and `is_needed()` returned false.
+    kOpened,      // Opened a new materialization; caller is the owner.
+    kSubscribed,  // Subscribed to an existing materialization as a waiter.
   };
 
-  // Joins the open materialization for `key`, or opens a new one if
-  // `can_open()` returns true. Returns nullopt if none is open and `can_open()`
-  // returns false (the node is already materialized).
-  template <typename CanOpen>
-  std::optional<Joined> Join(NodeKey key, Waiter waiter, CanOpen&& can_open) {
+  struct OpenResult {
+    OpenStatus status;
+    size_t waiters = 0;  // Waiter count (excluding owner) when kSubscribed.
+  };
+
+  // Subscribes to the open materialization for `key`, or opens a new one if
+  // `is_needed()` returns true. Returns `kNotNeeded` if none is open and
+  // `is_needed()` returns false (the node is already materialized).
+  template <typename IsNeeded>
+  OpenResult OpenOrSubscribe(NodeKey key, VisitId visit_id, size_t worker,
+                             IsNeeded&& is_needed) {
     absl::MutexLock lock(mutex_);
     if (const auto it = open_.find(key); it != open_.end()) {
-      it->second.waiters.push_back(waiter);
-      return Joined{.owner = false, .waiters = it->second.waiters.size()};
+      it->second.waiters.push_back({.id = visit_id, .worker = worker});
+      return {.status = OpenStatus::kSubscribed,
+              .waiters = it->second.waiters.size()};
     }
-    if (!can_open()) return std::nullopt;
-    open_.emplace(key, Waiters{.owner = waiter});
-    return Joined{.owner = true};
+    if (!is_needed()) return {.status = OpenStatus::kNotNeeded};
+    open_.emplace(key, Waiters{.owner = {.id = visit_id, .worker = worker}});
+    return {.status = OpenStatus::kOpened};
   }
 
-  // Runs `on_close()` under the table mutex. If it returns true, closes `key`'s
-  // materialization and returns its owner and waiters; otherwise leaves it open
-  // and returns nullopt.
-  template <typename OnClose>
-  std::optional<Waiters> Close(NodeKey key, OnClose&& on_close) {
+  // Closes `key`'s open materialization and returns its owner and waiters.
+  // Callers installing a node in the graph must do so before calling `Close`.
+  Waiters Close(NodeKey key) {
     absl::MutexLock lock(mutex_);
     const auto it = open_.find(key);
     assert(it != open_.end());
-    if (!on_close()) return std::nullopt;
     Waiters entry = std::move(it->second);
     open_.erase(it);
     return entry;
-  }
-
-  // Unconditionally closes `key`'s materialization and returns its waiters.
-  Waiters Close(NodeKey key) {
-    return *Close(key, [] { return true; });
   }
 
   bool empty() const {

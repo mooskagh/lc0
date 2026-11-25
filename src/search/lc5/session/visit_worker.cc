@@ -295,17 +295,19 @@ void VisitWorker::FinishVisit(Visit& visit, bool completed) {
 //////////////////////////////////////////////////////////////////////////////
 
 bool VisitWorker::SuspendVisit(Visit& visit) {
-  const auto joined = context_.materializations.Join(
-      visit.tip_node_key, {.id = visit.id, .worker = worker_id_},
+  const auto result = context_.materializations.OpenOrSubscribe(
+      visit.tip_node_key, visit.id, worker_id_,
       [&] { return !context_.algorithm.ContainsNode(visit.tip_node_key); });
-  if (!joined) return false;
-  const bool owner = joined->owner;
+  if (result.status == MaterializationTable::OpenStatus::kNotNeeded) {
+    return false;
+  }
+  const bool owner = result.status == MaterializationTable::OpenStatus::kOpened;
   if (owner) {
     context_.metrics.materializations_started.fetch_add(1);
   } else {
     context_.metrics.materialization_waiters.fetch_add(1);
     RaiseHighWater(context_.metrics.maximum_waiters_per_materialization,
-                   joined->waiters);
+                   result.waiters);
   }
   visit.state = VisitState::kWaitingForMaterialization;
   context_.metrics.visits_suspended.fetch_add(1);
@@ -342,13 +344,10 @@ void VisitWorker::PrepareMaterialization(Materialization materialization) {
 }
 
 void VisitWorker::CompleteMaterialization(NodeKey key, NodeEval eval) {
-  bool accepted = false;
-  const auto waiters = context_.materializations.Close(key, [&] {
-    accepted = context_.algorithm.InsertNode(key, eval);
-    return true;
-  });
+  const bool accepted = context_.algorithm.InsertNode(key, eval);
+  const auto waiters = context_.materializations.Close(key);
   if (key == context_.root.key && accepted) notify_controller_ = true;
-  assert(waiters->owner.worker == worker_id_);
+  assert(waiters.owner.worker == worker_id_);
   if (accepted) {
     context_.metrics.graph_nodes_created.fetch_add(1);
     RaiseHighWater(context_.metrics.graph_size_high_water,
@@ -372,19 +371,17 @@ void VisitWorker::CompleteMaterialization(NodeKey key, NodeEval eval) {
                           .kind = VisitWakeup::Kind::kReselectAndDescend});
   };
   // Wake the owner first so ProcessInbox backs it up before any waiter resumes.
-  wake(waiters->owner, true);
-  for (const auto& waiter : waiters->waiters) wake(waiter, false);
+  wake(waiters.owner, true);
+  for (const auto& waiter : waiters.waiters) wake(waiter, false);
 }
 
 bool VisitWorker::RestoreMaterialization(NodeKey key,
                                          absl::Span<const uint8_t> record) {
   const bool is_root = key == context_.root.key;
-  const auto waiters = context_.materializations.Close(key, [&] {
-    return context_.algorithm.RestoreNode(key, record, is_root);
-  });
-  if (!waiters) return false;
+  if (!context_.algorithm.RestoreNode(key, record, is_root)) return false;
+  const auto waiters = context_.materializations.Close(key);
   if (is_root) notify_controller_ = true;
-  assert(waiters->owner.worker == worker_id_);
+  assert(waiters.owner.worker == worker_id_);
   context_.metrics.nodes_restored.fetch_add(1);
   RaiseHighWater(context_.metrics.graph_size_high_water,
                  context_.algorithm.GetGraphSize());
@@ -396,8 +393,8 @@ bool VisitWorker::RestoreMaterialization(NodeKey key,
                    .worker = waiter.worker,
                    .kind = VisitWakeup::Kind::kRestored});
   };
-  wake(waiters->owner);
-  for (const auto& waiter : waiters->waiters) wake(waiter);
+  wake(waiters.owner);
+  for (const auto& waiter : waiters.waiters) wake(waiter);
   return true;
 }
 

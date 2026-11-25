@@ -32,24 +32,18 @@
 namespace lczero::lc5 {
 namespace {
 
-MaterializationTable::Waiter MakeWaiter(uint64_t id, size_t worker) {
-  return {.id = VisitId{id}, .worker = worker};
-}
-
-TEST(Lc5MaterializationTableTest, OwnerOpensAndWaitersJoin) {
+TEST(Lc5MaterializationTableTest, OwnerOpensAndWaitersSubscribe) {
   MaterializationTable table;
   EXPECT_TRUE(table.empty());
-  const auto can_open = [] { return true; };
-  const auto owner = table.Join(NodeKey{1}, MakeWaiter(10, 0), can_open);
-  ASSERT_TRUE(owner);
-  EXPECT_TRUE(owner->owner);
-  const auto waiter = table.Join(NodeKey{1}, MakeWaiter(11, 1), can_open);
-  ASSERT_TRUE(waiter);
-  EXPECT_FALSE(waiter->owner);
-  EXPECT_EQ(waiter->waiters, 1u);
-  const auto other = table.Join(NodeKey{2}, MakeWaiter(12, 0), can_open);
-  ASSERT_TRUE(other);
-  EXPECT_TRUE(other->owner);
+  const auto is_needed = [] { return true; };
+  const auto owner = table.OpenOrSubscribe(NodeKey{1}, VisitId{10}, 0, is_needed);
+  EXPECT_EQ(owner.status, MaterializationTable::OpenStatus::kOpened);
+  const auto waiter =
+      table.OpenOrSubscribe(NodeKey{1}, VisitId{11}, 1, is_needed);
+  EXPECT_EQ(waiter.status, MaterializationTable::OpenStatus::kSubscribed);
+  EXPECT_EQ(waiter.waiters, 1u);
+  const auto other = table.OpenOrSubscribe(NodeKey{2}, VisitId{12}, 0, is_needed);
+  EXPECT_EQ(other.status, MaterializationTable::OpenStatus::kOpened);
 
   const auto waiters = table.Close(NodeKey{1});
   EXPECT_EQ(waiters.owner.id.value, 10u);
@@ -58,44 +52,30 @@ TEST(Lc5MaterializationTableTest, OwnerOpensAndWaitersJoin) {
   EXPECT_EQ(waiters.waiters[0].worker, 1u);
   EXPECT_FALSE(table.empty());
   // A closed node's next visit opens a new materialization.
-  const auto reopened = table.Join(NodeKey{1}, MakeWaiter(13, 0), can_open);
-  ASSERT_TRUE(reopened);
-  EXPECT_TRUE(reopened->owner);
+  const auto reopened =
+      table.OpenOrSubscribe(NodeKey{1}, VisitId{13}, 0, is_needed);
+  EXPECT_EQ(reopened.status, MaterializationTable::OpenStatus::kOpened);
   table.Close(NodeKey{2});
   table.Close(NodeKey{1});
   EXPECT_TRUE(table.empty());
 }
 
-TEST(Lc5MaterializationTableTest, CanOpenCanDecline) {
+TEST(Lc5MaterializationTableTest, IsNeededCanDecline) {
   MaterializationTable table;
-  EXPECT_FALSE(
-      table.Join(NodeKey{1}, MakeWaiter(10, 0), [] { return false; }));
+  EXPECT_EQ(table.OpenOrSubscribe(NodeKey{1}, VisitId{10}, 0,
+                                  [] { return false; })
+                .status,
+            MaterializationTable::OpenStatus::kNotNeeded);
   EXPECT_TRUE(table.empty());
   const auto owner =
-      table.Join(NodeKey{1}, MakeWaiter(11, 0), [] { return true; });
-  ASSERT_TRUE(owner);
-  EXPECT_TRUE(owner->owner);
-  // Once open, waiters join without calling can_open.
+      table.OpenOrSubscribe(NodeKey{1}, VisitId{11}, 0, [] { return true; });
+  EXPECT_EQ(owner.status, MaterializationTable::OpenStatus::kOpened);
+  // Once open, waiters subscribe without calling is_needed.
   const auto waiter =
-      table.Join(NodeKey{1}, MakeWaiter(12, 0), [] { return false; });
-  ASSERT_TRUE(waiter);
-  EXPECT_FALSE(waiter->owner);
+      table.OpenOrSubscribe(NodeKey{1}, VisitId{12}, 0, [] { return false; });
+  EXPECT_EQ(waiter.status, MaterializationTable::OpenStatus::kSubscribed);
   const auto waiters = table.Close(NodeKey{1});
   EXPECT_EQ(waiters.waiters.size(), 1u);
-}
-
-TEST(Lc5MaterializationTableTest, DeclinedCloseKeepsMaterializationOpen) {
-  MaterializationTable table;
-  const auto can_open = [] { return true; };
-  const auto owner = table.Join(NodeKey{1}, MakeWaiter(10, 0), can_open);
-  ASSERT_TRUE(owner);
-  EXPECT_FALSE(table.Close(NodeKey{1}, [] { return false; }));
-  const auto waiter = table.Join(NodeKey{1}, MakeWaiter(11, 0), can_open);
-  ASSERT_TRUE(waiter);
-  EXPECT_FALSE(waiter->owner);
-  const auto waiters = table.Close(NodeKey{1}, [] { return true; });
-  ASSERT_TRUE(waiters);
-  EXPECT_EQ(waiters->waiters.size(), 1u);
   EXPECT_TRUE(table.empty());
 }
 

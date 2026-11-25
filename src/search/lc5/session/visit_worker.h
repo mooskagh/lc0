@@ -130,9 +130,9 @@ class VisitWorker {
   void FinishVisit(Visit& visit, bool completed);
 
   // Materializations.
-  // Joins or opens a materialization for `visit.tip_node_key` and suspends
-  // `visit`. Returns false if the node is already materialized, so the caller
-  // can descend.
+  // Opens or subscribes to a materialization for `visit.tip_node_key` and
+  // suspends `visit`. Returns false if the node is already materialized, so the
+  // caller can descend.
   bool SuspendVisit(Visit& visit);
   void PrepareMaterialization(Materialization materialization);
   void CompleteMaterialization(NodeKey key, NodeEval eval);
