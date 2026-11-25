@@ -120,7 +120,9 @@ void VisitWorker::AdmitNewRootVisits() {
   const std::vector<VisitId> admitted =
       context_.limiter.AdmitVisits(worker_id_, context_.root, count);
   active_visits_ += admitted.size();
-  ready_visits_.insert(ready_visits_.end(), admitted.begin(), admitted.end());
+  for (VisitId id : admitted) {
+    ready_visits_.push_back({.id = id});
+  }
   RaiseHighWater(context_.metrics.visits_ready_high_water,
                  ready_visits_.size());
 }
@@ -153,7 +155,7 @@ void VisitWorker::DeliverWakeup(const VisitWakeup& wakeup) {
 void VisitWorker::HandleWakeup(const VisitWakeup& wakeup) {
   // Each suspended visit waits on one materialization and is woken once.
   Visit& visit = context_.visits.Get(wakeup.id);
-  assert(visit.state == VisitState::kWaitingMaterialization);
+  assert(visit.state == VisitState::kWaitingForMaterialization);
   // Even on stop, visits that already have a leaf value to back up may finish.
   if (wakeup.kind == VisitWakeup::Kind::kBackup) {
     context_.algorithm.BackupVisit(visit, wakeup.value, context_.metrics,
@@ -165,11 +167,12 @@ void VisitWorker::HandleWakeup(const VisitWakeup& wakeup) {
     CancelVisit(visit);
     return;
   }
-  visit.state = wakeup.kind == VisitWakeup::Kind::kReselectAndDescend
-                    ? VisitState::kReadyReselect
-                    : VisitState::kReadyDescend;
+  visit.state = VisitState::kReady;
   context_.metrics.visits_resumed.fetch_add(1);
-  ready_visits_.push_back(wakeup.id);  // Queue for next AdvanceVisit pass.
+  ready_visits_.push_back(
+      {.id = wakeup.id,
+       .reselect_at_parent =
+           wakeup.kind == VisitWakeup::Kind::kReselectAndDescend});
 }
 
 void VisitWorker::RunBlocking() {
@@ -180,9 +183,9 @@ void VisitWorker::RunBlocking() {
     // Step ready visits (up to kVisitsPerPass, or drain all when stopping).
     for (size_t i = 0;
          (stopping || i < kVisitsPerPass) && !ready_visits_.empty(); ++i) {
-      const VisitId id = ready_visits_.front();
+      const QueuedVisit queued = ready_visits_.front();
       ready_visits_.pop_front();
-      AdvanceVisit(id);
+      AdvanceVisit(queued);
     }
     if (!stopping) AdmitNewRootVisits();  // Refill with new root visits.
     SendJobs();  // Dispatch queued store loads and NN evals as AsyncJobs.
@@ -244,20 +247,18 @@ bool VisitWorker::HasReadyWork() const {
          (CanSendJob() && HasQueuedIo());
 }
 
-void VisitWorker::AdvanceVisit(VisitId id) {
+void VisitWorker::AdvanceVisit(QueuedVisit queued) {
   // Only this worker releases its visits, and never one that is ready.
-  Visit& visit = context_.visits.Get(id);
-  assert(visit.state == VisitState::kReadyDescend ||
-         visit.state == VisitState::kReadyReselect);
+  Visit& visit = context_.visits.Get(queued.id);
+  assert(visit.state == VisitState::kReady);
   for (;;) {
     if (IsStopping()) {
       CancelVisit(visit);
       return;
     }
-    const bool reselect_at_parent = visit.state == VisitState::kReadyReselect;
-    visit.state = VisitState::kReadyDescend;
-    if (context_.algorithm.RunVisit(visit, context_.metrics,
-                                    reselect_at_parent) ==
+    if (context_.algorithm.RunVisit(
+            visit, context_.metrics,
+            std::exchange(queued.reselect_at_parent, false)) ==
         SearchAlgorithm::RunResult::kCompleted) {
       FinishVisit(visit, true);
       return;
@@ -306,7 +307,7 @@ bool VisitWorker::SuspendVisit(Visit& visit) {
     RaiseHighWater(context_.metrics.maximum_waiters_per_materialization,
                    joined->waiters);
   }
-  visit.state = VisitState::kWaitingMaterialization;
+  visit.state = VisitState::kWaitingForMaterialization;
   context_.metrics.visits_suspended.fetch_add(1);
   if (owner) {
     MaybeRequestEviction();

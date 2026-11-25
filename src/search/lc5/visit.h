@@ -54,9 +54,8 @@ struct VisitOrigin {
 
 enum class VisitState : uint8_t {
   kFree,
-  kReadyDescend,
-  kReadyReselect,
-  kWaitingMaterialization,
+  kReady,
+  kWaitingForMaterialization,
 };
 
 struct Visit {

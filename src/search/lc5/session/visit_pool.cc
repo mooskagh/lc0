@@ -55,7 +55,7 @@ std::optional<VisitId> VisitPool::Allocate(const VisitOrigin& origin) {
   ++slot.epoch;
   const VisitId id{(static_cast<uint64_t>(slot.epoch) << 32) | i};
   slot.visit = Visit{.id = id,
-                     .state = VisitState::kReadyDescend,
+                     .state = VisitState::kReady,
                      .history = origin.history,
                      .tip_node_key = origin.key,
                      .path = {}};

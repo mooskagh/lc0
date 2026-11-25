@@ -101,7 +101,7 @@ TEST(Lc5VisitPoolTest, InitializesAndResetsVisit) {
     EXPECT_EQ(id->epoch(), epoch);
     auto& visit = pool.Get(*id);
     EXPECT_EQ(visit.id.value, id->value);
-    EXPECT_EQ(visit.state, VisitState::kReadyDescend);
+    EXPECT_EQ(visit.state, VisitState::kReady);
     EXPECT_EQ(visit.history.GetLength(), 1);
     EXPECT_EQ(visit.history.Last(), origin.history.Last());
     EXPECT_EQ(visit.tip_node_key, origin.key);
@@ -130,7 +130,7 @@ TEST(Lc5VisitPoolTest, ConcurrentAllocationAndRelease) {
         EXPECT_FALSE(owned[id->slot()].exchange(true));
         const Visit& visit = pool.Get(*id);
         EXPECT_EQ(visit.id.value, id->value);
-        EXPECT_EQ(visit.state, VisitState::kReadyDescend);
+        EXPECT_EQ(visit.state, VisitState::kReady);
         EXPECT_LE(pool.active(), pool.capacity());
         EXPECT_TRUE(owned[id->slot()].exchange(false));
         pool.Release(*id);
