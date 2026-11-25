@@ -138,7 +138,8 @@ class SearchSession {
   std::atomic<bool> evicting_{false};
 
   // Queues, workers and threads.
-  std::vector<WorkerInbox> inboxes_;  // By visit worker index.
+  std::vector<VisitWorkerInbox>
+      visit_worker_inboxes_;  // By visit worker index.
   WorkQueue<StoreJob> store_jobs_;
   EvalWorkerPool eval_workers_;
   std::vector<std::unique_ptr<VisitWorker>> visit_workers_;

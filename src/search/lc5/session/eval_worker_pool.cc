@@ -35,7 +35,8 @@
 namespace lczero::lc5 {
 
 EvalWorkerPool::EvalWorkerPool(const Context& context)
-    : context_(context), producing_workers_(context.inboxes.size()) {}
+    : context_(context),
+      producing_workers_(context.visit_worker_inboxes.size()) {}
 
 void EvalWorkerPool::Start() {
   for (int i = 0; i < context_.settings.eval_threads; ++i) {
@@ -176,7 +177,7 @@ bool EvalWorkerPool::AreVisitWorkersStarved() const {
 }
 
 void EvalWorkerPool::SendJobCompletion(std::unique_ptr<AsyncJob> job) {
-  context_.inboxes[job->worker].AddCompletion(std::move(job));
+  context_.visit_worker_inboxes[job->worker].AddCompletion(std::move(job));
   context_.metrics.inbox_notifications.fetch_add(1);
 }
 

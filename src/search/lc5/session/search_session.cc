@@ -105,27 +105,28 @@ SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
       visit_pool_(settings_.max_active_visits),
       limiter_(MakeLimiterConfig(settings_, go_params, *algorithm_, root_.key),
                visit_pool_, metrics_),
-      inboxes_(settings_.threads),
+      visit_worker_inboxes_(settings_.threads),
       eval_workers_({.backend = *backend_,
                      .settings = settings_,
                      .limiter = limiter_,
                      .metrics = metrics_,
-                     .inboxes = inboxes_,
+                     .visit_worker_inboxes = visit_worker_inboxes_,
                      .jobs_in_flight = jobs_in_flight_}) {
-  const VisitWorker::Context context{.algorithm = *algorithm_,
-                                     .store = store_,
-                                     .settings = settings_,
-                                     .root = root_,
-                                     .visits = visit_pool_,
-                                     .metrics = metrics_,
-                                     .limiter = limiter_,
-                                     .materializations = materializations_,
-                                     .inboxes = inboxes_,
-                                     .eval_workers = eval_workers_,
-                                     .store_jobs = store_jobs_,
-                                     .jobs_in_flight = jobs_in_flight_,
-                                     .controller_signal = controller_signal_};
-  for (size_t i = 0; i < inboxes_.size(); ++i) {
+  const VisitWorker::Context context{
+      .algorithm = *algorithm_,
+      .store = store_,
+      .settings = settings_,
+      .root = root_,
+      .visits = visit_pool_,
+      .metrics = metrics_,
+      .limiter = limiter_,
+      .materializations = materializations_,
+      .visit_worker_inboxes = visit_worker_inboxes_,
+      .eval_workers = eval_workers_,
+      .store_jobs = store_jobs_,
+      .jobs_in_flight = jobs_in_flight_,
+      .controller_signal = controller_signal_};
+  for (size_t i = 0; i < visit_worker_inboxes_.size(); ++i) {
     visit_workers_.push_back(std::make_unique<VisitWorker>(i, context));
   }
 }
@@ -172,7 +173,7 @@ void SearchSession::Wait() {
 }
 
 void SearchSession::WakeAllVisitWorkers() {
-  for (auto& inbox : inboxes_) inbox.Wake();
+  for (auto& inbox : visit_worker_inboxes_) inbox.Wake();
 }
 
 void SearchSession::RunControllerWorkerBlocking() {
@@ -284,7 +285,7 @@ bool SearchSession::IsFullyDrained() {
 }
 
 void SearchSession::JoinThreads() {
-  for (auto& inbox : inboxes_) inbox.Shutdown();
+  for (auto& inbox : visit_worker_inboxes_) inbox.Shutdown();
   for (auto& worker : visit_workers_) worker->Join();
   store_jobs_.Close();
   for (auto& thread : store_threads_) thread.join();
@@ -317,7 +318,7 @@ ThinkingInfo SearchSession::BuildThinkingInfo(bool final) const {
 //////////////////////////////////////////////////////////////////////////////
 
 void SearchSession::SendJobCompletion(std::unique_ptr<AsyncJob> job) {
-  inboxes_[job->worker].AddCompletion(std::move(job));
+  visit_worker_inboxes_[job->worker].AddCompletion(std::move(job));
   metrics_.inbox_notifications.fetch_add(1);
 }
 

@@ -113,7 +113,7 @@ using StoreJob = std::variant<std::unique_ptr<AsyncJob>, EvictionJob>;
 // Per-visit-worker message queue for completed `AsyncJob`s, `VisitWakeup`s,
 // and control signals. Locking and unlocking `mutex` wakes the worker if its
 // wait condition becomes true.
-struct WorkerInbox {
+struct VisitWorkerInbox {
   // Forces the worker to re-evaluate its wait condition after external state
   // (such as stop) changes.
   void Wake() { absl::MutexLock lock(mutex); }

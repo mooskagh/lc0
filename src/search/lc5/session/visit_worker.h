@@ -68,8 +68,8 @@ class VisitWorker {
     Metrics& metrics;
     VisitLimiter& limiter;
     MaterializationTable& materializations;
-    // Every worker's inbox, by worker index.
-    std::span<WorkerInbox> inboxes;
+    // Every visit worker's inbox, by worker index.
+    std::span<VisitWorkerInbox> visit_worker_inboxes;
     EvalWorkerPool& eval_workers;
     WorkQueue<StoreJob>& store_jobs;
     // All workers' AsyncJobs sent and not yet finished.
@@ -151,7 +151,8 @@ class VisitWorker {
   // Session context and configuration, fixed for the worker's lifetime.
   const size_t worker_id_;
   const Context context_;
-  WorkerInbox& inbox_;  // This worker's own (`context_.inboxes[worker_id_]`).
+  VisitWorkerInbox& inbox_;  // This worker's own
+                             // (`context_.visit_worker_inboxes[worker_id_]`).
 
   // Visits and wakeups.
   std::deque<VisitId> ready_visits_;

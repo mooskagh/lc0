@@ -98,8 +98,8 @@ void MoveFront(std::deque<T>& from, std::vector<T>& to, size_t limit) {
 VisitWorker::VisitWorker(size_t worker_id, const Context& context)
     : worker_id_(worker_id),
       context_(context),
-      inbox_(context.inboxes[worker_id]),
-      outgoing_wakeups_(context.inboxes.size()) {}
+      inbox_(context.visit_worker_inboxes[worker_id]),
+      outgoing_wakeups_(context.visit_worker_inboxes.size()) {}
 
 bool VisitWorker::IsDrained() {
   absl::MutexLock lock(inbox_.mutex);
@@ -114,7 +114,7 @@ bool VisitWorker::IsDrained() {
 void VisitWorker::AdmitNewRootVisits() {
   // A modest per-worker share prevents one worker from monopolizing the pool.
   const size_t share =
-      CeilDiv(context_.visits.capacity(), context_.inboxes.size());
+      CeilDiv(context_.visits.capacity(), context_.visit_worker_inboxes.size());
   const size_t count =
       std::min(kVisitsPerPass, share - std::min(share, active_visits_));
   const std::vector<VisitId> admitted =
@@ -127,7 +127,7 @@ void VisitWorker::AdmitNewRootVisits() {
 
 void VisitWorker::WakeAdmissionWaiters() {
   for (size_t index : context_.limiter.TakeWorkersToWake()) {
-    auto& inbox = context_.inboxes[index];
+    auto& inbox = context_.visit_worker_inboxes[index];
     absl::MutexLock lock(inbox.mutex);
     inbox.admission_ready = true;
   }
@@ -136,7 +136,7 @@ void VisitWorker::WakeAdmissionWaiters() {
 void VisitWorker::SendVisitWakeups(size_t to, std::vector<VisitWakeup>& batch) {
   if (batch.empty()) return;
   {
-    auto& inbox = context_.inboxes[to];
+    auto& inbox = context_.visit_worker_inboxes[to];
     absl::MutexLock lock(inbox.mutex);
     inbox.wakeups.insert(inbox.wakeups.end(), batch.begin(), batch.end());
   }
@@ -186,7 +186,7 @@ void VisitWorker::RunBlocking() {
     }
     if (!stopping) AdmitNewRootVisits();  // Refill with new root visits.
     SendJobs();  // Dispatch queued store loads and NN evals as AsyncJobs.
-    for (size_t i = 0; i < context_.inboxes.size(); ++i) {
+    for (size_t i = 0; i < context_.visit_worker_inboxes.size(); ++i) {
       SendVisitWakeups(i, outgoing_wakeups_[i]);  // Wake peers' waiting visits.
     }
     FlushNotifications();  // Signal controller, admission waiters, evaluator.

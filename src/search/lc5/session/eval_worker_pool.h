@@ -59,7 +59,7 @@ class EvalWorkerPool {
     VisitLimiter& limiter;
     Metrics& metrics;
     // Every visit worker's inbox, by worker index; jobs go back there.
-    std::span<WorkerInbox> inboxes;
+    std::span<VisitWorkerInbox> visit_worker_inboxes;
     // All workers' AsyncJobs sent and not yet finished.
     const std::atomic<size_t>& jobs_in_flight;
   };
