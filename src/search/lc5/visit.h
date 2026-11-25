@@ -61,7 +61,7 @@ enum class VisitState : uint8_t {
 struct Visit {
   VisitId id;
   VisitState state = VisitState::kFree;
-  PositionHistory history;
+  PositionHistory tip_node_history;
   NodeKey tip_node_key;
   // Reserved edges from the origin to tip_node_key.
   std::vector<PathStep> path;

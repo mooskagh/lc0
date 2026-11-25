@@ -111,7 +111,7 @@ VisitOrigin StartOrigin() {
 Visit MakeVisit(const VisitOrigin& origin) {
   return {.id = {},
           .state = VisitState::kReady,
-          .history = origin.history,
+          .tip_node_history = origin.history,
           .tip_node_key = origin.key,
           .path = {}};
 }

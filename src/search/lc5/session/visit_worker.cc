@@ -311,8 +311,9 @@ bool VisitWorker::SuspendVisit(Visit& visit) {
   context_.metrics.visits_suspended.fetch_add(1);
   if (owner) {
     MaybeRequestEviction();
-    Materialization materialization{
-        .id = joined->id, .key = visit.tip_node_key, .history = visit.history};
+    Materialization materialization{.id = joined->id,
+                                    .key = visit.tip_node_key,
+                                    .history = visit.tip_node_history};
     // A stored node may hold statistics, even if terminal: look it up first.
     if (context_.store) {
       queued_loads_.push_back(std::move(materialization));

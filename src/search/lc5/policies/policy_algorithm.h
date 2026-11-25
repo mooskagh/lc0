@@ -109,8 +109,9 @@ SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(
     Visit& visit, Metrics& metrics, bool reselect_at_parent) {
   const auto step_edge = [&](Move move) {
     visit.path.push_back({.key = visit.tip_node_key, .move = move});
-    visit.history.Append(move);
-    visit.tip_node_key = MakeNodeKey(visit.history, history_key_length_);
+    visit.tip_node_history.Append(move);
+    visit.tip_node_key =
+        MakeNodeKey(visit.tip_node_history, history_key_length_);
   };
   // At the origin there is no parent edge to reselect.
   if (reselect_at_parent && !visit.path.empty()) {
@@ -123,7 +124,7 @@ SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(
       metrics.visits_reselected.fetch_add(1);
       visit.tip_node_key = parent.key;
       visit.path.pop_back();
-      visit.history.Pop();
+      visit.tip_node_history.Pop();
       step_edge(reselected);
     }
   }
@@ -138,7 +139,7 @@ SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(
     // Score an in-search two-fold repetition as a draw without touching its
     // graph node, since repetition depends on the search path rather than the
     // node.
-    const Position& pos = visit.history.Last();
+    const Position& pos = visit.tip_node_history.Last();
     const int search_plies = static_cast<int>(visit.path.size());
     if (pos.GetRepetitions() == 1 && search_plies >= 4 &&
         search_plies >= pos.GetPliesSincePrevRepetition()) {
