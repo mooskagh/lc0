@@ -316,7 +316,7 @@ ThinkingInfo SearchSession::BuildThinkingInfo(bool final) const {
 // Store threads: they run load jobs and return them, and evictions.
 //////////////////////////////////////////////////////////////////////////////
 
-void SearchSession::ReturnJobToWorker(std::unique_ptr<AsyncJob> job) {
+void SearchSession::SendJobCompletion(std::unique_ptr<AsyncJob> job) {
   inboxes_[job->worker].AddCompletion(std::move(job));
   metrics_.inbox_notifications.fetch_add(1);
 }
@@ -330,7 +330,7 @@ void SearchSession::RunStoreWorkerBlocking() {
     }
     auto& load = std::get<std::unique_ptr<AsyncJob>>(job);
     if (!IsStopping()) RunLoadJob(*load);
-    ReturnJobToWorker(std::move(load));
+    SendJobCompletion(std::move(load));
   }
 }
 

@@ -96,7 +96,7 @@ class SearchSession {
   // Load jobs. A visit worker sends them; a store thread runs them and
   // returns them to the worker.
   void RunLoadJob(AsyncJob& job);
-  void ReturnJobToWorker(std::unique_ptr<AsyncJob> job);
+  void SendJobCompletion(std::unique_ptr<AsyncJob> job);
   // The controller's job: evict when the graph is over its node limit.
   void SendEvictionJob();
   void RunEvictionJob(const EvictionJob& job);

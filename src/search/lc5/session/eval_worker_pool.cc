@@ -50,7 +50,7 @@ void EvalWorkerPool::Join() {
   }
 }
 
-void EvalWorkerPool::Push(std::unique_ptr<AsyncJob> job) {
+void EvalWorkerPool::PushJob(std::unique_ptr<AsyncJob> job) {
   queued_jobs_.Push(std::move(job));
   RaiseHighWater(context_.metrics.ready_eval_high_water, queued_jobs_.Size());
 }
@@ -67,19 +67,17 @@ void EvalWorkerPool::OnProducerBlocked() {
 }
 
 void EvalWorkerPool::RunBlocking() {
-  std::unique_ptr<AsyncJob> job;
-  while (queued_jobs_.Pop(&job)) {
-    if (IsStopping()) {
-      ReturnJobToWorker(std::move(job));
-      continue;
-    }
-    jobs_in_collection_.fetch_add(1);
-    EvaluateBatch(CollectBatch(std::move(job)));
-  }
+  while (auto batch = CollectBatch()) EvaluateBatch(std::move(*batch));
 }
 
-EvalWorkerPool::Batch EvalWorkerPool::CollectBatch(
-    std::unique_ptr<AsyncJob> job) {
+std::optional<EvalWorkerPool::Batch> EvalWorkerPool::CollectBatch() {
+  std::unique_ptr<AsyncJob> job;
+  for (;;) {
+    if (!queued_jobs_.Pop(&job)) return std::nullopt;
+    if (!IsStopping()) break;
+    SendJobCompletion(std::move(job));
+  }
+  jobs_in_collection_.fetch_add(1);
   const size_t target = context_.settings.minibatch_size;
   const auto deadline =
       context_.settings.max_batch_delay_ms == 0
@@ -88,7 +86,7 @@ EvalWorkerPool::Batch EvalWorkerPool::CollectBatch(
                 std::chrono::milliseconds(context_.settings.max_batch_delay_ms);
   Batch batch{.computation = context_.backend.CreateComputation()};
   for (;;) {
-    AddJobToBatch(*batch.computation, *job);
+    AddJobInputs(*batch.computation, *job);
     batch.jobs.push_back(std::move(job));
     const size_t used = batch.computation->UsedBatchSize();
     if (used >= target || IsStopping()) break;
@@ -106,8 +104,8 @@ EvalWorkerPool::Batch EvalWorkerPool::CollectBatch(
       if (used == 0 || IsStopping()) break;
       queued_jobs_.NotifyPredicateChanged();
       if (!queued_jobs_.PopUntil(
-              &job, deadline, [&] { return IsStopping() || IsStarved(); },
-              fits)) {
+              &job, deadline,
+              [&] { return IsStopping() || AreVisitWorkersStarved(); }, fits)) {
         batch.collection_timed_out =
             std::chrono::steady_clock::now() >= deadline;
         break;
@@ -121,8 +119,8 @@ EvalWorkerPool::Batch EvalWorkerPool::CollectBatch(
   return batch;
 }
 
-void EvalWorkerPool::AddJobToBatch(BackendComputation& computation,
-                                   AsyncJob& job) {
+void EvalWorkerPool::AddJobInputs(BackendComputation& computation,
+                                  AsyncJob& job) {
   for (auto& materialization : job.materializations) {
     if (IsStopping()) break;
     auto& eval = materialization.eval;
@@ -163,22 +161,21 @@ void EvalWorkerPool::EvaluateBatch(Batch batch) {
   }
   // Destroy the computation while the jobs it references are still alive.
   batch.computation.reset();
-  for (auto& job : batch.jobs) ReturnJobToWorker(std::move(job));
+  for (auto& job : batch.jobs) SendJobCompletion(std::move(job));
 }
 
-bool EvalWorkerPool::IsStarved() const {
-  // Executing, store or returned jobs can still unblock a producer. Only
-  // predict starvation when every outstanding job is held by a collector and
-  // no worker can send a job independently; the deadline bounds the
-  // uncertainty.
+bool EvalWorkerPool::AreVisitWorkersStarved() const {
+  // Executing eval/store jobs or returned completions can still unblock a visit
+  // worker. Only flush early when no visit worker is active and every in-flight
+  // job is sitting in batch collection; the deadline bounds any other wait.
   if (producing_workers_.load() != 0) return false;
-  // Zero disables the timeout, not dependency flushing: with no deadline,
-  // currently blocked producers cannot justify an unbounded wait.
+  // Zero disables the timeout, so flush as soon as all visit workers are
+  // blocked rather than risking an unbounded wait.
   return context_.settings.max_batch_delay_ms == 0 ||
          context_.jobs_in_flight.load() <= jobs_in_collection_.load();
 }
 
-void EvalWorkerPool::ReturnJobToWorker(std::unique_ptr<AsyncJob> job) {
+void EvalWorkerPool::SendJobCompletion(std::unique_ptr<AsyncJob> job) {
   context_.inboxes[job->worker].AddCompletion(std::move(job));
   context_.metrics.inbox_notifications.fetch_add(1);
 }

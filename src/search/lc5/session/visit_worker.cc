@@ -464,7 +464,7 @@ void VisitWorker::SendJobs() {
     RaiseHighWater(context_.metrics.io_jobs_high_water,
                    context_.jobs_in_flight.fetch_add(1) + 1);
     if (job->kind == AsyncJob::Kind::kEval) {
-      context_.eval_workers.Push(std::move(job));
+      context_.eval_workers.PushJob(std::move(job));
     } else {
       assert(context_.store);
       context_.store_jobs.Push(std::move(job));

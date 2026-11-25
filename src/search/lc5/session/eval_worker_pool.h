@@ -30,6 +30,7 @@
 #include <atomic>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <span>
 #include <thread>
 #include <vector>
@@ -43,12 +44,13 @@
 
 namespace lczero::lc5 {
 
-// The evaluator threads' side of the session: collects the visit workers'
-// eval jobs into NN batches, computes them, and returns the jobs.
+// Pool of eval threads: collects visit workers' eval jobs into NN batches,
+// evaluates them on the backend, and returns the completed jobs to the workers'
+// inboxes.
 //
-// A batch below the minibatch size waits for more jobs until the oldest job's
-// deadline, or until it is starved: no worker can send a job without a
-// collected one coming back first.
+// A partial batch waits for more jobs until the oldest job's deadline, or until
+// all visit workers are blocked and no other jobs are in flight to unblock
+// them.
 class EvalWorkerPool {
  public:
   struct Context {
@@ -64,15 +66,18 @@ class EvalWorkerPool {
   explicit EvalWorkerPool(const Context& context);
 
   // Lifecycle (called by SearchSession).
+  // Spawns the evaluator threads and returns immediately (non-blocking).
   void Start();
-  // Makes waiting collectors check the stop again.
+  // Wakes eval threads waiting to fill a partial batch so they notice
+  // IsStopping().
   void NotifyStop() { queued_jobs_.NotifyPredicateChanged(); }
   void Join();
 
-  // For the visit workers.
-  void Push(std::unique_ptr<AsyncJob> job);
-  // A worker starts or stops producing: it can (or no longer can) send a
-  // job without a collected job's completion. Workers start producing.
+  // Enqueues an eval job to be batched and evaluated; returns immediately.
+  void PushJob(std::unique_ptr<AsyncJob> job);
+  // Called by visit workers when they become active or go idle waiting for
+  // completions (all workers start active). Used to detect when no more eval
+  // jobs can arrive until a partial batch is flushed.
   void OnProducerActive();
   void OnProducerBlocked();
   size_t queue_size() const { return queued_jobs_.Size(); }
@@ -81,31 +86,35 @@ class EvalWorkerPool {
   struct Batch {
     std::unique_ptr<BackendComputation> computation;
     std::vector<std::unique_ptr<AsyncJob>> jobs{};  // Whose inputs it has.
-    bool collection_timed_out =
-        false;  // Flushed at the deadline; only counted.
+    bool collection_timed_out = false;
   };
 
   // Thread loop and batching.
   void RunBlocking();
-  // Takes `first` and more queued jobs while they fit the minibatch.
-  Batch CollectBatch(std::unique_ptr<AsyncJob> first);
-  void AddJobToBatch(BackendComputation& computation, AsyncJob& job);
+  // Waits for queued jobs and groups them into a batch up to minibatch_size.
+  // Returns std::nullopt when the queue is closed (returning any jobs popped
+  // after stop directly to their workers).
+  std::optional<Batch> CollectBatch();
+  void AddJobInputs(BackendComputation& computation, AsyncJob& job);
+  // Runs the NN computation (filling each job's results in place) and returns
+  // the completed AsyncJobs to their visit workers' inboxes.
   void EvaluateBatch(Batch batch);
-  void ReturnJobToWorker(std::unique_ptr<AsyncJob> job);
+  void SendJobCompletion(std::unique_ptr<AsyncJob> job);
 
   // Predicates.
   bool IsStopping() const { return context_.limiter.IsStopping(); }
-  bool IsStarved() const;
+  bool AreVisitWorkersStarved() const;
 
   const Context context_;
 
-  // Queue and starvation state.
+  // Eval jobs waiting to be picked up by an eval thread.
   WorkQueue<std::unique_ptr<AsyncJob>> queued_jobs_;
-  // Jobs held by collectors, not computing or returned. If these are all
-  // remaining jobs and producers are blocked, further collection depends on
-  // flushing at least one computation.
+  // Jobs currently held in partially-filled batches waiting for more jobs (not
+  // yet submitted to the backend). If every in-flight job is held here and no
+  // visit workers are active, we must flush a partial batch to avoid deadlock.
   std::atomic<size_t> jobs_in_collection_{0};
-  // Visit workers that are producing.
+  // Number of visit workers currently active (not blocked waiting for jobs to
+  // return).
   std::atomic<size_t> producing_workers_;
 
   std::vector<std::thread> threads_;
