@@ -63,8 +63,9 @@ struct Visit {
   VisitId id;
   VisitState state = VisitState::kFree;
   PositionHistory history;
-  NodeKey current_key;
-  std::vector<PathStep> path;  // Reserved edges from the origin to current_key.
+  NodeKey tip_node_key;
+  // Reserved edges from the origin to tip_node_key.
+  std::vector<PathStep> path;
 };
 
 }  // namespace lczero::lc5

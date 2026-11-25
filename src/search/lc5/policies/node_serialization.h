@@ -40,15 +40,7 @@
 
 namespace lczero::lc5 {
 
-// Serialization of a materialized Node<P> for PolicyAlgorithm's NodeStore: its
-// terminal kind, the policy's node statistics, its legal edges and the
-// statistics of its tried edges. Reservations (in_flight) and the version
-// belong to the live graph and are not stored.
-//
-// Layout (native byte order; serialized nodes are not meant to move between
-// machines): SerializedNodeHeader, P::NodeStats, LegalEdge[edges],
-// P::EdgeStats[tried] (where `tried` is deduced from the remaining byte count).
-
+// Serialization of a materialized Node<P> for PolicyAlgorithm's NodeStore.
 namespace internal {
 
 struct SerializedNodeHeader {

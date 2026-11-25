@@ -27,12 +27,12 @@
 
 #pragma once
 
+#include <absl/cleanup/cleanup.h>
 #include <absl/container/flat_hash_set.h>
 #include <absl/synchronization/mutex.h>
 #include <absl/types/span.h>
 
 #include <algorithm>
-#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -92,11 +92,6 @@ class PolicyAlgorithm final : public SearchAlgorithm {
   static constexpr size_t kMaxPvLength = 256;
   static constexpr double kMinEvictFraction = 0.1;
 
-  static bool IsBelowOrigin(const Visit& visit) { return !visit.path.empty(); }
-
-  // Records `move` on the path, advances `visit` across it, and returns true if
-  // that reaches and backs up an in-search two-fold repetition.
-  bool FollowEdge(Visit& visit, Move move, Metrics& metrics);
   void Backup(const Visit& visit, const VisitValue& value, bool exact,
               bool update_leaf, Metrics& metrics);
 
@@ -112,8 +107,13 @@ class PolicyAlgorithm final : public SearchAlgorithm {
 template <typename P>
 SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(
     Visit& visit, Metrics& metrics, bool reselect_at_parent) {
+  const auto step_edge = [&](Move move) {
+    visit.path.push_back({.key = visit.tip_node_key, .move = move});
+    visit.history.Append(move);
+    visit.tip_node_key = MakeNodeKey(visit.history, history_key_length_);
+  };
   // At the origin there is no parent edge to reselect.
-  if (reselect_at_parent && IsBelowOrigin(visit)) {
+  if (reselect_at_parent && !visit.path.empty()) {
     const PathStep parent = visit.path.back();
     // The leaf's owner has already backed up, so the parent edge holds its
     // value.
@@ -121,20 +121,37 @@ SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(
         graph_.ReselectAndReserveEdge(parent.key, parent.move, params_);
     if (reselected != parent.move) {
       metrics.visits_reselected.fetch_add(1);
-      visit.current_key = parent.key;
+      visit.tip_node_key = parent.key;
       visit.path.pop_back();
       visit.history.Pop();
-      if (FollowEdge(visit, reselected, metrics)) {
-        return RunResult::kCompleted;
-      }
+      step_edge(reselected);
     }
   }
-  for (;;) {
-    metrics.selection_node_steps.fetch_add(1);
+  size_t selection_steps = 0;
+  const absl::Cleanup flush_metrics = [&] {
     RaiseHighWater(metrics.max_selected_depth, visit.path.size() + 1);
+    if (selection_steps > 0) {
+      metrics.selection_node_steps.fetch_add(selection_steps);
+    }
+  };
+  for (;;) {
+    // Score an in-search two-fold repetition as a draw without touching its
+    // graph node, since repetition depends on the search path rather than the
+    // node.
+    const Position& pos = visit.history.Last();
+    const int search_plies = static_cast<int>(visit.path.size());
+    if (pos.GetRepetitions() == 1 && search_plies >= 4 &&
+        search_plies >= pos.GetPliesSincePrevRepetition()) {
+      metrics.terminal_visits.fetch_add(1);
+      metrics.two_fold_visits.fetch_add(1);
+      Backup(visit, TerminalValue(TerminalKind::kRepetition), /*exact=*/false,
+             /*update_leaf=*/false, metrics);
+      return RunResult::kCompleted;
+    }
+    ++selection_steps;
     // Keep selecting at the origin even when proven so its PV still deepens.
     const SelectResult selection = graph_.SelectAndReserveEdge(
-        visit.current_key, params_, /*stop_at_proven=*/IsBelowOrigin(visit));
+        visit.tip_node_key, params_, /*stop_at_proven=*/!visit.path.empty());
     switch (selection.status) {
       case SelectResult::kNodeMissing:
         return RunResult::kNeedsMaterialization;
@@ -151,9 +168,7 @@ SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(
       case SelectResult::kEdgeSelected:
         break;
     }
-    if (FollowEdge(visit, selection.move, metrics)) {
-      return RunResult::kCompleted;
-    }
+    step_edge(selection.move);
   }
 }
 
@@ -269,43 +284,17 @@ size_t PolicyAlgorithm<P>::EvictToStore(NodeStore& store, size_t max,
 }
 
 template <typename P>
-bool PolicyAlgorithm<P>::FollowEdge(Visit& visit, Move move, Metrics& metrics) {
-  visit.path.push_back({.key = visit.current_key, .move = move});
-  visit.history.Append(move);
-  visit.current_key = MakeNodeKey(visit.history, history_key_length_);
-  // Score an in-search two-fold repetition as a draw without touching its graph
-  // node, since repetition depends on the search path rather than the node.
-  const Position& pos = visit.history.Last();
-  const int search_plies = static_cast<int>(visit.path.size());
-  if (pos.GetRepetitions() == 1 && search_plies >= 4 &&
-      search_plies >= pos.GetPliesSincePrevRepetition()) {
-    RaiseHighWater(metrics.max_selected_depth, visit.path.size() + 1);
-    metrics.terminal_visits.fetch_add(1);
-    metrics.two_fold_visits.fetch_add(1);
-    Backup(visit, TerminalValue(TerminalKind::kRepetition), /*exact=*/false,
-           /*update_leaf=*/false, metrics);
-    return true;
-  }
-  return false;
-}
-
-template <typename P>
 void PolicyAlgorithm<P>::Backup(const Visit& visit, const VisitValue& value,
                                 bool exact, bool update_leaf,
                                 Metrics& metrics) {
   RaiseHighWater(metrics.max_depth, visit.path.size() + 1);
-  auto backup = P::MakeLeafBackup(value, exact);
-  if (update_leaf) {
-    const auto parent_backup = graph_.BackupLeaf(visit.current_key, backup);
-    metrics.backup_node_steps.fetch_add(1);
-    backup = parent_backup.value_or(P::MakeStaleBackup(backup));
-  } else {
-    // Skip repetition leaves and leaves already counted at installation.
-    backup = P::MakeSkipBackup(backup);
-  }
+  metrics.backup_node_steps.fetch_add(visit.path.size() + (update_leaf ? 1 : 0));
+  const auto leaf = P::MakeLeafBackup(value, exact);
+  auto backup = update_leaf ? graph_.BackupLeaf(visit.tip_node_key, leaf)
+                                  .value_or(P::MakeStaleBackup(leaf))
+                            : P::MakeSkipBackup(leaf);
   for (auto it = visit.path.rbegin(); it != visit.path.rend(); ++it) {
     backup = graph_.BackupThroughEdge(it->key, it->move, backup);
-    metrics.backup_node_steps.fetch_add(1);
   }
 }
 

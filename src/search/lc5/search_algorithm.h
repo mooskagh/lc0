@@ -76,7 +76,7 @@ class SearchAlgorithm {
   // - kCompleted: the visit is completely finished — it hit an in-graph
   //   terminal, proven node, or repetition, backed up all the way to the root,
   //   and released all edge reservations.
-  // - kNeedsMaterialization: paused at `visit.current_key` because that node
+  // - kNeedsMaterialization: paused at `visit.tip_node_key` because that node
   //   is not in the graph yet. Edge reservations are still held and no backup
   //   has happened; the caller must materialize the node and then finish the
   //   visit via BackupVisit, another RunVisit, or CancelVisit.
@@ -86,7 +86,7 @@ class SearchAlgorithm {
   enum class RunResult { kCompleted, kNeedsMaterialization };
   virtual RunResult RunVisit(Visit& visit, Metrics& metrics,
                              bool reselect_at_parent) = 0;
-  // Backs up `value` all the way from `visit.current_key` to the root for a
+  // Backs up `value` all the way from `visit.tip_node_key` to the root for a
   // visit paused at kNeedsMaterialization whose leaf was just inserted by
   // InsertNode (so `value` is already counted at the leaf), releasing all edge
   // reservations.

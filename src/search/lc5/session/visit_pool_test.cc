@@ -104,7 +104,7 @@ TEST(Lc5VisitPoolTest, InitializesAndResetsVisit) {
     EXPECT_EQ(visit.state, VisitState::kReadyDescend);
     EXPECT_EQ(visit.history.GetLength(), 1);
     EXPECT_EQ(visit.history.Last(), origin.history.Last());
-    EXPECT_EQ(visit.current_key, origin.key);
+    EXPECT_EQ(visit.tip_node_key, origin.key);
     EXPECT_TRUE(visit.path.empty());
     visit.path.push_back({.key = NodeKey{7}, .move = Move{}});
     pool.Release(*id);
@@ -112,7 +112,7 @@ TEST(Lc5VisitPoolTest, InitializesAndResetsVisit) {
     EXPECT_EQ(visit.id.value, 0u);
     EXPECT_EQ(visit.state, VisitState::kFree);
     EXPECT_EQ(visit.history.GetLength(), 0);
-    EXPECT_EQ(visit.current_key, NodeKey{});
+    EXPECT_EQ(visit.tip_node_key, NodeKey{});
     EXPECT_TRUE(visit.path.empty());
     EXPECT_EQ(pool.active(), 0u);
   }

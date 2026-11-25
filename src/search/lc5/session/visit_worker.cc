@@ -295,8 +295,8 @@ void VisitWorker::FinishVisit(Visit& visit, bool completed) {
 
 bool VisitWorker::SuspendVisit(Visit& visit) {
   const auto joined = context_.materializations.Join(
-      visit.current_key, {.id = visit.id, .worker = worker_id_},
-      [&] { return !context_.algorithm.ContainsNode(visit.current_key); });
+      visit.tip_node_key, {.id = visit.id, .worker = worker_id_},
+      [&] { return !context_.algorithm.ContainsNode(visit.tip_node_key); });
   if (!joined) return false;
   const bool owner = joined->owner;
   if (owner) {
@@ -311,7 +311,7 @@ bool VisitWorker::SuspendVisit(Visit& visit) {
   if (owner) {
     MaybeRequestEviction();
     Materialization materialization{
-        .id = joined->id, .key = visit.current_key, .history = visit.history};
+        .id = joined->id, .key = visit.tip_node_key, .history = visit.history};
     // A stored node may hold statistics, even if terminal: look it up first.
     if (context_.store) {
       queued_loads_.push_back(std::move(materialization));

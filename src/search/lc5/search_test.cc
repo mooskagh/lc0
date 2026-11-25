@@ -846,12 +846,12 @@ TEST(Lc5SearchTest, TwoFoldDrawBacksUpToRoot) {
   Visit visit{.id = {},
               .state = VisitState::kReadyDescend,
               .history = origins.front().history,
-              .current_key = origins.front().key,
+              .tip_node_key = origins.front().key,
               .path = {}};
   ASSERT_EQ(engine->RunVisit(visit, metrics, false),
             SearchAlgorithm::RunResult::kNeedsMaterialization);
   ASSERT_EQ(visit.path.size(), kNodes);
-  EXPECT_EQ(visit.current_key, cur.key);
+  EXPECT_EQ(visit.tip_node_key, cur.key);
   engine->BackupVisit(visit, draw, metrics, TerminalKind::kNonTerminal);
 
   for (size_t i = 0; i < kNodes; ++i) {

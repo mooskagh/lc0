@@ -112,7 +112,7 @@ Visit MakeVisit(const VisitOrigin& origin) {
   return {.id = {},
           .state = VisitState::kReadyDescend,
           .history = origin.history,
-          .current_key = origin.key,
+          .tip_node_key = origin.key,
           .path = {}};
 }
 
@@ -649,7 +649,7 @@ TEST(Lc5PuctTest, ReselectParentKeepsGoodEdgeOrSwitchesIntoTwoFold) {
               SearchAlgorithm::RunResult::kNeedsMaterialization);
     ASSERT_EQ(engine->RunVisit(waiter, metrics, false),
               SearchAlgorithm::RunResult::kNeedsMaterialization);
-    ASSERT_EQ(waiter.current_key, alt_key);
+    ASSERT_EQ(waiter.tip_node_key, alt_key);
 
     // Owner installs alt_key and backs up its leaf value.
     const float child_q = alt_bad_for_parent ? 0.9f : -0.9f;

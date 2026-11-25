@@ -57,7 +57,7 @@ std::optional<VisitId> VisitPool::Allocate(const VisitOrigin& origin) {
   slot.visit = Visit{.id = id,
                      .state = VisitState::kReadyDescend,
                      .history = origin.history,
-                     .current_key = origin.key,
+                     .tip_node_key = origin.key,
                      .path = {}};
   return id;
 }
