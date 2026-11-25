@@ -38,7 +38,6 @@
 #include "neural/backend.h"
 #include "search/lc5/metrics.h"
 #include "search/lc5/session/messages.h"
-#include "search/lc5/session/visit_limiter.h"
 #include "search/lc5/session/work_queue.h"
 #include "search/lc5/settings.h"
 
@@ -56,7 +55,7 @@ class EvalWorkerPool {
   struct Context {
     Backend& backend;
     const Settings::Resolved& settings;
-    VisitLimiter& limiter;
+    const std::atomic<bool>& stopping;
     Metrics& metrics;
     // Every visit worker's inbox, by worker index; jobs go back there.
     std::span<VisitWorkerInbox> visit_worker_inboxes;
@@ -102,7 +101,7 @@ class EvalWorkerPool {
   void SendJobCompletion(std::unique_ptr<AsyncJob> job);
 
   // Predicates.
-  bool IsStopping() const { return context_.limiter.IsStopping(); }
+  bool IsStopping() const { return context_.stopping.load(); }
   bool AreVisitWorkersStarved() const;
 
   const Context context_;

@@ -1253,7 +1253,6 @@ if get_option('gtest')
       executable('lc5_visit_limiter_test',
         'src/search/lc5/session/visit_limiter_test.cc',
         'src/search/lc5/session/visit_limiter.cc',
-        'src/search/lc5/session/visit_pool.cc',
         pb_files,
         include_directories: includes, link_with: lc0_lib,
         dependencies: [gtest, absl_flat_hash_map_dep, absl_synchronization_dep]),

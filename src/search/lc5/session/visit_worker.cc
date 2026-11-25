@@ -117,12 +117,13 @@ void VisitWorker::AdmitNewRootVisits() {
       CeilDiv(context_.visits.capacity(), context_.visit_worker_inboxes.size());
   const size_t count =
       std::min(kVisitsPerPass, share - std::min(share, active_visits_));
-  const std::vector<VisitId> admitted =
-      context_.limiter.AdmitVisits(worker_id_, context_.root, count);
-  active_visits_ += admitted.size();
-  for (VisitId id : admitted) {
-    ready_visits_.push_back({.id = id});
+  const size_t granted = context_.limiter.TryAcquireVisits(worker_id_, count);
+  for (size_t i = 0; i < granted; ++i) {
+    const std::optional<VisitId> id = context_.visits.Allocate(context_.root);
+    assert(id.has_value());
+    ready_visits_.push_back({.id = *id});
   }
+  active_visits_ += granted;
   RaiseHighWater(context_.metrics.visits_ready_high_water,
                  ready_visits_.size());
 }
@@ -285,7 +286,10 @@ void VisitWorker::FinishVisit(Visit& visit, bool completed) {
     context_.metrics.visits_cancelled.fetch_add(1);
   }
   --active_visits_;
+  // Release the pool slot before returning the permit so the next acquirer is
+  // guaranteed a free slot.
   context_.visits.Release(visit.id);
+  context_.limiter.ReleaseVisits(1);
   // Admission and the controller are signalled once per pass, not per visit.
   notify_admission_waiters_ = true;
 }

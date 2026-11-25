@@ -35,24 +35,24 @@
 #include <vector>
 
 #include "search/lc5/metrics.h"
-#include "search/lc5/session/visit_pool.h"
-#include "search/lc5/visit.h"
 
 namespace lczero::lc5 {
 
-// Admission control for one search session: decides whether a new visit may
-// start (not stopping, node budget left, in-flight limit).
+// Admission control for one search session: grants visit permits up to the
+// node budget and in-flight limit, and tracks workers waiting for capacity.
 class VisitLimiter {
  public:
   struct Config {
     size_t workers;
+    // Maximum visits in flight at once (at most the visit pool's capacity).
+    size_t max_active_visits;
     // Admissions allowed in total: the node budget.
     uint64_t node_limit;
     // Root visits before the search, for GetActiveVisitLimit.
     uint64_t root_visits_at_start;
     float active_visits_ratio;
   };
-  VisitLimiter(const Config& config, VisitPool& visits, Metrics& metrics);
+  VisitLimiter(const Config& config, Metrics& metrics);
   uint64_t node_limit() const { return node_limit_.load(); }
   uint64_t root_visits_at_start() const { return config_.root_visits_at_start; }
   // Lowers node_limit() to at most `limit` (e.g. 1 when stopping before the
@@ -61,13 +61,16 @@ class VisitLimiter {
 
   // Lock-free; for the hot path.
   bool IsStopping() const { return stopping_.load(); }
+  const std::atomic<bool>& stopping() const { return stopping_; }
   // Closes admission of new visits.
   void Stop();
 
-  // Starts up to `count` visits at `origin`; if blocked by the in-flight limit,
-  // marks `worker` as waiting for TakeWorkersToWake.
-  std::vector<VisitId> AdmitVisits(size_t worker, const VisitOrigin& origin,
-                                   size_t count);
+  // Grants up to `count` in-flight visit permits; if blocked by the in-flight
+  // limit, marks `worker` as waiting for TakeWorkersToWake.
+  size_t TryAcquireVisits(size_t worker, size_t count);
+  // Returns `count` in-flight visit permits previously granted by
+  // TryAcquireVisits.
+  void ReleaseVisits(size_t count);
   // Returns waiting workers to wake (up to one per free in-flight slot,
   // round-robin) and clears their waiting flag.
   std::vector<size_t> TakeWorkersToWake();
@@ -83,7 +86,6 @@ class VisitLimiter {
   bool IsAdmissionClosedLocked() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
   const Config config_;
-  VisitPool& visits_;
   Metrics& metrics_;
 
   // Guards admission and stop together: no visit is admitted after a stop.
@@ -92,6 +94,8 @@ class VisitLimiter {
   std::atomic<uint64_t> node_limit_;
   // All visits admitted in this session (not just in flight).
   uint64_t total_admitted_count_ ABSL_GUARDED_BY(mutex_) = 0;
+  // Currently held in-flight visit permits.
+  std::atomic<size_t> active_{0};
   // Per worker: whether it is waiting for an in-flight slot.
   std::vector<bool> worker_waiting_ ABSL_GUARDED_BY(mutex_);
   // Where TakeWorkersToWake starts its round-robin scan.

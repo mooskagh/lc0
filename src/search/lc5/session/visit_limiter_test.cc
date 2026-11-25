@@ -34,52 +34,53 @@
 namespace lczero::lc5 {
 namespace {
 
-VisitLimiter::Config TestConfig(size_t workers = 2, uint64_t node_limit = 100) {
+VisitLimiter::Config TestConfig(size_t workers = 2,
+                                size_t max_active_visits = 4,
+                                uint64_t node_limit = 100) {
   return {.workers = workers,
+          .max_active_visits = max_active_visits,
           .node_limit = node_limit,
           .root_visits_at_start = 0,
           .active_visits_ratio = 0.0f};
 }
 
 TEST(Lc5VisitLimiterTest, StopSetsStoppingFlag) {
-  VisitPool pool(1);
   Metrics metrics;
-  VisitLimiter limiter(TestConfig(), pool, metrics);
+  VisitLimiter limiter(TestConfig(2, 1), metrics);
   EXPECT_FALSE(limiter.IsStopping());
+  EXPECT_FALSE(limiter.stopping().load());
   limiter.Stop();
   EXPECT_TRUE(limiter.IsStopping());
+  EXPECT_TRUE(limiter.stopping().load());
 }
 
 TEST(Lc5VisitLimiterTest, AdmissionClosesOnBudgetAndOnStop) {
-  VisitPool pool(4);
   Metrics metrics;
-  VisitLimiter limiter(TestConfig(1, 2), pool, metrics);
-  EXPECT_EQ(limiter.AdmitVisits(0, {}, 1).size(), 1u);
-  const auto admitted = limiter.AdmitVisits(0, {}, 3);
-  EXPECT_EQ(admitted.size(), 1u);
+  VisitLimiter limiter(TestConfig(1, 4, 2), metrics);
+  EXPECT_EQ(limiter.TryAcquireVisits(0, 1), 1u);
+  const size_t granted = limiter.TryAcquireVisits(0, 3);
+  EXPECT_EQ(granted, 1u);
   // The budget is spent, so the worker does not wait for capacity.
-  for (const auto id : admitted) pool.Release(id);
+  limiter.ReleaseVisits(granted);
   EXPECT_TRUE(limiter.TakeWorkersToWake().empty());
 
-  VisitLimiter stopped(TestConfig(1), pool, metrics);
+  VisitLimiter stopped(TestConfig(1, 4), metrics);
   stopped.Stop();
-  EXPECT_TRUE(stopped.AdmitVisits(0, {}, 1).empty());
+  EXPECT_EQ(stopped.TryAcquireVisits(0, 1), 0u);
 }
 
 TEST(Lc5VisitLimiterTest, FullPoolWakesWaitingWorkersInTurn) {
-  VisitPool pool(2);
   Metrics metrics;
-  VisitLimiter limiter(TestConfig(3), pool, metrics);
-  const auto admitted = limiter.AdmitVisits(0, {}, 3);
-  ASSERT_EQ(admitted.size(), 2u);
-  EXPECT_TRUE(limiter.AdmitVisits(1, {}, 1).empty());
-  EXPECT_TRUE(limiter.AdmitVisits(2, {}, 1).empty());
+  VisitLimiter limiter(TestConfig(3, 2), metrics);
+  ASSERT_EQ(limiter.TryAcquireVisits(0, 3), 2u);
+  EXPECT_EQ(limiter.TryAcquireVisits(1, 1), 0u);
+  EXPECT_EQ(limiter.TryAcquireVisits(2, 1), 0u);
   EXPECT_TRUE(limiter.TakeWorkersToWake().empty());
   // One free slot wakes one waiter, then the next one in turn.
-  pool.Release(admitted[0]);
+  limiter.ReleaseVisits(1);
   EXPECT_EQ(limiter.TakeWorkersToWake(), std::vector<size_t>({0}));
   EXPECT_EQ(limiter.TakeWorkersToWake(), std::vector<size_t>({1}));
-  pool.Release(admitted[1]);
+  limiter.ReleaseVisits(1);
   EXPECT_EQ(limiter.TakeWorkersToWake(), std::vector<size_t>({2}));
   EXPECT_TRUE(limiter.TakeWorkersToWake().empty());
 }

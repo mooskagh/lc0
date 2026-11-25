@@ -28,13 +28,12 @@
 #include "search/lc5/session/visit_limiter.h"
 
 #include <algorithm>
+#include <cassert>
 
 namespace lczero::lc5 {
 
-VisitLimiter::VisitLimiter(const Config& config, VisitPool& visits,
-                           Metrics& metrics)
+VisitLimiter::VisitLimiter(const Config& config, Metrics& metrics)
     : config_(config),
-      visits_(visits),
       metrics_(metrics),
       node_limit_(config.node_limit),
       worker_waiting_(config.workers, false) {}
@@ -50,48 +49,50 @@ void VisitLimiter::Stop() {
 }
 
 size_t VisitLimiter::GetActiveVisitLimit() const {
-  if (config_.active_visits_ratio <= 0.0f) return visits_.capacity();
+  if (config_.active_visits_ratio <= 0.0f) return config_.max_active_visits;
   const double tree = static_cast<double>(config_.root_visits_at_start +
                                           metrics_.visits_completed.load());
-  return std::min(visits_.capacity(),
+  return std::min(config_.max_active_visits,
                   kMinActiveVisits +
                       static_cast<size_t>(tree * config_.active_visits_ratio));
 }
 
-std::vector<VisitId> VisitLimiter::AdmitVisits(size_t worker,
-                                               const VisitOrigin& origin,
-                                               size_t count) {
-  std::vector<VisitId> admitted;
-  admitted.reserve(count);
+size_t VisitLimiter::TryAcquireVisits(size_t worker, size_t count) {
   absl::MutexLock lock(mutex_);
   worker_waiting_[worker] = false;
-  for (size_t i = 0; i < count; ++i) {
-    if (IsAdmissionClosedLocked() ||
-        visits_.active() >= GetActiveVisitLimit()) {
-      // Shares the mutex with the capacity check in TakeWorkersToWake, so
-      // it cannot miss a release.
-      worker_waiting_[worker] = !IsAdmissionClosedLocked();
-      break;
-    }
-    const auto id = visits_.Allocate(origin);
-    if (!id) {
-      worker_waiting_[worker] = true;
-      break;
-    }
-    admitted.push_back(*id);
-    ++total_admitted_count_;
+  if (IsAdmissionClosedLocked() || count == 0) return 0;
+
+  const size_t limit = GetActiveVisitLimit();
+  const size_t active = active_.load();
+  const size_t available_slots = active < limit ? limit - active : 0;
+  const uint64_t remaining_budget = node_limit_.load() - total_admitted_count_;
+  const size_t granted = static_cast<size_t>(
+      std::min<uint64_t>({count, available_slots, remaining_budget}));
+
+  if (granted > 0) {
+    const size_t new_active = active_.fetch_add(granted) + granted;
+    total_admitted_count_ += granted;
+    metrics_.visits_admitted.fetch_add(granted);
+    RaiseHighWater(metrics_.active_visits_high_water, new_active);
   }
-  if (!admitted.empty()) {
-    metrics_.visits_admitted.fetch_add(admitted.size());
-    RaiseHighWater(metrics_.active_visits_high_water, visits_.active());
+  if (granted < count && !IsAdmissionClosedLocked()) {
+    // Shares the mutex with the capacity check in TakeWorkersToWake, so
+    // it cannot miss a release.
+    worker_waiting_[worker] = true;
   }
-  return admitted;
+  return granted;
+}
+
+void VisitLimiter::ReleaseVisits(size_t count) {
+  const size_t prev = active_.fetch_sub(count);
+  assert(prev >= count);
+  (void)prev;
 }
 
 std::vector<size_t> VisitLimiter::TakeWorkersToWake() {
   absl::MutexLock lock(mutex_);
   const size_t limit = GetActiveVisitLimit();
-  const size_t active = visits_.active();
+  const size_t active = active_.load();
   if (IsAdmissionClosedLocked() || active >= limit) return {};
 
   std::vector<size_t> wake;
