@@ -311,8 +311,7 @@ bool VisitWorker::SuspendVisit(Visit& visit) {
   context_.metrics.visits_suspended.fetch_add(1);
   if (owner) {
     MaybeRequestEviction();
-    Materialization materialization{.id = joined->id,
-                                    .key = visit.tip_node_key,
+    Materialization materialization{.key = visit.tip_node_key,
                                     .history = visit.tip_node_history};
     // A stored node may hold statistics, even if terminal: look it up first.
     if (context_.store) {
@@ -326,13 +325,13 @@ bool VisitWorker::SuspendVisit(Visit& visit) {
 
 void VisitWorker::PrepareMaterialization(Materialization materialization) {
   if (IsStopping()) {
-    CancelMaterialization(materialization.id);
+    CancelMaterialization(materialization.key);
     return;
   }
   materialization.eval = DetectTerminal(
       materialization.history, materialization.key == context_.root.key);
   if (materialization.eval.terminal != TerminalKind::kNonTerminal) {
-    CompleteMaterialization(materialization.id,
+    CompleteMaterialization(materialization.key,
                             std::move(materialization.eval));
     return;
   }
@@ -342,17 +341,13 @@ void VisitWorker::PrepareMaterialization(Materialization materialization) {
   queued_evals_.push_back(std::move(materialization));
 }
 
-void VisitWorker::CompleteMaterialization(MaterializationId materialization_id,
-                                          NodeEval eval) {
+void VisitWorker::CompleteMaterialization(NodeKey key, NodeEval eval) {
   bool accepted = false;
-  bool is_root = false;
-  const auto waiters =
-      context_.materializations.Close(materialization_id, [&](NodeKey key) {
-        is_root = key == context_.root.key;
-        accepted = context_.algorithm.InsertNode(key, eval);
-        return true;
-      });
-  if (is_root && accepted) notify_controller_ = true;
+  const auto waiters = context_.materializations.Close(key, [&] {
+    accepted = context_.algorithm.InsertNode(key, eval);
+    return true;
+  });
+  if (key == context_.root.key && accepted) notify_controller_ = true;
   assert(waiters->owner.worker == worker_id_);
   if (accepted) {
     context_.metrics.graph_nodes_created.fetch_add(1);
@@ -364,29 +359,29 @@ void VisitWorker::CompleteMaterialization(MaterializationId materialization_id,
   }
   // The owner backs up the new leaf value; waiters reselect and descend. A
   // rejected publication resumes descending for everyone.
-  const auto wake = [&](VisitWakeup wakeup, bool owner) {
-    if (accepted && owner) {
-      wakeup.kind = VisitWakeup::Kind::kBackup;
-      wakeup.value = eval.leaf;
-      wakeup.terminal = eval.terminal;
-    } else {
-      wakeup.kind = VisitWakeup::Kind::kReselectAndDescend;
-    }
-    DeliverWakeup(wakeup);
+  const auto wake = [&](MaterializationTable::Waiter waiter, bool owner) {
+    DeliverWakeup(
+        accepted && owner
+            ? VisitWakeup{.id = waiter.id,
+                          .worker = waiter.worker,
+                          .kind = VisitWakeup::Kind::kBackup,
+                          .terminal = eval.terminal,
+                          .value = eval.leaf}
+            : VisitWakeup{.id = waiter.id,
+                          .worker = waiter.worker,
+                          .kind = VisitWakeup::Kind::kReselectAndDescend});
   };
   // Wake the owner first so ProcessInbox backs it up before any waiter resumes.
   wake(waiters->owner, true);
-  for (const auto& wakeup : waiters->waiters) wake(wakeup, false);
+  for (const auto& waiter : waiters->waiters) wake(waiter, false);
 }
 
-bool VisitWorker::RestoreMaterialization(MaterializationId materialization_id,
+bool VisitWorker::RestoreMaterialization(NodeKey key,
                                          absl::Span<const uint8_t> record) {
-  bool is_root = false;
-  const auto waiters =
-      context_.materializations.Close(materialization_id, [&](NodeKey key) {
-        is_root = key == context_.root.key;
-        return context_.algorithm.RestoreNode(key, record, is_root);
-      });
+  const bool is_root = key == context_.root.key;
+  const auto waiters = context_.materializations.Close(key, [&] {
+    return context_.algorithm.RestoreNode(key, record, is_root);
+  });
   if (!waiters) return false;
   if (is_root) notify_controller_ = true;
   assert(waiters->owner.worker == worker_id_);
@@ -396,33 +391,34 @@ bool VisitWorker::RestoreMaterialization(MaterializationId materialization_id,
   MaybeRequestEviction();
   // The node has its statistics back and nothing new to back up, so the owner
   // and the waiters all select below it.
-  const auto wake = [&](VisitWakeup wakeup) {
-    wakeup.kind = VisitWakeup::Kind::kRestored;
-    DeliverWakeup(wakeup);
+  const auto wake = [&](MaterializationTable::Waiter waiter) {
+    DeliverWakeup({.id = waiter.id,
+                   .worker = waiter.worker,
+                   .kind = VisitWakeup::Kind::kRestored});
   };
   wake(waiters->owner);
-  for (const auto& wakeup : waiters->waiters) wake(wakeup);
+  for (const auto& waiter : waiters->waiters) wake(waiter);
   return true;
 }
 
-void VisitWorker::CancelMaterialization(MaterializationId materialization_id) {
+void VisitWorker::CancelMaterialization(NodeKey key) {
   // Only called on stop, for evaluations that will never be computed. The
   // owner and waiters are still alive and must be woken to cancel.
-  const auto waiters = context_.materializations.Close(
-      materialization_id, [](NodeKey) { return true; });
-  assert(waiters->owner.worker == worker_id_);
-  const auto wake = [&](VisitWakeup wakeup) {
-    wakeup.kind = VisitWakeup::Kind::kCancel;
-    DeliverWakeup(wakeup);
+  const auto waiters = context_.materializations.Close(key);
+  assert(waiters.owner.worker == worker_id_);
+  const auto wake = [&](MaterializationTable::Waiter waiter) {
+    DeliverWakeup({.id = waiter.id,
+                   .worker = waiter.worker,
+                   .kind = VisitWakeup::Kind::kCancel});
   };
-  wake(waiters->owner);
-  for (const auto& wakeup : waiters->waiters) wake(wakeup);
+  wake(waiters.owner);
+  for (const auto& waiter : waiters.waiters) wake(waiter);
 }
 
 void VisitWorker::CancelQueuedMaterializations() {
   for (auto* materializations : {&queued_loads_, &queued_evals_}) {
     for (const auto& materialization : *materializations) {
-      CancelMaterialization(materialization.id);
+      CancelMaterialization(materialization.key);
     }
     materializations->clear();
   }
@@ -503,12 +499,12 @@ void VisitWorker::FinishJob(std::unique_ptr<AsyncJob> job) {
     switch (materialization.state) {
       case Materialization::State::kEvaluated:
         SortByPrior(materialization.eval);
-        CompleteMaterialization(materialization.id,
+        CompleteMaterialization(materialization.key,
                                 std::move(materialization.eval));
         break;
       case Materialization::State::kStoreHit:
         context_.metrics.node_store_hits.fetch_add(1);
-        if (!RestoreMaterialization(materialization.id,
+        if (!RestoreMaterialization(materialization.key,
                                     materialization.record)) {
           // Rejected record: evaluate the node instead.
           context_.metrics.restores_rejected.fetch_add(1);
@@ -522,7 +518,7 @@ void VisitWorker::FinishJob(std::unique_ptr<AsyncJob> job) {
         break;
       case Materialization::State::kPending:
       case Materialization::State::kQueued:
-        CancelMaterialization(materialization.id);
+        CancelMaterialization(materialization.key);
         break;
     }
   }

@@ -48,8 +48,6 @@ namespace lczero::lc5 {
 
 // Inter-thread messages and signaling primitives for SearchSession.
 
-using MaterializationId = uint64_t;
-
 // Notification sent to a visit worker to resume or cancel a visit that was
 // waiting on node materialization.
 struct VisitWakeup {
@@ -77,7 +75,6 @@ struct Materialization {
     kQueued,     // Added to an NN computation that has not run yet.
     kEvaluated,  // `eval` holds the NN evaluation.
   };
-  MaterializationId id;     // The open materialization this completes.
   NodeKey key;              // The node to materialize.
   PositionHistory history;  // Position at the node (for terminals and NN).
   NodeEval eval{};          // Legal moves, filled with priors and value.

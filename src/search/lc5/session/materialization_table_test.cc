@@ -32,7 +32,7 @@
 namespace lczero::lc5 {
 namespace {
 
-VisitWakeup Wakeup(uint64_t id, size_t worker) {
+MaterializationTable::Waiter MakeWaiter(uint64_t id, size_t worker) {
   return {.id = VisitId{id}, .worker = worker};
 }
 
@@ -40,68 +40,60 @@ TEST(Lc5MaterializationTableTest, OwnerOpensAndWaitersJoin) {
   MaterializationTable table;
   EXPECT_TRUE(table.empty());
   const auto can_open = [] { return true; };
-  const auto owner = table.Join(NodeKey{1}, Wakeup(10, 0), can_open);
+  const auto owner = table.Join(NodeKey{1}, MakeWaiter(10, 0), can_open);
   ASSERT_TRUE(owner);
   EXPECT_TRUE(owner->owner);
-  const auto waiter = table.Join(NodeKey{1}, Wakeup(11, 1), can_open);
+  const auto waiter = table.Join(NodeKey{1}, MakeWaiter(11, 1), can_open);
   ASSERT_TRUE(waiter);
   EXPECT_FALSE(waiter->owner);
-  EXPECT_EQ(waiter->id, owner->id);
-  const auto other = table.Join(NodeKey{2}, Wakeup(12, 0), can_open);
+  EXPECT_EQ(waiter->waiters, 1u);
+  const auto other = table.Join(NodeKey{2}, MakeWaiter(12, 0), can_open);
   ASSERT_TRUE(other);
   EXPECT_TRUE(other->owner);
-  EXPECT_NE(other->id, owner->id);
 
-  const auto waiters = table.Close(owner->id, [](NodeKey key) {
-    EXPECT_EQ(key, NodeKey{1});
-    return true;
-  });
-  ASSERT_TRUE(waiters);
-  EXPECT_EQ(waiters->key, NodeKey{1});
-  EXPECT_EQ(waiters->owner.id.value, 10u);
-  ASSERT_EQ(waiters->waiters.size(), 1u);
-  EXPECT_EQ(waiters->waiters[0].id.value, 11u);
-  EXPECT_EQ(waiters->waiters[0].worker, 1u);
+  const auto waiters = table.Close(NodeKey{1});
+  EXPECT_EQ(waiters.owner.id.value, 10u);
+  ASSERT_EQ(waiters.waiters.size(), 1u);
+  EXPECT_EQ(waiters.waiters[0].id.value, 11u);
+  EXPECT_EQ(waiters.waiters[0].worker, 1u);
   EXPECT_FALSE(table.empty());
   // A closed node's next visit opens a new materialization.
-  const auto reopened = table.Join(NodeKey{1}, Wakeup(13, 0), can_open);
+  const auto reopened = table.Join(NodeKey{1}, MakeWaiter(13, 0), can_open);
   ASSERT_TRUE(reopened);
   EXPECT_TRUE(reopened->owner);
-  EXPECT_NE(reopened->id, owner->id);
-  for (const auto id : {other->id, reopened->id}) {
-    EXPECT_TRUE(table.Close(id, [](NodeKey) { return true; }));
-  }
+  table.Close(NodeKey{2});
+  table.Close(NodeKey{1});
   EXPECT_TRUE(table.empty());
 }
 
 TEST(Lc5MaterializationTableTest, CanOpenCanDecline) {
   MaterializationTable table;
-  EXPECT_FALSE(table.Join(NodeKey{1}, Wakeup(10, 0), [] { return false; }));
+  EXPECT_FALSE(
+      table.Join(NodeKey{1}, MakeWaiter(10, 0), [] { return false; }));
   EXPECT_TRUE(table.empty());
-  const auto owner = table.Join(NodeKey{1}, Wakeup(11, 0), [] { return true; });
+  const auto owner =
+      table.Join(NodeKey{1}, MakeWaiter(11, 0), [] { return true; });
   ASSERT_TRUE(owner);
   EXPECT_TRUE(owner->owner);
   // Once open, waiters join without calling can_open.
   const auto waiter =
-      table.Join(NodeKey{1}, Wakeup(12, 0), [] { return false; });
+      table.Join(NodeKey{1}, MakeWaiter(12, 0), [] { return false; });
   ASSERT_TRUE(waiter);
   EXPECT_FALSE(waiter->owner);
-  const auto waiters = table.Close(owner->id, [](NodeKey) { return true; });
-  ASSERT_TRUE(waiters);
-  EXPECT_EQ(waiters->waiters.size(), 1u);
+  const auto waiters = table.Close(NodeKey{1});
+  EXPECT_EQ(waiters.waiters.size(), 1u);
 }
 
 TEST(Lc5MaterializationTableTest, DeclinedCloseKeepsMaterializationOpen) {
   MaterializationTable table;
   const auto can_open = [] { return true; };
-  const auto owner = table.Join(NodeKey{1}, Wakeup(10, 0), can_open);
+  const auto owner = table.Join(NodeKey{1}, MakeWaiter(10, 0), can_open);
   ASSERT_TRUE(owner);
-  EXPECT_FALSE(table.Close(owner->id, [](NodeKey) { return false; }));
-  const auto waiter = table.Join(NodeKey{1}, Wakeup(11, 0), can_open);
+  EXPECT_FALSE(table.Close(NodeKey{1}, [] { return false; }));
+  const auto waiter = table.Join(NodeKey{1}, MakeWaiter(11, 0), can_open);
   ASSERT_TRUE(waiter);
   EXPECT_FALSE(waiter->owner);
-  EXPECT_EQ(waiter->id, owner->id);
-  const auto waiters = table.Close(owner->id, [](NodeKey) { return true; });
+  const auto waiters = table.Close(NodeKey{1}, [] { return true; });
   ASSERT_TRUE(waiters);
   EXPECT_EQ(waiters->waiters.size(), 1u);
   EXPECT_TRUE(table.empty());

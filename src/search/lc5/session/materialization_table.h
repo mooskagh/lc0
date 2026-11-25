@@ -33,87 +33,78 @@
 #include <cassert>
 #include <cstddef>
 #include <optional>
-#include <unordered_map>
 #include <vector>
 
 #include "search/lc5/graph/key.h"
-#include "search/lc5/session/messages.h"
+#include "search/lc5/visit.h"
 
 namespace lczero::lc5 {
 
-// A node being materialized and the visits waiting for it.
-struct MaterializationWaiters {
-  NodeKey key;        // The node being materialized.
-  VisitWakeup owner;  // The visit that started the materialization; does I/O.
-  std::vector<VisitWakeup> waiters;  // Later visits that reached the node.
-};
-
-// The open materializations, at most one per node. Any visit worker opens or
-// joins one; only its owner's worker closes it.
+// Tracks in-flight node materializations, at most one per NodeKey. Any visit
+// worker may open or join a materialization; only its owner's worker closes it.
 //
-// The callbacks run under the table's mutex, and check or install the node in
-// the graph: lock order is materializations -> one graph shard. So a visit
-// that finds no open materialization for a node also finds the node installed.
+// Callbacks run under `mutex_` to check or install the node in the graph (lock
+// order: MaterializationTable -> one graph shard), preventing a lost wakeup
+// between checking the graph and joining the table.
 class MaterializationTable {
  public:
+  struct Waiter {
+    VisitId id;
+    size_t worker;
+  };
+
+  struct Waiters {
+    Waiter owner;                   // Visit that opened the materialization.
+    std::vector<Waiter> waiters{};  // Later visits that joined it.
+  };
+
   struct Joined {
-    MaterializationId id;
-    bool owner;          // Opened the materialization.
-    size_t waiters = 0;  // Waiters on the materialization, if joined as one.
+    bool owner;          // True if this call opened the materialization.
+    size_t waiters = 0;  // Waiter count (excluding owner) when !owner.
   };
 
   // Joins the open materialization for `key`, or opens a new one if
-  // `can_open()` returns true. Returns nullopt if no materialization is open
-  // and `can_open()` declines (the node was materialized since the caller last
-  // checked).
+  // `can_open()` returns true. Returns nullopt if none is open and `can_open()`
+  // returns false (the node is already materialized).
   template <typename CanOpen>
-  std::optional<Joined> Join(NodeKey key, VisitWakeup wakeup,
-                             CanOpen&& can_open) {
+  std::optional<Joined> Join(NodeKey key, Waiter waiter, CanOpen&& can_open) {
     absl::MutexLock lock(mutex_);
-    if (const auto existing = id_by_key_.find(key);
-        existing != id_by_key_.end()) {
-      auto& waiters = materializations_.at(existing->second).waiters;
-      waiters.push_back(wakeup);
-      return Joined{
-          .id = existing->second, .owner = false, .waiters = waiters.size()};
+    if (const auto it = open_.find(key); it != open_.end()) {
+      it->second.waiters.push_back(waiter);
+      return Joined{.owner = false, .waiters = it->second.waiters.size()};
     }
     if (!can_open()) return std::nullopt;
-    const MaterializationId materialization_id = next_id_++;
-    materializations_.emplace(materialization_id,
-                              MaterializationWaiters{key, wakeup, {}});
-    id_by_key_.emplace(key, materialization_id);
-    return Joined{.id = materialization_id, .owner = true};
+    open_.emplace(key, Waiters{.owner = waiter});
+    return Joined{.owner = true};
   }
 
-  // `close(key)` gets open `materialization_id`'s node `key` its content and
-  // returns whether it did. If so, closes the materialization and returns its
-  // waiters.
-  template <typename Op>
-  std::optional<MaterializationWaiters> Close(
-      MaterializationId materialization_id, Op&& close) {
+  // Runs `on_close()` under the table mutex. If it returns true, closes `key`'s
+  // materialization and returns its owner and waiters; otherwise leaves it open
+  // and returns nullopt.
+  template <typename OnClose>
+  std::optional<Waiters> Close(NodeKey key, OnClose&& on_close) {
     absl::MutexLock lock(mutex_);
-    const auto it = materializations_.find(materialization_id);
-    assert(it != materializations_.end());
-    if (!close(it->second.key)) return std::nullopt;
-    MaterializationWaiters entry = std::move(it->second);
-    materializations_.erase(it);
-    id_by_key_.erase(entry.key);
+    const auto it = open_.find(key);
+    assert(it != open_.end());
+    if (!on_close()) return std::nullopt;
+    Waiters entry = std::move(it->second);
+    open_.erase(it);
     return entry;
+  }
+
+  // Unconditionally closes `key`'s materialization and returns its waiters.
+  Waiters Close(NodeKey key) {
+    return *Close(key, [] { return true; });
   }
 
   bool empty() const {
     absl::MutexLock lock(mutex_);
-    assert(materializations_.size() == id_by_key_.size());
-    return materializations_.empty();
+    return open_.empty();
   }
 
  private:
   mutable absl::Mutex mutex_;
-  absl::flat_hash_map<NodeKey, MaterializationId> id_by_key_
-      ABSL_GUARDED_BY(mutex_);
-  std::unordered_map<MaterializationId, MaterializationWaiters>
-      materializations_ ABSL_GUARDED_BY(mutex_);
-  MaterializationId next_id_ ABSL_GUARDED_BY(mutex_) = 1;
+  absl::flat_hash_map<NodeKey, Waiters> open_ ABSL_GUARDED_BY(mutex_);
 };
 
 }  // namespace lczero::lc5
