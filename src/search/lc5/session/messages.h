@@ -86,11 +86,6 @@ struct Materialization {
 // evaluator thread and returned to the worker's inbox upon completion.
 // `materializations` must not be reallocated between AddInput and FinishJob.
 struct AsyncJob {
-  enum class Kind {
-    kEval,  // Visit worker -> evaluator -> visit worker: run NN evaluation.
-    kLoad,  // Visit worker -> store thread -> visit worker: look up in store.
-  };
-  Kind kind;
   size_t worker;  // Owning visit worker whose inbox receives the completed job.
   // Timestamp when queued; batch deadlines are measured from the first job.
   std::chrono::steady_clock::time_point queued_at;

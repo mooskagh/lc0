@@ -84,15 +84,6 @@ void SortByPrior(NodeEval& eval) {
   }
 }
 
-// Moves up to `limit` items from the front of `from` to the back of `to`.
-template <typename T>
-void MoveFront(std::deque<T>& from, std::vector<T>& to, size_t limit) {
-  while (!from.empty() && to.size() < limit) {
-    to.push_back(std::move(from.front()));
-    from.pop_front();
-  }
-}
-
 }  // namespace
 
 VisitWorker::VisitWorker(size_t worker_id, const Context& context)
@@ -431,11 +422,14 @@ void VisitWorker::MaybeRequestEviction() {
   }
 }
 
+size_t VisitWorker::MaxItemsInFlight() const {
+  return kMaxItemsInFlightBatches *
+         static_cast<size_t>(context_.settings.minibatch_size);
+}
+
 bool VisitWorker::CanSendJob() const {
   return jobs_in_flight_ < kMaxJobsInFlight &&
-         materializations_in_flight_ <
-             kMaxItemsInFlightBatches *
-                 static_cast<size_t>(context_.settings.minibatch_size);
+         materializations_in_flight_ < MaxItemsInFlight();
 }
 
 void VisitWorker::ReportProducingStatus(bool producing) {
@@ -449,45 +443,46 @@ void VisitWorker::ReportProducingStatus(bool producing) {
 }
 
 void VisitWorker::SendJobs() {
-  if (IsStopping()) CancelQueuedMaterializations();
-  while (CanSendJob()) {
-    if (IsStopping()) CancelQueuedMaterializations();
-    auto job = BuildJob();
-    if (!job) break;
+  // Small whole jobs leave room to collect more cache misses without exceeding
+  // the backend batch. The materializations-in-flight cap bounds loads and
+  // evaluations.
+  const size_t max_job_items =
+      CeilDiv(static_cast<size_t>(context_.settings.minibatch_size),
+              kJobsPerBatch);
+  const size_t max_in_flight = MaxItemsInFlight();
+  const auto take_front = [&](std::deque<Materialization>& from) {
+    const size_t count = std::min({from.size(), max_job_items,
+                                   max_in_flight - materializations_in_flight_});
+    std::vector<Materialization> out;
+    out.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+      out.push_back(std::move(from.front()));
+      from.pop_front();
+    }
+    return out;
+  };
+
+  while (!IsStopping() && CanSendJob() && HasQueuedIo()) {
+    const bool is_load = !queued_loads_.empty();
+    auto job = std::make_unique<AsyncJob>(AsyncJob{
+        .worker = worker_id_,
+        .queued_at = std::chrono::steady_clock::now(),
+        .materializations =
+            take_front(is_load ? queued_loads_ : queued_evals_),
+    });
+
     ++jobs_in_flight_;
     materializations_in_flight_ += job->items();
     RaiseHighWater(context_.metrics.io_jobs_high_water,
                    context_.jobs_in_flight.fetch_add(1) + 1);
-    if (job->kind == AsyncJob::Kind::kEval) {
-      context_.eval_workers.PushJob(std::move(job));
-    } else {
+    if (is_load) {
       assert(context_.store);
       context_.store_jobs.Push(std::move(job));
+    } else {
+      context_.eval_workers.PushJob(std::move(job));
     }
   }
-}
-
-std::unique_ptr<AsyncJob> VisitWorker::BuildJob() {
-  // Small whole jobs leave room to collect more cache misses without exceeding
-  // the backend batch. The materializations-in-flight cap bounds loads and
-  // evaluations.
-  const size_t batch_size = context_.settings.minibatch_size;
-  const size_t limit = std::min(
-      CeilDiv(batch_size, kJobsPerBatch),
-      kMaxItemsInFlightBatches * batch_size - materializations_in_flight_);
-  auto job = std::make_unique<AsyncJob>();
-  job->worker = worker_id_;
-  job->queued_at = std::chrono::steady_clock::now();
-  if (!queued_loads_.empty()) {
-    job->kind = AsyncJob::Kind::kLoad;
-    MoveFront(queued_loads_, job->materializations, limit);
-  } else if (!queued_evals_.empty()) {
-    job->kind = AsyncJob::Kind::kEval;
-    MoveFront(queued_evals_, job->materializations, limit);
-  } else {
-    return nullptr;
-  }
-  return job;
+  if (IsStopping()) CancelQueuedMaterializations();
 }
 
 void VisitWorker::FinishJob(std::unique_ptr<AsyncJob> job) {

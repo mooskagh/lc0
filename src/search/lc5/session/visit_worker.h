@@ -149,7 +149,7 @@ class VisitWorker {
   // the inbox; FinishJob finishes it.
   void SendJobs();
   bool CanSendJob() const;
-  std::unique_ptr<AsyncJob> BuildJob();
+  size_t MaxItemsInFlight() const;
   void ReportProducingStatus(bool producing);
   void FinishJob(std::unique_ptr<AsyncJob> job);
 
