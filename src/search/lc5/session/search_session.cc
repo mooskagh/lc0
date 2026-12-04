@@ -146,7 +146,8 @@ SearchSession::~SearchSession() {
 
 void SearchSession::Start() {
   if (started_.exchange(true)) return;
-  if (limiter_.node_limit() == 0 || time_manager_.ShouldStop(start_time_)) {
+  if (limiter_.node_limit() == 0 ||
+      time_manager_.ShouldStop(steady_clock::now())) {
     Stop();
   }
   if (!IsStopping()) eviction_worker_.StartActiveSearchEviction();
@@ -163,7 +164,9 @@ void SearchSession::Start() {
 
 void SearchSession::Stop() {
   stop_requested_.store(true);
-  if (algorithm_->GetNodeSummary(root_.key).materialized) {
+  if (algorithm_->GetNodeSummary(root_.key).materialized &&
+      (limiter_.root_visits_at_start() > 0 ||
+       metrics_.visits_completed.load() > 0)) {
     limiter_.Stop();  // Close visit admission and set IsStopping().
   } else {
     limiter_.CapNodeLimit(1);  // Admit only the root visit before stopping.
@@ -241,6 +244,12 @@ void SearchSession::MaybeOutputInfo(steady_clock::time_point now,
 bool SearchSession::ShouldStop(steady_clock::time_point now) const {
   const NodeSummary root = algorithm_->GetNodeSummary(root_.key);
   if (!root.materialized) return false;
+  // For a fresh root, wait until the first root visit finishes backing up and
+  // releasing before stopping, so final output includes it.
+  if (limiter_.root_visits_at_start() == 0 &&
+      metrics_.visits_completed.load() == 0) {
+    return false;
+  }
   if (stop_requested_.load() || time_manager_.ShouldStop(now) ||
       metrics_.visits_completed.load() >= limiter_.node_limit()) {
     return true;

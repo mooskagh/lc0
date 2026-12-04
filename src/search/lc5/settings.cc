@@ -53,8 +53,9 @@ const OptionId kMaxBatchDelay{"max-batch-delay-ms", "MaxBatchDelayMs",
                               "Maximum Lc5 partial-batch delay in ms."};
 const OptionId kActiveVisitsRatio{
     "active-visits-ratio", "ActiveVisitsRatio",
-    "Live visits are limited to 16 plus this fraction of the root's visits "
-    "(and to MaxActiveVisits); 0 disables the limit."};
+    "Collision waiters on in-flight materializations are limited to 1 plus "
+    "this fraction of the root's visits past 28 (and to MaxActiveVisits); 0 "
+    "disables the limit."};
 const OptionId kGraphNodeLimit{
     "lc5-graph-node-limit", "Lc5GraphNodeLimit",
     "Lc5 graph nodes kept in RAM. Above it, stale and low-visit nodes are "
@@ -94,7 +95,7 @@ void Settings::Populate(OptionsParser* options) {
   options->Add<IntOption>(kMaxActiveVisits, 0, kMaxActiveVisitsLimit) = 0;
   options->Add<IntOption>(kHistoryKeyLength, 0, 7) = 7;
   options->Add<IntOption>(kMaxBatchDelay, 0, 100) = 20;
-  options->Add<FloatOption>(kActiveVisitsRatio, 0.0f, 100.0f) = 0.25f;
+  options->Add<FloatOption>(kActiveVisitsRatio, 0.0f, 100.0f) = 0.005f;
   options->Add<IntOption>(kGraphNodeLimit, 0, 2'000'000'000) = 10'000'000;
   options->Add<FloatOption>(kEvictionMinRecall, 0.5f, 1.0f) = 0.9999f;
   options->Add<ChoiceOption>(kNodeStore,

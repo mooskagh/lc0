@@ -2222,6 +2222,60 @@ TEST(Lc5SearchTest, EngineUsesMemoryNodeStoreWhenConfigured) {
   EXPECT_GT(CommentMetric(responder.thinking.back(), "stored"), 0u);
 }
 
+TEST(Lc5SearchTest, WaiterLimitFlushesForcedLineAndFillsBroadBatch) {
+  constexpr std::string_view kWideFen =
+      "kr6/pp6/3Q4/1Q2Q2Q/8/2Q2Q2/1Q4Q1/3RK3 w - - 0 1";
+  // 1. Broad root at tree = 1: 0 collisions, so non-colliding leaves fill the
+  //    entire 32-item minibatch despite active_visits_ratio > 0.
+  {
+    auto engine = MakeTestEngine();
+    ControlledBackend backend(ControlledBackend::Cache::kNone, false, 32);
+    RecordingResponder responder;
+    const auto root = Origin(kWideFen);
+    InsertUniformRootChildren(*engine, root, 32);
+    auto settings = TestSettings(2, 64);
+    settings.minibatch_size = 32;
+    settings.max_batch_delay_ms = 60'000;
+    settings.active_visits_ratio = 0.01f;
+    SearchSession session(engine.get(), &backend, &responder, settings,
+                          TestTimeManagement(), root, GoParams{.nodes = 32},
+                          std::chrono::steady_clock::now(), 0, nullptr);
+    session.Start();
+    session.Wait();
+    ExpectIdleFinalOutput(responder, 33);
+    ASSERT_FALSE(backend.batch_sizes.empty());
+    EXPECT_EQ(backend.batch_sizes.front(), 32u);
+    ExpectNoLeakedReservations(*engine);
+  }
+
+  // 2. Forced 1-move root at tree = 1: 1st visit opens child, 2nd visit parks
+  //    as the 1 allowed waiter -> admission pauses and flushes the 1-item batch
+  //    immediately on starvation without waiting for the 60s batch timer.
+  {
+    auto engine = MakeTestEngine();
+    ControlledBackend backend(ControlledBackend::Cache::kNone, false, 32);
+    RecordingResponder responder;
+    const auto root = Origin();
+    const Move only_move =
+        root.history.Last().GetBoard().GenerateLegalMoves()[0];
+    engine->InsertNode(root.key, {.moves = {only_move}, .priors = {1.0f}});
+    auto settings = TestSettings(2, 64);
+    settings.minibatch_size = 32;
+    settings.max_batch_delay_ms = 60'000;
+    settings.active_visits_ratio = 0.01f;
+    SearchSession session(engine.get(), &backend, &responder, settings,
+                          TestTimeManagement(), root,
+                          GoParams{.nodes = 9, .infinite = true},
+                          std::chrono::steady_clock::now(), 0, nullptr);
+    session.Start();
+    session.Wait();
+    ExpectIdleFinalOutput(responder, 10);
+    ASSERT_FALSE(backend.batch_sizes.empty());
+    EXPECT_EQ(backend.batch_sizes.front(), 1u);
+    ExpectNoLeakedReservations(*engine);
+  }
+}
+
 }  // namespace
 }  // namespace lczero::lc5
 
