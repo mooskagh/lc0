@@ -63,23 +63,28 @@ struct GameResultBounds {
 };
 
 // Running means, as in classic: each Add moves the mean towards the sample.
+// Uses double precision for q and d to avoid 32-bit float cancellation drift
+// in PuctDag's edge-replacement updates.
 struct ValueStats {
-  uint32_t visits = 0;
-  float q = 0.0f;
-  float d = 0.0f;
+  double q = 0.0;
+  double d = 0.0;
   float m = 0.0f;
+  uint32_t visits = 0;
   // Maintained by the policy during backup; Add leaves them alone.
   GameResultBounds bounds{};
+  // True on an edge that lies inside an in-search 2-fold repetition cycle,
+  // suppressing DAG divergence short-circuiting and value replacement.
+  bool has_path_dependent = false;
 
-  float Q() const { return q; }
-  float D() const { return d; }
+  float Q() const { return static_cast<float>(q); }
+  float D() const { return static_cast<float>(d); }
   float M() const { return m; }
   void Add(const VisitValue& value) {
     ++visits;
-    const float n = static_cast<float>(visits);
-    q += (value.q - q) / n;
-    d += (value.d - d) / n;
-    m += (value.m - m) / n;
+    const double n = static_cast<double>(visits);
+    q += (static_cast<double>(value.q) - q) / n;
+    d += (static_cast<double>(value.d) - d) / n;
+    m += (value.m - m) / static_cast<float>(visits);
   }
   // Retroactively shifts `count` prior visits by `delta` (e.g. when a subtree
   // becomes proven and its pre-proof visits should reflect the exact outcome).
@@ -87,15 +92,16 @@ struct ValueStats {
     if (count == 0 || visits == 0) return;
     const double scale =
         static_cast<double>(count) / static_cast<double>(visits);
-    q = std::clamp(q + static_cast<float>(scale * delta.q), -1.0f, 1.0f);
-    d = std::clamp(d + static_cast<float>(scale * delta.d), 0.0f, 1.0f);
+    q = std::clamp(q + scale * delta.q, -1.0, 1.0);
+    d = std::clamp(d + scale * delta.d, 0.0, 1.0);
     m = std::max(0.0f, m + static_cast<float>(scale * delta.m));
   }
   void SetExact(const VisitValue& value) {
-    q = value.q;
-    d = value.d;
+    q = static_cast<double>(value.q);
+    d = static_cast<double>(value.d);
     m = value.m;
   }
 };
+static_assert(sizeof(ValueStats) == 32);
 
 }  // namespace lczero::lc5

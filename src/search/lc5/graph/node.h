@@ -27,6 +27,8 @@
 
 #pragma once
 
+#include <absl/base/attributes.h>
+
 #include <cstdint>
 #include <limits>
 
@@ -51,7 +53,7 @@ static_assert(sizeof(LegalEdge) == 4);
 // Statistics and active reservations of an edge tried at least once.
 template <typename P>
 struct TriedEdge {
-  typename P::EdgeStats stats{};
+  ABSL_ATTRIBUTE_NO_UNIQUE_ADDRESS typename P::EdgeStats stats{};
   uint16_t in_flight = 0;  // Virtual loss; bounded by kMaxActiveVisitsLimit.
   static_assert(kMaxActiveVisitsLimit <=
                 std::numeric_limits<decltype(in_flight)>::max());

@@ -63,6 +63,7 @@ Node<TestPolicy> SampleNode() {
                                GameResultBounds::Exact(-0.75f, 3.0f));
   node.stats.Add({.q = -0.75f, .d = 0.25f, .m = 3.0f});
   node.tried[1].stats.Add({.q = -0.75f, .d = 0.25f, .m = 3.0f});
+  node.tried[1].stats.has_path_dependent = true;
   return node;
 }
 
@@ -107,6 +108,8 @@ TEST(Lc5NodeSerializationTest, RoundTripKeepsStatisticsAndEdges) {
     EXPECT_EQ(deserialized.tried[i].stats.visits, node.tried[i].stats.visits);
     EXPECT_EQ(deserialized.tried[i].stats.Q(), node.tried[i].stats.Q());
     EXPECT_EQ(deserialized.tried[i].stats.bounds, node.tried[i].stats.bounds);
+    EXPECT_EQ(deserialized.tried[i].stats.has_path_dependent,
+              node.tried[i].stats.has_path_dependent);
   }
   // The first backup was exact, so that edge is proven.
   EXPECT_TRUE(deserialized.tried[0].stats.bounds.Proven());

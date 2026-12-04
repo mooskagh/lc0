@@ -117,6 +117,12 @@ struct PuctPolicy {
     VisitValue value;
     GameResultBounds bounds = {};
     TerminalAdjustment adjustment = {};
+    // Remaining edges up to the repeated ancestor of an in-search 2-fold
+    // repetition cycle; > 0 while strictly inside the cycle's edges.
+    int path_dependent_plies = 0;
+    // Non-zero when forwarded from a materialized child node (used by PuctDag
+    // to detect eviction + re-materialization).
+    uint32_t child_visits = 0;
   };
 
   // Exact value corresponding to proven `bounds`.
@@ -137,20 +143,30 @@ struct PuctPolicy {
 
   // Starts backprop from a leaf; `exact` (non-repetition terminals, proven
   // nodes) sets proven bounds.
-  static BackupValue MakeLeafBackup(const VisitValue& value, bool exact) {
-    return {value, exact ? GameResultBounds::Exact(value.q, value.m)
-                         : GameResultBounds{}};
+  static BackupValue MakeLeafBackup(const VisitValue& value, bool exact,
+                                    int path_dependent_plies = 0) {
+    return {.value = value,
+            .bounds = exact ? GameResultBounds::Exact(value.q, value.m)
+                            : GameResultBounds{},
+            .path_dependent_plies = path_dependent_plies};
   }
   // Sent to the parent during backprop when skipping a node update (an
   // in-search repetition leaf, or a leaf already counted at install).
+  // `path_dependent_plies` counts the edges in the repetition cycle and is
+  // decremented as each edge is traversed in BackupThroughEdge.
   static BackupValue MakeSkipBackup(const BackupValue& backup) {
-    return {backup.value.Parent(), backup.bounds.Parent(),
-            backup.adjustment.Parent()};
+    return {.value = backup.value.Parent(),
+            .bounds = backup.bounds.Parent(),
+            .adjustment = backup.adjustment.Parent(),
+            .path_dependent_plies = backup.path_dependent_plies};
   }
   // Sent to the parent during backprop when a node is missing from the graph
-  // (evicted before backup): forwards the flipped value without bounds.
+  // (evicted before backup): forwards the flipped value without bounds as a
+  // single-visit sample so PuctDag averages instead of wiping prior visits.
   static BackupValue MakeStaleBackup(const BackupValue& backup) {
-    return {backup.value.Parent(), GameResultBounds{}};
+    return {.value = backup.value.Parent(),
+            .bounds = GameResultBounds{},
+            .child_visits = 1};
   }
 
   // The edge index to visit next; `node` is materialized, non-terminal, with
@@ -163,6 +179,13 @@ struct PuctPolicy {
   // descending; nullopt if the node is not proven or StickyEndgames is off.
   static std::optional<VisitValue> GetProvenNodeValue(const Node<Self>& node,
                                                       const Params& params);
+  // Optional DAG divergence short-circuit: returns a parent-frame backup if
+  // `node` has diverged from the parent's cached `incoming_edge_stats`.
+  static std::optional<BackupValue> GetDivergentChildBackup(
+      const Node<Self>& /*node*/, const EdgeStats& /*incoming_edge_stats*/,
+      const Params& /*params*/) {
+    return std::nullopt;
+  }
   // Whether the node's result is proven and StickyEndgames is on.
   static bool IsNodeDecided(const Node<Self>& node, const Params& params) {
     return params.sticky_endgames && node.stats.bounds.Proven();
