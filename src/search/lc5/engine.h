@@ -65,8 +65,9 @@ class Lc5Engine final : public SearchBase {
   // Owns the graph, kept for the whole game; recreated when Lc5Policy changes.
   std::unique_ptr<SearchAlgorithm> algorithm_;
   std::string algorithm_policy_;
-  // Cold store for evicted nodes, created once Lc5GraphNodeLimit is set.
+  // Cold store for evicted nodes, controlled by Lc5NodeStore.
   std::unique_ptr<NodeStore> node_store_;
+  NodeStoreKind node_store_kind_ = NodeStoreKind::kNone;
   // The current search, or the last one until the next go.
   std::unique_ptr<SearchSession> session_;
   // The start position the graph belongs to.

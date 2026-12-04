@@ -68,8 +68,9 @@ struct Metrics {
   std::atomic<uint64_t> node_store_hits{0};
   std::atomic<uint64_t> node_store_misses{0};
   std::atomic<uint64_t> node_store_evict_batches{0};
-  // Nodes moved from the graph to the store, and back.
+  // Nodes evicted from the graph, written to the cold store, and restored.
   std::atomic<uint64_t> nodes_evicted{0};
+  std::atomic<uint64_t> nodes_stored{0};
   std::atomic<uint64_t> nodes_restored{0};
   // Eviction candidates that changed before they could be erased.
   std::atomic<uint64_t> evictions_skipped{0};

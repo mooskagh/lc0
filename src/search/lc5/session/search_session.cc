@@ -35,7 +35,6 @@
 #include <memory>
 #include <optional>
 #include <utility>
-#include <variant>
 #include <vector>
 
 namespace lczero::lc5 {
@@ -43,11 +42,10 @@ namespace {
 
 using std::chrono::steady_clock;
 constexpr auto kInfoInterval = std::chrono::seconds(1);
-// How often the controller polls for info changes, smart pruning and eviction.
+// How often the controller polls for info changes and smart pruning.
 constexpr auto kControllerInterval = std::chrono::milliseconds(10);
 // Root visits are counted in uint32_t; classic caps a search the same way.
 constexpr uint64_t kMaxRootVisits = 4'000'000'000;
-constexpr size_t kMaxEvictionBatch = 16'384;
 
 // Visits a search may complete: `go nodes`, if given and not pondering, but
 // never so many that the root's visit count would overflow, and at least one if
@@ -106,6 +104,14 @@ SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
       visit_pool_(settings_.max_active_visits),
       limiter_(MakeLimiterConfig(settings_, go_params, *algorithm_, root_.key),
                metrics_),
+      eviction_worker_({
+          .algorithm = algorithm_,
+          .store = store_,
+          .keep = root_.key,
+          .max_graph_size = settings_.graph_node_limit,
+          .min_recall = settings_.eviction_min_recall,
+          .metrics = &metrics_,
+      }),
       visit_worker_inboxes_(settings_.threads),
       eval_workers_({.backend = *backend_,
                      .settings = settings_,
@@ -126,7 +132,8 @@ SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
       .eval_workers = eval_workers_,
       .store_jobs = store_jobs_,
       .jobs_in_flight = jobs_in_flight_,
-      .controller_signal = controller_signal_};
+      .controller_signal = controller_signal_,
+      .eviction_worker = &eviction_worker_};
   for (size_t i = 0; i < visit_worker_inboxes_.size(); ++i) {
     visit_workers_.push_back(std::make_unique<VisitWorker>(i, context));
   }
@@ -142,6 +149,7 @@ void SearchSession::Start() {
   if (limiter_.node_limit() == 0 || time_manager_.ShouldStop(start_time_)) {
     Stop();
   }
+  if (!IsStopping()) eviction_worker_.Start();
   if (store_) {
     for (int i = 0; i < settings_.eval_threads; ++i) {
       store_threads_.emplace_back(&SearchSession::RunStoreWorkerBlocking, this);
@@ -191,7 +199,6 @@ void SearchSession::RunControllerWorkerBlocking() {
       limiter_.CapNodeLimit(1);
     }
     if (!IsStopping() && ShouldStop(now)) limiter_.Stop();
-    SendEvictionJob();
     if (!IsStopping()) MaybeOutputInfo(now, next_info);
     if (IsStopping() && !responded) {
       RespondBestMove();
@@ -274,7 +281,7 @@ void SearchSession::RespondBestMove() {
 
 bool SearchSession::IsFullyDrained() {
   if (visit_pool_.active() != 0 || !materializations_.empty()) return false;
-  if (jobs_in_flight_.load() != 0 || evictions_in_flight_.load() != 0) {
+  if (jobs_in_flight_.load() != 0) {
     return false;
   }
   // Workers may hold unpublished local materializations. Require their
@@ -291,6 +298,7 @@ void SearchSession::JoinThreads() {
   store_jobs_.Close();
   for (auto& thread : store_threads_) thread.join();
   eval_workers_.Join();
+  eviction_worker_.SetSearchInactive();
 }
 
 ThinkingInfo SearchSession::BuildThinkingInfo(bool final) const {
@@ -315,7 +323,7 @@ ThinkingInfo SearchSession::BuildThinkingInfo(bool final) const {
 }
 
 //////////////////////////////////////////////////////////////////////////////
-// Store threads: they run load jobs and return them, and evictions.
+// Store threads: they run load jobs and return them.
 //////////////////////////////////////////////////////////////////////////////
 
 void SearchSession::SendJobCompletion(std::unique_ptr<AsyncJob> job) {
@@ -324,13 +332,8 @@ void SearchSession::SendJobCompletion(std::unique_ptr<AsyncJob> job) {
 }
 
 void SearchSession::RunStoreWorkerBlocking() {
-  StoreJob job;
-  while (store_jobs_.Pop(&job)) {
-    if (const auto* eviction = std::get_if<EvictionJob>(&job)) {
-      RunEvictionJob(*eviction);
-      continue;
-    }
-    auto& load = std::get<std::unique_ptr<AsyncJob>>(job);
+  std::unique_ptr<AsyncJob> load;
+  while (store_jobs_.Pop(&load)) {
     if (!IsStopping()) RunLoadJob(*load);
     SendJobCompletion(std::move(load));
   }
@@ -354,34 +357,6 @@ void SearchSession::RunLoadJob(AsyncJob& job) {
   }
   metrics_.node_store_load_batches.fetch_add(1);
   metrics_.node_store_load_keys.fetch_add(keys.size());
-}
-
-void SearchSession::SendEvictionJob() {
-  if (!HasNodeLimit() || IsStopping() || evictions_in_flight_.load() > 0)
-    return;
-  controller_signal_.TakeEvictionRequests();
-  const size_t limit = settings_.graph_node_limit;
-  // Evict down to a low-water mark, in bounded batches so loads interleave.
-  const size_t target = limit - limit / 10;
-  const size_t size = algorithm_->GetGraphSize();
-  if (size <= target || (size <= limit && !evicting_.load())) {
-    evicting_.store(false);
-    return;
-  }
-  evicting_.store(true);
-  evictions_in_flight_.fetch_add(1);
-  store_jobs_.Push(
-      EvictionJob{.count = std::min(size - target, kMaxEvictionBatch)});
-}
-
-void SearchSession::RunEvictionJob(const EvictionJob& job) {
-  assert(store_);
-  if (algorithm_->EvictToStore(*store_, job.count, root_.key, metrics_) == 0) {
-    evicting_.store(false);
-  }
-  // The controller may queue the next round, or finish draining.
-  evictions_in_flight_.fetch_sub(1);
-  controller_signal_.Notify();
 }
 
 }  // namespace lczero::lc5

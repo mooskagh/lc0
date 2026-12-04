@@ -30,12 +30,10 @@
 #include <absl/synchronization/mutex.h>
 #include <absl/time/time.h>
 
-#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <variant>
 #include <vector>
 
 #include "chess/position.h"
@@ -93,15 +91,6 @@ struct AsyncJob {
   size_t items() const { return materializations.size(); }
 };
 
-// One-way request from the controller to a store thread to evict `count` nodes
-// from the graph to the store.
-struct EvictionJob {
-  size_t count;
-};
-
-// A task queued for a store thread: either a node-load batch or an eviction.
-using StoreJob = std::variant<std::unique_ptr<AsyncJob>, EvictionJob>;
-
 // Per-visit-worker message queue for completed `AsyncJob`s, `VisitWakeup`s,
 // and control signals. Locking and unlocking `mutex` wakes the worker if its
 // wait condition becomes true.
@@ -156,15 +145,9 @@ class ControllerSignal {
         absl::FromChrono(deadline - std::chrono::steady_clock::now()));
   }
 
-  // Flags that the graph exceeded its node limit. Returns true if this is the
-  // first request since `TakeEvictionRequests()` (caller should `Notify()`).
-  bool RequestEviction() { return !eviction_requested_.exchange(true); }
-  void TakeEvictionRequests() { eviction_requested_.store(false); }
-
  private:
   absl::Mutex mutex_;
   uint64_t generation_ ABSL_GUARDED_BY(mutex_) = 0;
-  std::atomic<bool> eviction_requested_{false};
 };
 
 }  // namespace lczero::lc5

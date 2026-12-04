@@ -33,7 +33,6 @@
 #include "chess/callbacks.h"
 #include "chess/uciloop.h"
 #include "search/lc5/settings.h"
-#include "search/lc5/store/memory_node_store.h"
 #include "search/register.h"
 #include "utils/exception.h"
 
@@ -50,6 +49,7 @@ void Lc5Engine::AbortAndWait() {
 }
 
 void Lc5Engine::ClearGraph() {
+  session_.reset();
   if (algorithm_) algorithm_->Clear();
   if (node_store_) node_store_->Clear();
 }
@@ -98,14 +98,15 @@ void Lc5Engine::StartSearch(const GoParams& params) {
     algorithm_ = MakeSearchAlgorithm(policy);
     algorithm_policy_ = policy;
     node_store_.reset();
+    node_store_kind_ = NodeStoreKind::kNone;
   }
   algorithm_->Configure(*options_, backend_->GetAttributes());
   const Settings settings(*options_);
   const Settings::Resolved resolved =
       settings.Resolve(backend_->GetAttributes());
-  // Kept when the limit is lifted: the graph may still miss stored nodes.
-  if (resolved.graph_node_limit > 0 && !node_store_) {
-    node_store_ = std::make_unique<MemoryNodeStore>();
+  if (node_store_kind_ != resolved.node_store) {
+    node_store_ = MakeNodeStore(resolved.node_store);
+    node_store_kind_ = resolved.node_store;
   }
   VisitOrigin root{
       .key = MakeNodeKey(*root_history_, settings.history_key_length()),

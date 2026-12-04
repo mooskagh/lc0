@@ -35,6 +35,7 @@
 #include <array>
 #include <bit>
 #include <cstddef>
+#include <limits>
 #include <vector>
 
 #include "search/lc5/policies/puct.h"
@@ -297,11 +298,12 @@ TEST(Lc5GraphTest, ClearResetsSizeAndAllowsReuse) {
     graph.InsertNode(NodeKey{hash}, eval);
   }
   EXPECT_EQ(graph.Size(), 32u);
-  Graph::EvictCursor cursor;
-  EXPECT_EQ(graph.Size(), graph.FindEvictableNodes(&cursor, 64, 1.0).size());
   graph.Clear();
   EXPECT_EQ(graph.Size(), 0u);
-  EXPECT_TRUE(graph.FindEvictableNodes(&cursor, 64, 1.0).empty());
+  const auto after_clear = graph.EvictNodes(64, 1.0, 0, NodeKey{999},
+                                            /*collect_for_store=*/false);
+  EXPECT_EQ(after_clear.erased, 0u);
+  EXPECT_TRUE(after_clear.to_store.empty());
   graph.Clear();
   EXPECT_EQ(graph.Size(), 0u);
   EXPECT_TRUE(graph.InsertNode(NodeKey{0}, eval));
@@ -621,141 +623,255 @@ TEST(Lc5GraphTest, EraseDrawByRuleNodeDropsOnlyRuleDrawStubs) {
   EXPECT_EQ(graph.Size(), 3u);
 }
 
-TEST(Lc5GraphTest, FindEvictableNodesSkipReservedNodes) {
+TEST(Lc5GraphTest, EpochUpdatesAndBumpsVersion) {
+  Graph graph;
+  const auto params = TestParams();
+  const Move move = M(kFileA, kFileA);
+  const NodeKey normal{10}, terminal{20}, proven_parent{30}, proven_child{31};
+
+  ASSERT_TRUE(graph.InsertNode(normal, {.moves = {move}, .priors = {1.0f}},
+                               /*epoch=*/3));
+  EXPECT_EQ(graph.SnapshotNode(normal)->epoch, 3u);
+
+  // TouchNode with same epoch does not bump version; new epoch bumps version.
+  const uint32_t v0 = graph.SnapshotNode(normal)->version;
+  graph.TouchNode(normal, 3);
+  EXPECT_EQ(graph.SnapshotNode(normal)->version, v0);
+  graph.TouchNode(normal, 5);
+  EXPECT_EQ(graph.SnapshotNode(normal)->epoch, 5u);
+  EXPECT_GT(graph.SnapshotNode(normal)->version, v0);
+  EXPECT_FALSE(graph.EraseNode(normal, v0));
+
+  // SelectAndReserveEdge updates epoch on terminal hit and bumps version.
+  ASSERT_TRUE(graph.InsertNode(terminal,
+                               {.terminal = TerminalKind::kCheckmate,
+                                .leaf = TerminalValue(TerminalKind::kCheckmate),
+                                .moves = {},
+                                .priors = {}},
+                               /*epoch=*/1));
+  const uint32_t term_v = graph.SnapshotNode(terminal)->version;
+  const auto term_sel =
+      graph.SelectAndReserveEdge(terminal, params, false, /*epoch=*/6);
+  EXPECT_EQ(term_sel.status, SelectResult::kNodeTerminal);
+  EXPECT_EQ(graph.SnapshotNode(terminal)->epoch, 6u);
+  EXPECT_GT(graph.SnapshotNode(terminal)->version, term_v);
+  EXPECT_FALSE(graph.EraseNode(terminal, term_v));
+
+  // SelectAndReserveEdge updates epoch on proven hit and bumps version.
+  ASSERT_TRUE(graph.InsertNode(
+      proven_parent, {.moves = {move}, .priors = {1.0f}}, /*epoch=*/2));
+  ASSERT_TRUE(graph.InsertNode(proven_child,
+                               {.terminal = TerminalKind::kCheckmate,
+                                .leaf = TerminalValue(TerminalKind::kCheckmate),
+                                .moves = {},
+                                .priors = {}},
+                               /*epoch=*/2));
+  ASSERT_EQ(
+      graph.SelectAndReserveEdge(proven_parent, params, false, /*epoch=*/2)
+          .status,
+      SelectResult::kEdgeSelected);
+  const auto from_child = graph.BackupLeaf(
+      proven_child,
+      TestPolicy::MakeLeafBackup(TerminalValue(TerminalKind::kCheckmate),
+                                 true));
+  ASSERT_TRUE(from_child);
+  graph.BackupThroughEdge(proven_parent, move, *from_child);
+  auto sticky_params = params;
+  sticky_params.sticky_endgames = true;
+  const uint32_t proven_v = graph.SnapshotNode(proven_parent)->version;
+  const auto proven_sel = graph.SelectAndReserveEdge(
+      proven_parent, sticky_params, /*stop_at_proven=*/true, /*epoch=*/7);
+  EXPECT_EQ(proven_sel.status, SelectResult::kNodeProven);
+  EXPECT_EQ(graph.SnapshotNode(proven_parent)->epoch, 7u);
+  EXPECT_GT(graph.SnapshotNode(proven_parent)->version, proven_v);
+  EXPECT_FALSE(graph.EraseNode(proven_parent, proven_v));
+
+  // Restore sets epoch to the provided epoch.
+  auto restored = *graph.SnapshotNode(normal);
+  ASSERT_TRUE(graph.EraseNode(normal, restored.version));
+  ASSERT_TRUE(graph.InsertNode(normal, std::move(restored), /*epoch=*/9));
+  EXPECT_EQ(graph.SnapshotNode(normal)->epoch, 9u);
+}
+
+TEST(Lc5GraphTest, EvictNodesSkipReservedNodesAndCollectMultiVisitForStore) {
   Graph graph;
   const auto params = TestParams();
   const NodeKey reserved{2}, idle{4};
   for (const NodeKey key : {reserved, idle}) {
     graph.InsertNode(key, {.moves = {M(kFileA, kFileA)}, .priors = {1.0f}});
   }
+  // Give `idle` a second visit so collect_for_store collects it instead of
+  // erasing in place.
+  ASSERT_TRUE(graph.BackupLeaf(
+      idle,
+      TestPolicy::MakeLeafBackup({.q = 0.0f, .d = 1.0f, .m = 0.0f}, false)));
   ASSERT_EQ(graph.SelectAndReserveEdge(reserved, params, false).status,
             SelectResult::kEdgeSelected);
   EXPECT_EQ(graph.SnapshotNode(reserved)->in_flight, 1u);
-  Graph::EvictCursor cursor;
-  const auto candidates = graph.FindEvictableNodes(&cursor, 10, 1.0);
-  ASSERT_EQ(candidates.size(), 1u);
-  EXPECT_EQ(candidates[0].first, idle);
+  const auto scan = graph.EvictNodes(10, 1.0, /*current_epoch=*/0,
+                                     /*keep=*/NodeKey{999},
+                                     /*collect_for_store=*/true);
+  EXPECT_EQ(scan.erased, 0u);
+  ASSERT_EQ(scan.to_store.size(), 1u);
+  EXPECT_EQ(scan.to_store[0].first, idle);
   const auto node = graph.SnapshotNode(idle);
-  EXPECT_EQ(candidates[0].second.version, node->version);
-  EXPECT_EQ(candidates[0].second.stats.visits, node->stats.visits);
-  ASSERT_EQ(candidates[0].second.edges.size(), node->edges.size());
-  EXPECT_EQ(candidates[0].second.edges[0].move, node->edges[0].move);
-  // Nothing is erased until the eviction is confirmed.
+  EXPECT_EQ(scan.to_store[0].second.version, node->version);
+  EXPECT_EQ(scan.to_store[0].second.stats.visits, node->stats.visits);
+  ASSERT_EQ(scan.to_store[0].second.edges.size(), node->edges.size());
+  EXPECT_EQ(scan.to_store[0].second.edges[0].move, node->edges[0].move);
+  // Multi-visit store candidates are not erased until EraseNode confirms.
   EXPECT_EQ(graph.Size(), 2u);
 }
 
-TEST(Lc5GraphTest, FindEvictableNodesPreferFewVisits) {
-  Graph graph;
-  const auto params = TestParams();
-  // All keys in one shard (the graph's shard index is the top bits of a
-  // Fibonacci hash), so the fraction applies to them together.
-  constexpr size_t kShards =
-      std::tuple_size_v<decltype(Graph::EvictCursor::next_keys)>;
-  std::vector<NodeKey> keys;
-  for (uint64_t i = 0; keys.size() < 4; ++i) {
-    if ((i * 11400714819323198485ull) >> (64 - std::countr_zero(kShards)) ==
-        0) {
-      keys.push_back(NodeKey{i});
-    }
-  }
-  for (size_t i = 0; i < keys.size(); ++i) {
-    graph.InsertNode(keys[i], {.moves = {M(kFileA, kFileA)}, .priors = {1.0f}});
-    for (size_t visit = 0; visit < 3 - i % 3 + (i == 3 ? 5 : 0); ++visit) {
-      const auto selected = graph.SelectAndReserveEdge(keys[i], params, false);
-      graph.BackupThroughEdge(
-          keys[i], selected.move,
-          TestPolicy::MakeLeafBackup({.q = 0.0f, .d = 1.0f, .m = 0.0f}, false));
-    }
-  }
-  Graph::EvictCursor cursor;
-  const auto candidates = graph.FindEvictableNodes(&cursor, 2, 0.5);
-  ASSERT_EQ(candidates.size(), 2u);
-  std::vector<uint32_t> visits;
-  for (const auto& candidate : candidates) {
-    visits.push_back(graph.SnapshotNode(candidate.first)->stats.visits);
-  }
-  absl::c_sort(visits);
-  // Visits are 4, 3, 2 and 9; the two lowest are taken.
-  EXPECT_EQ(visits, (std::vector<uint32_t>{2, 3}));
-}
-
-TEST(Lc5GraphTest, FindEvictableNodesStreamsWindowsAndAlternatesShards) {
-  constexpr size_t kWindow = 4096;
-  constexpr size_t kShard0Count = 2 * kWindow + 100;
-  constexpr size_t kShard1Count = kWindow + 50;
-  constexpr size_t kShards =
-      std::tuple_size_v<decltype(Graph::EvictCursor::next_keys)>;
-  const auto shard_of = [](uint64_t hash) {
-    return (hash * 11400714819323198485ull) >>
-           (64 - std::countr_zero(kShards));
-  };
-
+TEST(Lc5GraphTest, EvictNodesInPlaceVsStoreAndKeepExclusion) {
   Graph graph;
   const NodeEval eval{.moves = {M(kFileA, kFileA)}, .priors = {1.0f}};
-  size_t in_shard0 = 0, in_shard1 = 0;
-  // Starts at 0 so NodeKey{0} is present in shard 0.
-  for (uint64_t i = 0; in_shard0 < kShard0Count || in_shard1 < kShard1Count;
-       ++i) {
-    const size_t shard = shard_of(i);
-    if (shard == 0 && in_shard0 < kShard0Count) {
-      graph.InsertNode(NodeKey{i}, eval);
-      ++in_shard0;
-    } else if (shard == 1 && in_shard1 < kShard1Count) {
-      graph.InsertNode(NodeKey{i}, eval);
-      ++in_shard1;
+  const NodeKey keep{1}, one_visit{2}, multi_visit{3};
+  ASSERT_TRUE(graph.InsertNode(keep, eval));
+  ASSERT_TRUE(graph.InsertNode(one_visit, eval));
+  ASSERT_TRUE(graph.InsertNode(multi_visit, eval));
+  ASSERT_TRUE(graph.BackupLeaf(
+      multi_visit,
+      TestPolicy::MakeLeafBackup({.q = 0.0f, .d = 1.0f, .m = 0.0f}, false)));
+
+  // With collect_for_store=true: visits==1 erases in place, visits>=2 goes to
+  // to_store, and `keep` is untouched.
+  const auto scan = graph.EvictNodes(10, 1.0, /*current_epoch=*/0, keep,
+                                     /*collect_for_store=*/true);
+  EXPECT_EQ(scan.erased, 1u);
+  EXPECT_FALSE(graph.ContainsNode(one_visit));
+  ASSERT_EQ(scan.to_store.size(), 1u);
+  EXPECT_EQ(scan.to_store[0].first, multi_visit);
+  EXPECT_TRUE(graph.ContainsNode(multi_visit));
+  EXPECT_TRUE(graph.ContainsNode(keep));
+  EXPECT_EQ(graph.Size(), 2u);
+
+  // With collect_for_store=false: multi-visit nodes also erase directly in
+  // place, while `keep` remains protected.
+  const auto direct = graph.EvictNodes(10, 1.0, /*current_epoch=*/0, keep,
+                                       /*collect_for_store=*/false);
+  EXPECT_EQ(direct.erased, 1u);
+  EXPECT_TRUE(direct.to_store.empty());
+  EXPECT_FALSE(graph.ContainsNode(multi_visit));
+  EXPECT_TRUE(graph.ContainsNode(keep));
+  EXPECT_EQ(graph.Size(), 1u);
+}
+
+TEST(Lc5GraphTest, EvictNodesRanksOldestEpochFirstThenFewestVisits) {
+  // Direct EvictionRank ordering checks (including uint16_t wrap-around).
+  EXPECT_LT(MakeEvictionRank(/*node_epoch=*/2, /*visits=*/10000,
+                             /*current_epoch=*/10),
+            MakeEvictionRank(/*node_epoch=*/6, /*visits=*/1,
+                             /*current_epoch=*/10));
+  EXPECT_LT(MakeEvictionRank(/*node_epoch=*/65530, /*visits=*/5000,
+                             /*current_epoch=*/1),
+            MakeEvictionRank(/*node_epoch=*/65535, /*visits=*/1,
+                             /*current_epoch=*/1));
+  EXPECT_LT(MakeEvictionRank(/*node_epoch=*/10, /*visits=*/5,
+                             /*current_epoch=*/10),
+            MakeEvictionRank(/*node_epoch=*/10, /*visits=*/20,
+                             /*current_epoch=*/10));
+
+  // Verify GameGraph::EvictNodes prefers older epochs over newer ones and
+  // fewer visits over more visits through the public interface alone.
+  Graph graph;
+  const NodeEval eval{.moves = {M(kFileA, kFileA)}, .priors = {1.0f}};
+  const auto leaf_backup =
+      TestPolicy::MakeLeafBackup({.q = 0.0f, .d = 1.0f, .m = 0.0f}, false);
+  constexpr uint64_t kPerGroup = 2048;
+  // Group 0: old epoch (4), high visits (10) -> should evict first.
+  // Group 1: current epoch (10), low visits (2) -> should evict second.
+  // Group 2: current epoch (10), high visits (10) -> should stay longest.
+  for (uint64_t i = 0; i < kPerGroup; ++i) {
+    ASSERT_TRUE(graph.InsertNode(NodeKey{i}, eval, /*epoch=*/4));
+    for (int v = 1; v < 10; ++v) graph.BackupLeaf(NodeKey{i}, leaf_backup);
+
+    ASSERT_TRUE(graph.InsertNode(NodeKey{kPerGroup + i}, eval, /*epoch=*/10));
+    graph.BackupLeaf(NodeKey{kPerGroup + i}, leaf_backup);
+
+    ASSERT_TRUE(
+        graph.InsertNode(NodeKey{2 * kPerGroup + i}, eval, /*epoch=*/10));
+    for (int v = 1; v < 10; ++v) {
+      graph.BackupLeaf(NodeKey{2 * kPerGroup + i}, leaf_backup);
     }
   }
-  ASSERT_TRUE(graph.ContainsNode(NodeKey{0}));
-  ASSERT_EQ(graph.Size(), kShard0Count + kShard1Count);
 
-  Graph::EvictCursor cursor;
-  // Without erasing, each shard sweeps every one of its keys (including 0 in
-  // shard 0) with no repeats per revolution, then wraps back to begin().
-  std::array<absl::flat_hash_set<NodeKey>, 2> seen;
-  std::array<size_t, 2> revolutions{};
-  while (revolutions[0] < 2 || revolutions[1] < 2) {
-    const auto batch = graph.FindEvictableNodes(&cursor, kWindow, 1.0);
-    ASSERT_FALSE(batch.empty());
-    for (const auto& [key, _] : batch) {
-      const size_t s = shard_of(key.hash);
-      ASSERT_LT(s, 2u);
-      EXPECT_TRUE(seen[s].insert(key).second);
-      if (seen[s].size() == (s == 0 ? kShard0Count : kShard1Count)) {
-        if (s == 0) {
-          EXPECT_TRUE(seen[0].contains(NodeKey{0}));
-        }
-        seen[s].clear();
-        ++revolutions[s];
-      }
+  const auto count_remaining = [&](uint64_t start) {
+    size_t n = 0;
+    for (uint64_t i = 0; i < kPerGroup; ++i) {
+      if (graph.ContainsNode(NodeKey{start + i})) ++n;
     }
-  }
-
-  // With erasing between windows, shard 0 and shard 1 alternate until empty.
-  cursor = {};
-  const auto erase_all = [&](const auto& batch) {
-    for (const auto& [key, node] : batch) {
-      EXPECT_TRUE(graph.EraseNode(key, node.version));
-    }
+    return n;
   };
-  const auto first = graph.FindEvictableNodes(&cursor, kWindow, 1.0);
-  ASSERT_EQ(first.size(), kWindow);
-  EXPECT_EQ(shard_of(first.front().first.hash), 0u);
-  erase_all(first);
 
-  const auto second = graph.FindEvictableNodes(&cursor, kWindow, 1.0);
-  ASSERT_EQ(second.size(), kWindow);
-  EXPECT_EQ(shard_of(second.front().first.hash), 1u);
-  erase_all(second);
+  // Evict ~1/3 of the graph: old-epoch nodes should be evicted far more than
+  // current-epoch nodes, and low-visit nodes more than high-visit nodes.
+  const auto scan =
+      graph.EvictNodes(kPerGroup, 1.0 / 3.0, /*current_epoch=*/10,
+                       /*keep=*/NodeKey{9999999}, /*collect_for_store=*/false);
+  EXPECT_GT(scan.erased, 0u);
+  const size_t old_rem = count_remaining(0);
+  const size_t low_rem = count_remaining(kPerGroup);
+  const size_t high_rem = count_remaining(2 * kPerGroup);
+  EXPECT_LT(old_rem, low_rem);
+  EXPECT_LT(low_rem, high_rem);
+}
 
-  const auto third = graph.FindEvictableNodes(&cursor, kWindow, 1.0);
-  ASSERT_EQ(third.size(), kWindow);
-  EXPECT_EQ(shard_of(third.front().first.hash), 0u);
-  erase_all(third);
+TEST(Lc5GraphTest, ReuseHistoryAndEvictStaleNodes) {
+  // ReuseHistory computes exact global stale-age cutoffs and never returns a
+  // cutoff older than the elapsed epochs.
+  ReuseHistory reuse;
+  EXPECT_EQ(reuse.StaleAgeCutoff(/*current_root_visits=*/1000, 0.99f), 0u);
+  // 500 -> 1000 every move (r = 0.5): 0.5^7 = 0.0078 <= 0.01 -> cutoff = 7.
+  for (int i = 0; i < 6; ++i) reuse.Advance(1000, 500);
+  EXPECT_EQ(reuse.StaleAgeCutoff(/*current_root_visits=*/1000, 0.99f), 0u);
+  reuse.Advance(1000, 500);
+  EXPECT_EQ(reuse.StaleAgeCutoff(/*current_root_visits=*/1000, 0.99f), 7u);
+  EXPECT_EQ(reuse.StaleAgeCutoff(/*current_root_visits=*/1000, 1.0f), 0u);
+  // Surprise move (0 -> 100): cutoff = 1 immediately.
+  reuse.Advance(1000, 0);
+  EXPECT_EQ(reuse.StaleAgeCutoff(/*current_root_visits=*/100, 0.9999f), 1u);
 
-  const auto fourth = graph.FindEvictableNodes(&cursor, kWindow, 1.0);
-  ASSERT_EQ(fourth.size(), 150u);
-  erase_all(fourth);
-  EXPECT_EQ(graph.Size(), 0u);
+  // Global min_age sweep erases only nodes with age >= min_age.
+  Graph graph;
+  const NodeEval eval{.moves = {M(kFileA, kFileA)}, .priors = {1.0f}};
+  const NodeKey stale{1}, recent{2}, current{3};
+  ASSERT_TRUE(graph.InsertNode(stale, eval, /*epoch=*/5));
+  ASSERT_TRUE(graph.InsertNode(recent, eval, /*epoch=*/9));
+  ASSERT_TRUE(graph.InsertNode(current, eval, /*epoch=*/10));
+  const auto stale_scan =
+      graph.EvictStaleNodes(10, /*current_epoch=*/10, /*min_age=*/2,
+                            /*keep=*/NodeKey{999999},
+                            /*collect_for_store=*/false);
+  EXPECT_EQ(stale_scan.erased, 1u);
+  EXPECT_FALSE(graph.ContainsNode(stale));
+  EXPECT_TRUE(graph.ContainsNode(recent));
+  EXPECT_TRUE(graph.ContainsNode(current));
+}
+
+TEST(Lc5GraphTest, EvictNodesDrainsEntireGraphAcrossBatches) {
+  Graph graph;
+  const NodeEval eval{.moves = {M(kFileA, kFileA)}, .priors = {1.0f}};
+  const auto leaf_backup =
+      TestPolicy::MakeLeafBackup({.q = 0.0f, .d = 1.0f, .m = 0.0f}, false);
+  constexpr size_t kTotal = 5000;
+  for (uint64_t i = 0; i < kTotal; ++i) {
+    ASSERT_TRUE(graph.InsertNode(NodeKey{i}, eval));
+    ASSERT_TRUE(graph.BackupLeaf(NodeKey{i}, leaf_backup));
+  }
+  const NodeKey kNoKeep{std::numeric_limits<uint64_t>::max()};
+  size_t erased = 0;
+  while (graph.Size() > 0) {
+    const auto scan = graph.EvictNodes(512, 1.0, 0, kNoKeep,
+                                       /*collect_for_store=*/true);
+    EXPECT_EQ(scan.erased, 0u);
+    ASSERT_FALSE(scan.to_store.empty());
+    for (const auto& [key, node] : scan.to_store) {
+      EXPECT_TRUE(graph.EraseNode(key, node.version));
+      ++erased;
+    }
+  }
+  EXPECT_EQ(erased, kTotal);
 }
 
 }  // namespace

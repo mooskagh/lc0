@@ -413,12 +413,10 @@ void VisitWorker::CancelQueuedMaterializations() {
 }
 
 void VisitWorker::MaybeRequestEviction() {
-  // Wakes the controller once the graph outgrows its limit, so eviction keeps
-  // up with fast searches between its periodic checks.
-  if (context_.store && context_.settings.graph_node_limit > 0 &&
-      context_.algorithm.GetGraphSize() > context_.settings.graph_node_limit &&
-      context_.controller_signal.RequestEviction()) {
-    notify_controller_ = true;
+  // Wakes the eviction worker once the graph outgrows its limit.
+  if (context_.eviction_worker && context_.settings.graph_node_limit > 0 &&
+      context_.algorithm.GetGraphSize() > context_.settings.graph_node_limit) {
+    context_.eviction_worker->Notify();
   }
 }
 

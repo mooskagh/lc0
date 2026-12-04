@@ -49,7 +49,37 @@ TEST(Lc5SettingsTest, DefaultsResolveAgainstBackend) {
   EXPECT_EQ(resolved.eval_threads, 2);
   EXPECT_EQ(resolved.minibatch_size, 64);
   EXPECT_GE(resolved.max_active_visits, 256);
+  EXPECT_EQ(resolved.graph_node_limit, 10'000'000u);
+  EXPECT_FLOAT_EQ(resolved.eviction_min_recall, 0.9999f);
+  EXPECT_EQ(resolved.node_store, NodeStoreKind::kNone);
   EXPECT_EQ(settings.history_key_length(), 7);
+}
+
+TEST(Lc5SettingsTest, ParsesEvictionAndNodeStoreSettings) {
+  OptionsParser parser;
+  Settings::Populate(&parser);
+  parser.SetUciOption("Lc5GraphNodeLimit", "5000");
+  parser.SetUciOption("Lc5EvictionMinRecall", "0.99");
+  parser.SetUciOption("Lc5NodeStore", "memory");
+  Settings settings(parser.GetOptionsDict());
+  BackendAttributes attrs{.has_mlh = true,
+                          .has_wdl = true,
+                          .runs_on_cpu = false,
+                          .suggested_num_search_threads = 1,
+                          .recommended_batch_size = 32,
+                          .maximum_batch_size = 64};
+  auto resolved = settings.Resolve(attrs);
+  EXPECT_EQ(resolved.graph_node_limit, 5000u);
+  EXPECT_FLOAT_EQ(resolved.eviction_min_recall, 0.99f);
+  EXPECT_EQ(resolved.node_store, NodeStoreKind::kMemory);
+
+  parser.SetUciOption("Lc5GraphNodeLimit", "0");
+  parser.SetUciOption("Lc5EvictionMinRecall", "1");
+  parser.SetUciOption("Lc5NodeStore", "none");
+  resolved = Settings(parser.GetOptionsDict()).Resolve(attrs);
+  EXPECT_EQ(resolved.graph_node_limit, 0u);
+  EXPECT_FLOAT_EQ(resolved.eviction_min_recall, 1.0f);
+  EXPECT_EQ(resolved.node_store, NodeStoreKind::kNone);
 }
 
 TEST(Lc5SettingsTest, CapsDefaultMaxActiveVisits) {

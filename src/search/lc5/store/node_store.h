@@ -30,12 +30,15 @@
 #include <absl/types/span.h>
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <vector>
 
 #include "search/lc5/graph/key.h"
 
 namespace lczero::lc5 {
+
+enum class NodeStoreKind { kNone, kMemory };
 
 // A node's search state, serialized by the SearchAlgorithm. The store does not
 // look inside it, and `record` only needs to outlive StoreBatch.
@@ -59,5 +62,7 @@ class NodeStore {
   virtual void StoreBatch(absl::Span<const StoredNode> nodes) = 0;
   virtual void Clear() = 0;
 };
+
+std::unique_ptr<NodeStore> MakeNodeStore(NodeStoreKind kind);
 
 }  // namespace lczero::lc5

@@ -38,6 +38,7 @@
 #include <thread>
 #include <vector>
 
+#include "search/lc5/eviction_worker.h"
 #include "search/lc5/metrics.h"
 #include "search/lc5/search_algorithm.h"
 #include "search/lc5/session/eval_worker_pool.h"
@@ -71,10 +72,11 @@ class VisitWorker {
     // Every visit worker's inbox, by worker index.
     std::span<VisitWorkerInbox> visit_worker_inboxes;
     EvalWorkerPool& eval_workers;
-    WorkQueue<StoreJob>& store_jobs;
+    WorkQueue<std::unique_ptr<AsyncJob>>& store_jobs;
     // All workers' AsyncJobs sent and not yet finished.
     std::atomic<size_t>& jobs_in_flight;
     ControllerSignal& controller_signal;
+    EvictionWorker* eviction_worker;
   };
 
   VisitWorker(size_t worker_id, const Context& context);

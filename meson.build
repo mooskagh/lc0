@@ -240,8 +240,10 @@ if get_option('lc5')
   deps += absl_synchronization_dep
   files += [
     'src/search/lc5/engine.cc',
+    'src/search/lc5/eviction_worker.cc',
     'src/search/lc5/metrics.cc',
     'src/search/lc5/store/memory_node_store.cc',
+    'src/search/lc5/store/node_store.cc',
     'src/search/lc5/policies/puct.cc',
     'src/search/lc5/policies/puct_averaging.cc',
     'src/search/lc5/policies/puct_dag.cc',
@@ -1276,7 +1278,9 @@ if get_option('gtest')
         'src/search/lc5/session/visit_pool.cc',
         'src/search/lc5/session/visit_worker.cc',
         'src/search/lc5/engine.cc',
+        'src/search/lc5/eviction_worker.cc',
         'src/search/lc5/store/memory_node_store.cc',
+        'src/search/lc5/store/node_store.cc',
         'src/search/lc5/metrics.cc',
         'src/search/lc5/policies/registry.cc',
         'src/search/lc5/policies/puct.cc',

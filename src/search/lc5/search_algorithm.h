@@ -105,20 +105,29 @@ class SearchAlgorithm {
   virtual bool ContainsNode(NodeKey key) const = 0;
   // If `root` is already in the graph as an unexpanded draw-by-rule node (from
   // an earlier search where it was below the root), drops it so this search
-  // expands its legal moves; called only while no search runs.
+  // expands its legal moves. Called only while no search runs.
   virtual void PrepareRoot(NodeKey root) = 0;
   // Installs a node from `eval` and counts `eval.leaf` as its first visit;
   // returns false if the node was already in the graph.
   virtual bool InsertNode(NodeKey key, const NodeEval& eval) = 0;
-  // Installs a node serialized by EvictToStore with its old statistics; returns
+  // Installs a node serialized by Evict with its old statistics; returns
   // false if rejected (already present, or a draw-by-rule stub when `is_root`),
   // in which case evaluate it instead.
   virtual bool RestoreNode(NodeKey key, absl::Span<const uint8_t> record,
                            bool is_root) = 0;
-  // Moves up to `max` unreserved nodes (fewest visits first, never `keep`) from
-  // the graph to `store`; returns how many were evicted.
-  virtual size_t EvictToStore(NodeStore& store, size_t max, NodeKey keep,
-                              Metrics& metrics) = 0;
+  // Evicts up to `max` unreserved nodes (never `keep`) from the graph. When
+  // `store` is non-null, multi-visit victims are serialized to `store` before
+  // erasure; single-visit victims and all victims when `store` is null are
+  // erased directly in place. `metrics` may be null. Returns how many were
+  // evicted.
+  virtual size_t Evict(NodeStore* store, size_t max, NodeKey keep,
+                       Metrics* metrics) = 0;
+  // Proactively evicts up to `max` stale unreserved nodes (never `keep`) while
+  // keeping live-node recall under `keep` >= `min_recall`, using the same
+  // store/in-place rule as Evict. `metrics` may be null. Returns how many were
+  // evicted (0 when disabled or nothing qualifies).
+  virtual size_t EvictStale(NodeStore* store, size_t max, NodeKey keep,
+                            float min_recall, Metrics* metrics) = 0;
 };
 
 }  // namespace lczero::lc5

@@ -39,6 +39,7 @@ std::string Metrics::Format(size_t graph_size, size_t active,
       << " cache=" << cache_hits.load()
       << " store_hit=" << node_store_hits.load()
       << " evicted=" << nodes_evicted.load()
+      << " stored=" << nodes_stored.load()
       << " restored=" << nodes_restored.load()
       << " suspended=" << visits_suspended.load()
       << " reselected=" << visits_reselected.load()

@@ -29,7 +29,6 @@
 
 #include <absl/cleanup/cleanup.h>
 #include <absl/container/flat_hash_set.h>
-#include <absl/synchronization/mutex.h>
 #include <absl/types/span.h>
 
 #include <algorithm>
@@ -58,8 +57,8 @@ class PolicyAlgorithm final : public SearchAlgorithm {
   }
   void Clear() override {
     graph_.Clear();
-    absl::MutexLock lock(evict_mutex_);
-    evict_cursor_ = {};
+    reuse_.Reset();
+    last_root_key_.reset();
   }
 
   RunResult RunVisit(Visit& visit, Metrics& metrics,
@@ -75,33 +74,43 @@ class PolicyAlgorithm final : public SearchAlgorithm {
   bool ContainsNode(NodeKey key) const override {
     return graph_.ContainsNode(key);
   }
-  void PrepareRoot(NodeKey root) override { graph_.EraseDrawByRuleNode(root); }
+  void PrepareRoot(NodeKey root) override {
+    graph_.EraseDrawByRuleNode(root);
+    if (last_root_key_ && *last_root_key_ != root) {
+      reuse_.Advance(graph_.GetNodeVisits(*last_root_key_),
+                     graph_.GetNodeVisits(root));
+    }
+    last_root_key_ = root;
+    graph_.TouchNode(root, reuse_.current_epoch());
+  }
   bool InsertNode(NodeKey key, const NodeEval& eval) override {
-    return graph_.InsertNode(key, eval);
+    return graph_.InsertNode(key, eval, reuse_.current_epoch());
   }
   bool RestoreNode(NodeKey key, absl::Span<const uint8_t> record,
                    bool is_root) override {
     Node<P> node = DeserializeNode<P>(record);
     if (is_root && IsDrawByRule(node.terminal)) return false;
-    return graph_.InsertNode(key, std::move(node));
+    return graph_.InsertNode(key, std::move(node), reuse_.current_epoch());
   }
-  size_t EvictToStore(NodeStore& store, size_t max, NodeKey keep,
-                      Metrics& metrics) override;
+  size_t Evict(NodeStore* store, size_t max, NodeKey keep,
+               Metrics* metrics) override;
+  size_t EvictStale(NodeStore* store, size_t max, NodeKey keep,
+                    float min_recall, Metrics* metrics) override;
 
  private:
   static constexpr size_t kMaxPvLength = 256;
-  static constexpr double kMinEvictFraction = 0.1;
 
+  size_t FinishEvict(NodeStore* store,
+                     typename GameGraph<P>::EvictScanResult scan,
+                     Metrics* metrics);
   void Backup(const Visit& visit, const VisitValue& value, bool exact,
               bool update_leaf, Metrics& metrics);
 
   GameGraph<P> graph_;
   typename P::Params params_{};
   int history_key_length_ = 7;  // Preceding positions hashed into a NodeKey.
-  absl::Mutex evict_mutex_;
-  // Rolling cursor so eviction scans spread across all shards.
-  typename GameGraph<P>::EvictCursor evict_cursor_
-      ABSL_GUARDED_BY(evict_mutex_);
+  ReuseHistory reuse_;
+  std::optional<NodeKey> last_root_key_;
 };
 
 template <typename P>
@@ -152,7 +161,8 @@ SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(
     ++selection_steps;
     // Keep selecting at the origin even when proven so its PV still deepens.
     const SelectResult selection = graph_.SelectAndReserveEdge(
-        visit.tip_node_key, params_, /*stop_at_proven=*/!visit.path.empty());
+        visit.tip_node_key, params_, /*stop_at_proven=*/!visit.path.empty(),
+        reuse_.current_epoch());
     switch (selection.status) {
       case SelectResult::kNodeMissing:
         return RunResult::kNeedsMaterialization;
@@ -238,49 +248,75 @@ NodeSummary PolicyAlgorithm<P>::GetNodeSummary(NodeKey key) const {
 }
 
 template <typename P>
-size_t PolicyAlgorithm<P>::EvictToStore(NodeStore& store, size_t max,
-                                        NodeKey keep, Metrics& metrics) {
+size_t PolicyAlgorithm<P>::Evict(NodeStore* store, size_t max, NodeKey keep,
+                                 Metrics* metrics) {
   const size_t size = graph_.Size();
   if (size == 0 || max == 0) return 0;
-  const double fraction =
-      std::clamp(static_cast<double>(max) / size, kMinEvictFraction, 1.0);
-  std::vector<std::pair<NodeKey, Node<P>>> candidates;
-  {
-    absl::MutexLock lock(evict_mutex_);
-    candidates = graph_.FindEvictableNodes(&evict_cursor_, max, fraction);
-  }
-  std::erase_if(candidates,
-                [keep](const auto& entry) { return entry.first == keep; });
-  if (candidates.empty()) return 0;
+  return FinishEvict(store,
+                     graph_.EvictNodes(max, EvictFraction(size, max),
+                                       reuse_.current_epoch(), keep,
+                                       /*collect_for_store=*/store != nullptr),
+                     metrics);
+}
 
-  // Store before erasing so a concurrent miss always finds the record.
-  size_t total_bytes = 0;
-  for (const auto& [key, node] : candidates) {
-    total_bytes += SerializedNodeSize(node);
-  }
-  std::vector<uint8_t> buffer(total_bytes);
-  std::vector<StoredNode> records;
-  records.reserve(candidates.size());
-  size_t offset = 0;
-  for (const auto& [key, node] : candidates) {
-    const size_t record_size = SerializedNodeSize(node);
-    const absl::Span<uint8_t> record =
-        absl::MakeSpan(buffer).subspan(offset, record_size);
-    SerializeNode(node, record);
-    records.push_back({.key = key, .record = record});
-    offset += record_size;
-  }
-  store.StoreBatch(records);
-  metrics.node_store_evict_batches.fetch_add(1);
+template <typename P>
+size_t PolicyAlgorithm<P>::EvictStale(NodeStore* store, size_t max,
+                                      NodeKey keep, float min_recall,
+                                      Metrics* metrics) {
+  if (graph_.Size() == 0 || max == 0) return 0;
+  const uint16_t min_age =
+      reuse_.StaleAgeCutoff(graph_.GetNodeVisits(keep), min_recall);
+  if (min_age == 0) return 0;
+  return FinishEvict(store,
+                     graph_.EvictStaleNodes(
+                         max, reuse_.current_epoch(), min_age, keep,
+                         /*collect_for_store=*/store != nullptr),
+                     metrics);
+}
 
-  // Modified nodes stay in the graph; stale store records are harmless because
-  // the graph is checked first.
-  size_t erased = 0;
-  for (const auto& [key, node] : candidates) {
-    if (graph_.EraseNode(key, node.version)) ++erased;
+template <typename P>
+size_t PolicyAlgorithm<P>::FinishEvict(
+    NodeStore* store, typename GameGraph<P>::EvictScanResult scan,
+    Metrics* metrics) {
+  size_t erased = scan.erased;
+  size_t skipped = 0;
+  if (!scan.to_store.empty()) {
+    // Store before erasing so a concurrent miss always finds the record.
+    size_t total_bytes = 0;
+    for (const auto& [key, node] : scan.to_store) {
+      total_bytes += SerializedNodeSize(node);
+    }
+    std::vector<uint8_t> buffer(total_bytes);
+    std::vector<StoredNode> records;
+    records.reserve(scan.to_store.size());
+    size_t offset = 0;
+    for (const auto& [key, node] : scan.to_store) {
+      const size_t record_size = SerializedNodeSize(node);
+      const absl::Span<uint8_t> record =
+          absl::MakeSpan(buffer).subspan(offset, record_size);
+      SerializeNode(node, record);
+      records.push_back({.key = key, .record = record});
+      offset += record_size;
+    }
+    store->StoreBatch(records);
+    if (metrics) {
+      metrics->node_store_evict_batches.fetch_add(1);
+      metrics->nodes_stored.fetch_add(records.size());
+    }
+
+    // Modified nodes stay in the graph; stale store records are harmless
+    // because the graph is checked first.
+    size_t store_erased = 0;
+    for (const auto& [key, node] : scan.to_store) {
+      if (graph_.EraseNode(key, node.version)) ++store_erased;
+    }
+    erased += store_erased;
+    skipped = scan.to_store.size() - store_erased;
   }
-  metrics.nodes_evicted.fetch_add(erased);
-  metrics.evictions_skipped.fetch_add(candidates.size() - erased);
+  if (metrics) {
+    if (erased > 0) metrics->nodes_evicted.fetch_add(erased);
+    if (skipped > 0) metrics->evictions_skipped.fetch_add(skipped);
+  }
   return erased;
 }
 

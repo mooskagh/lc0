@@ -30,6 +30,7 @@
 #include <cstddef>
 
 #include "neural/backend.h"
+#include "search/lc5/store/node_store.h"
 #include "search/lc5/time_manager.h"
 #include "utils/optionsdict.h"
 #include "utils/optionsparser.h"
@@ -45,9 +46,13 @@ class Settings {
     int max_active_visits;      // VisitPool capacity: live visits, hard cap.
     int max_batch_delay_ms;     // Longest wait to fill a partial batch.
     float active_visits_ratio;  // Live visits <= 16 + this * root visits.
-    // Graph nodes kept in RAM; above it, nodes move to the NodeStore. 0 means
-    // unlimited.
+    // Graph nodes kept in RAM; 0 means unlimited.
     size_t graph_node_limit;
+    // Minimum live-node recall to maintain during proactive idle eviction below
+    // the hard limit; 1.0 disables proactive stale eviction.
+    float eviction_min_recall;
+    // Cold-tier node store kind.
+    NodeStoreKind node_store;
   };
 
   explicit Settings(const OptionsDict& options);

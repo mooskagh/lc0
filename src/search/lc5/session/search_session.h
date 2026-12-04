@@ -36,6 +36,7 @@
 #include "chess/callbacks.h"
 #include "chess/uciloop.h"
 #include "neural/backend.h"
+#include "search/lc5/eviction_worker.h"
 #include "search/lc5/metrics.h"
 #include "search/lc5/search_algorithm.h"
 #include "search/lc5/session/eval_worker_pool.h"
@@ -88,18 +89,11 @@ class SearchSession {
   void JoinThreads();
   void WakeAllVisitWorkers();
   ThinkingInfo BuildThinkingInfo(bool final) const;
-  // Whether the graph has a node limit to keep, by evicting to the store.
-  bool HasNodeLimit() const {
-    return store_ != nullptr && settings_.graph_node_limit > 0;
-  }
 
   // Load jobs. A visit worker sends them; a store thread runs them and
   // returns them to the worker.
   void RunLoadJob(AsyncJob& job);
   void SendJobCompletion(std::unique_ptr<AsyncJob> job);
-  // The controller's job: evict when the graph is over its node limit.
-  void SendEvictionJob();
-  void RunEvictionJob(const EvictionJob& job);
 
   // Configuration, fixed for the session (constructor only).
   SearchAlgorithm* const algorithm_;
@@ -130,17 +124,14 @@ class SearchSession {
   VisitLimiter limiter_;
   MaterializationTable materializations_;
   // AsyncJobs in flight, from all workers: queued, running, or returned but
-  // not finished. Evictions are not counted; no visit waits on them.
+  // not finished.
   std::atomic<size_t> jobs_in_flight_{0};
-  // Eviction jobs queued or running; the controller queues more only at zero.
-  std::atomic<size_t> evictions_in_flight_{0};
-  // Active while draining the graph from its limit down to the low-water mark.
-  std::atomic<bool> evicting_{false};
+  EvictionWorker eviction_worker_;
 
   // Queues, workers and threads.
   std::vector<VisitWorkerInbox>
       visit_worker_inboxes_;  // By visit worker index.
-  WorkQueue<StoreJob> store_jobs_;
+  WorkQueue<std::unique_ptr<AsyncJob>> store_jobs_;
   EvalWorkerPool eval_workers_;
   std::vector<std::unique_ptr<VisitWorker>> visit_workers_;
   std::vector<std::thread> store_threads_;

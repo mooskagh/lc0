@@ -71,6 +71,7 @@ struct Node {
   uint32_t version = 0;    // Bumped on change so eviction skips modified nodes.
   uint32_t in_flight = 0;  // Total active reservations across `tried`.
   TerminalKind terminal = TerminalKind::kNonTerminal;
+  uint16_t epoch = 0;      // Search epoch when last inserted or touched.
   CompactVector<LegalEdge> edges{};     // Sorted by PreferOnTie.
   CompactVector<TriedEdge<P>> tried{};  // Prefix of edges tried at least once.
 };
