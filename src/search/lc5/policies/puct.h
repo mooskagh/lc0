@@ -176,6 +176,13 @@ struct PuctPolicy {
   // descending; nullopt if the node is not proven or StickyEndgames is off.
   static std::optional<VisitValue> GetProvenNodeValue(const Node<Self>& node,
                                                       const Params& params);
+  // Optional DAG divergence short-circuit: returns a parent-frame backup if
+  // `node` has diverged from the parent's cached `incoming_edge_stats`.
+  static std::optional<BackupValue> GetDivergentChildBackup(
+      const Node<Self>& /*node*/, const EdgeStats& /*incoming_edge_stats*/,
+      const Params& /*params*/) {
+    return std::nullopt;
+  }
   // Whether the node's result is proven and StickyEndgames is on.
   static bool IsNodeDecided(const Node<Self>& node, const Params& params) {
     return params.sticky_endgames && node.stats.bounds.Proven();
@@ -192,6 +199,10 @@ struct PuctPolicy {
   // losses when StickyEndgames is enabled and the node is not decided.
   static std::pair<uint64_t, uint64_t> GetTopEdgeVisits(
       const Node<Self>& node, const Params& params);
+  // True when a lower-visit visited edge has strictly higher utility (Q + M)
+  // than the most-visited edge (matching classic's kNeedMoreTime guard).
+  static bool IsBestEdgeBeingOvertaken(const Node<Self>& node,
+                                       const Params& params);
   // Fills the score and WDL of `info` if the node has visits (using the best
   // visited child's Q/D when available); with StickyEndgames, a proven win or
   // loss as a mate score instead.
@@ -398,6 +409,48 @@ std::pair<uint64_t, uint64_t> PuctPolicy<Self>::GetTopEdgeVisits(
     }
   }
   return {best_visits, second_visits};
+}
+
+template <typename Self>
+bool PuctPolicy<Self>::IsBestEdgeBeingOvertaken(const Node<Self>& node,
+                                                const Params& params) {
+  if (node.tried.empty() ||
+      (params.sticky_endgames && node.stats.bounds.Proven())) {
+    return false;
+  }
+  const bool use_m = params.moves_left.ActiveAt(node.stats.Q());
+  uint32_t max_visits = 0;
+  float max_utility = -std::numeric_limits<float>::infinity();
+  bool max_visits_has_max_utility = true;
+  for (const auto& tried : node.tried) {
+    const uint32_t visits = tried.stats.visits;
+    if (visits == 0) continue;
+    const GameResultBounds& bounds = tried.stats.bounds;
+    if (params.sticky_endgames && bounds.Proven() && bounds.lower == -1) {
+      continue;
+    }
+    float edge_utility;
+    if (params.sticky_endgames && bounds.Proven()) {
+      edge_utility = static_cast<float>(bounds.lower);
+    } else {
+      const float q =
+          params.sticky_endgames
+              ? std::clamp<float>(tried.stats.Q(), bounds.lower, bounds.upper)
+              : tried.stats.Q();
+      edge_utility = use_m ? q + params.moves_left.Utility(
+                                     tried.stats.M() - 1.0f, node.stats.M(), q)
+                           : q;
+    }
+    if (max_visits < visits) {
+      max_visits = visits;
+      max_visits_has_max_utility = false;
+    }
+    if (max_utility <= edge_utility) {
+      max_visits_has_max_utility = (max_visits == visits);
+      max_utility = edge_utility;
+    }
+  }
+  return max_visits > 0 && !max_visits_has_max_utility;
 }
 
 template <typename Self>

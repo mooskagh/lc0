@@ -26,6 +26,8 @@
 */
 
 #include <algorithm>
+#include <cmath>
+#include <optional>
 #include <string_view>
 
 #include "search/lc5/graph/graph.h"
@@ -62,6 +64,39 @@ struct PuctDag : PuctPolicy<PuctDag> {
     return {.value = value.Parent(),
             .bounds = stats.bounds.Parent(),
             .child_visits = stats.visits};
+  }
+
+  // Short-circuits descent at a transposed child whose stats or bounds have
+  // diverged from the parent's cached `incoming_edge_stats` (matching
+  // dag_classic's ShouldStopPickingHere), refreshing the parent edge without
+  // descending to a leaf or paying an NN evaluation.
+  static std::optional<BackupValue> GetDivergentChildBackup(
+      const Node<PuctDag>& node, const EdgeStats& incoming_edge_stats,
+      const Params& /*params*/) {
+    constexpr double kWlDiffLimit = 0.01;
+    constexpr double kDDiffLimit = 0.01;
+    constexpr float kMDiffLimit = 2.0f;
+
+    const ValueStats& stats = node.stats;
+    if (stats.visits == 0) return std::nullopt;
+    if (incoming_edge_stats.visits == 0) return MakeCurrentBackup(node);
+    if (stats.bounds.Parent() != incoming_edge_stats.bounds) {
+      return MakeCurrentBackup(node);
+    }
+    // Only short-circuit for value divergence when the child has more visits
+    // than this edge (i.e. another parent updated the child). Never
+    // short-circuit on an evicted & re-materialized child where
+    // BackupThroughEdge averages instead of replacing.
+    if (stats.visits <= incoming_edge_stats.visits) return std::nullopt;
+
+    const double wl_diff = std::abs(stats.q + incoming_edge_stats.q);
+    const double d_diff = std::abs(stats.d - incoming_edge_stats.d);
+    const float m_diff = std::abs(stats.m + 1.0f - incoming_edge_stats.m);
+    if (wl_diff >= kWlDiffLimit || d_diff >= kDDiffLimit ||
+        m_diff >= kMDiffLimit) {
+      return MakeCurrentBackup(node);
+    }
+    return std::nullopt;
   }
 
   static BackupValue BackupLeaf(Node<PuctDag>& node,

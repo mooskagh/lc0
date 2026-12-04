@@ -271,6 +271,9 @@ bool SearchSession::ShouldStop(steady_clock::time_point now) const {
   if (may_stop_early_ && (root.decided || root.edges == 1)) {
     return true;
   }
+  // Do not smart-prune while a lower-visit move has higher Q + M (overtaking
+  // the current best move), matching classic's kNeedMoreTime guard.
+  if (root.best_edge_being_overtaken) return false;
   // The runner-up can't catch up within the remaining budget.
   return !time_manager_.CanAffordVisits(
       root.best_edge_visits - root.second_edge_visits,

@@ -577,7 +577,19 @@ TEST(Lc5PuctTest, DagForwardsSharedChildMeanToParent) {
     EXPECT_TRUE(engine->InsertNode(
         child.key, {.leaf = {.q = -0.8f}, .moves = {reply}, .priors = {1.0f}}));
     // A visit from root goes through child to an unmaterialized grandchild
-    // whose leaf sample is 0.0.
+    // whose leaf sample is 0.0. For "puct-dag", the first visit through an
+    // untried edge to an already-materialized child short-circuits to sync the
+    // child's existing mean (+0.8 at root) without an NN eval; the next visit
+    // then descends to the grandchild.
+    if (name == "puct-dag") {
+      Visit sync = MakeVisit(root);
+      EXPECT_EQ(engine->RunVisit(sync, metrics, false),
+                SearchAlgorithm::RunResult::kCompleted);
+      EXPECT_EQ(sync.path.size(), 1u);
+      ThinkingInfo synced_info;
+      engine->FillThinkingInfo(root, synced_info);
+      EXPECT_EQ(synced_info.score.value_or(0), CentipawnsFromQ(0.8f));
+    }
     Visit visit = MakeVisit(root);
     EXPECT_EQ(engine->RunVisit(visit, metrics, false),
               SearchAlgorithm::RunResult::kNeedsMaterialization);
@@ -840,6 +852,13 @@ TEST(Lc5PuctTest, AdjustForTerminalRemovesPreProofDilution) {
 
     // Visit 1 goes root -> mid -> mid_m0 with a bad value for mid (-0.5 -> +0.5
     // at root), diluting mid and root->mid before the mate is found.
+    // For "puct-dag", the first visit syncs pre-inserted `mid` via divergence
+    // short-circuit, so run one more visit to reach mid_m0.
+    if (name == "puct-dag") {
+      Visit sync = MakeVisit(root);
+      ASSERT_EQ(engine->RunVisit(sync, metrics, false),
+                SearchAlgorithm::RunResult::kCompleted);
+    }
     Visit v1 = MakeVisit(root);
     ASSERT_EQ(engine->RunVisit(v1, metrics, false),
               SearchAlgorithm::RunResult::kNeedsMaterialization);
@@ -868,13 +887,15 @@ TEST(Lc5PuctTest, AdjustForTerminalRemovesPreProofDilution) {
     EXPECT_EQ(root_summary.best_edge_visits, 0u);
     EXPECT_EQ(root_summary.second_edge_visits, 0u);
 
-    // Because `root`'s pre-proof visit through move_a was adjusted from +0.5 to
-    // -1.0, root's own stats reflect exact loss on move_a: (0 + 2 * -1) / 3 =
-    // -2/3 (not diluted (0 + 0.5 - 1) / 3 = -1/6).
+    // Because `root`'s pre-proof visits through move_a were adjusted to -1.0,
+    // root's own stats reflect exact loss on move_a:
+    //   puct: (0 + 2 * -1) / 3 = -2/3
+    //   puct-dag (with 1 initial sync visit): (0 + 3 * -1) / 4 = -3/4
     ThinkingInfo root_info;
     engine->FillThinkingInfo(root, root_info);
     ASSERT_TRUE(root_info.score);
-    EXPECT_EQ(*root_info.score, CentipawnsFromQ(-2.0f / 3.0f));
+    const float expected_q = (name == "puct-dag") ? -3.0f / 4.0f : -2.0f / 3.0f;
+    EXPECT_EQ(*root_info.score, CentipawnsFromQ(expected_q));
   }
 }
 
@@ -937,11 +958,15 @@ TEST(Lc5PuctTest, PuctDagTwoFoldRepetitionDoesNotPoisonSharedParent) {
     engine->BackupVisit(v, {.q = -0.8f}, metrics, TerminalKind::kNonTerminal);
   }
 
-  // Now a single visit from `root` triggers a path-dependent 2-fold repetition
+  // Visits from `root` first sync the 3 pre-inserted intermediate edges via
+  // divergence short-circuit, then trigger the path-dependent 2-fold repetition
   // at `parent_origin -> move_rep`.
-  Visit rep_visit = MakeVisit(root);
-  ASSERT_EQ(engine->RunVisit(rep_visit, metrics, false),
-            SearchAlgorithm::RunResult::kCompleted);
+  for (int i = 0; i < 4; ++i) {
+    Visit rep_visit = MakeVisit(root);
+    ASSERT_EQ(engine->RunVisit(rep_visit, metrics, false),
+              SearchAlgorithm::RunResult::kCompleted);
+    if (metrics.two_fold_visits.load() == 1u) break;
+  }
   EXPECT_EQ(metrics.two_fold_visits.load(), 1u);
 
   // `parent_origin`'s edge should be ~(20 * 0.8 + 0.0) / 21 = 0.7619, NOT 0.0!
@@ -988,10 +1013,16 @@ TEST(Lc5PuctTest, PuctDagEvictionReMaterializationDoesNotWipeEdge) {
       child.key, {.leaf = {.q = -0.8f}, .moves = {reply}, .priors = {1.0f}}));
 
   // Build 10 visits through root -> child at child_q = -0.8 (+0.8 for root).
+  // Visit 1 syncs pre-inserted `child` via divergence short-circuit; visits
+  // 2..10 descend to the unmaterialized grandchild.
   for (int i = 0; i < 10; ++i) {
     Visit v = MakeVisit(root);
-    ASSERT_EQ(engine->RunVisit(v, metrics, false),
-              SearchAlgorithm::RunResult::kNeedsMaterialization);
+    const auto res = engine->RunVisit(v, metrics, false);
+    if (i == 0) {
+      ASSERT_EQ(res, SearchAlgorithm::RunResult::kCompleted);
+      continue;
+    }
+    ASSERT_EQ(res, SearchAlgorithm::RunResult::kNeedsMaterialization);
     ASSERT_EQ(v.path.size(), 2u);
     engine->BackupVisit(v, {.q = 0.8f}, metrics, TerminalKind::kNonTerminal);
   }
@@ -1003,8 +1034,9 @@ TEST(Lc5PuctTest, PuctDagEvictionReMaterializationDoesNotWipeEdge) {
       child.key, {.leaf = {.q = 0.6f}, .moves = {reply}, .priors = {1.0f}}));
 
   // A visit traverses root -> re-materialized child -> grandchild (q = -0.6).
-  // Because child has fewer visits (2) than root's edge (10), PuctDag must
-  // average this visit rather than wiping all 10 prior visits to -0.6.
+  // Because child has fewer visits (1) than root's edge (10), PuctDag must NOT
+  // short-circuit on divergence (which would loop) and must average this visit
+  // rather than wiping all 10 prior visits to -0.6.
   Visit v = MakeVisit(root);
   ASSERT_EQ(engine->RunVisit(v, metrics, false),
             SearchAlgorithm::RunResult::kNeedsMaterialization);
@@ -1016,6 +1048,128 @@ TEST(Lc5PuctTest, PuctDagEvictionReMaterializationDoesNotWipeEdge) {
   ASSERT_TRUE(info.score);
   // (10 * 0.8 + (-0.6)) / 11 = 7.4 / 11 ≈ 0.6727 (not -0.6!).
   EXPECT_EQ(*info.score, CentipawnsFromQ(7.4f / 11.0f));
+}
+
+TEST(Lc5PuctTest, PuctDagDivergenceShortCircuitRefreshesWithoutLeafEval) {
+  // Kings and blocked pawns: 1. Kg1 Kb8 2. Kg2 and 1. Kh2 Kb8 2. Kg2 transpose
+  // to the same `shared` node at HistoryKeyLength = 0.
+  PositionHistory root_h;
+  root_h.Reset(Position::FromFen("k7/p7/P7/8/8/8/8/7K w - - 0 1"));
+  const Move kg1 = Move::White({kFileH, kRank1}, {kFileG, kRank1});
+  const Move kh2 = Move::White({kFileH, kRank1}, {kFileH, kRank2});
+  const Move kb8 = Move::White({kFileA, kRank1}, {kFileB, kRank1});
+  const Move kg1_kg2 = Move::White({kFileG, kRank1}, {kFileG, kRank2});
+  const Move kh2_kg2 = Move::White({kFileH, kRank2}, {kFileG, kRank2});
+
+  PositionHistory p1_h = root_h;
+  p1_h.Append(kg1);
+  p1_h.Append(kb8);
+  PositionHistory p2_h = root_h;
+  p2_h.Append(kh2);
+  p2_h.Append(kb8);
+  PositionHistory shared_h = p1_h;
+  shared_h.Append(kg1_kg2);
+  const Move shared_reply =
+      shared_h.Last().GetBoard().GenerateLegalMoves()[0];
+
+  const VisitOrigin p1{.key = MakeNodeKey(p1_h, 0), .history = p1_h};
+  const VisitOrigin p2{.key = MakeNodeKey(p2_h, 0), .history = p2_h};
+  const VisitOrigin shared{.key = MakeNodeKey(shared_h, 0),
+                           .history = shared_h};
+  PositionHistory shared_via_p2 = p2_h;
+  shared_via_p2.Append(kh2_kg2);
+  ASSERT_EQ(MakeNodeKey(shared_via_p2, 0), shared.key);
+
+  auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/true);
+  Metrics metrics;
+  ASSERT_TRUE(engine->InsertNode(
+      p1.key, {.leaf = {.q = 0.0f}, .moves = {kg1_kg2}, .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(
+      p2.key, {.leaf = {.q = 0.0f}, .moves = {kh2_kg2}, .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(
+      shared.key,
+      {.leaf = {.q = -0.2f}, .moves = {shared_reply}, .priors = {1.0f}}));
+
+  // Sync p1 -> shared: short-circuits on untried edge and learns +0.2.
+  Visit sync_p1 = MakeVisit(p1);
+  ASSERT_EQ(engine->RunVisit(sync_p1, metrics, false),
+            SearchAlgorithm::RunResult::kCompleted);
+  ASSERT_EQ(sync_p1.path.size(), 1u);
+  ThinkingInfo p1_info;
+  engine->FillThinkingInfo(p1, p1_info);
+  EXPECT_EQ(p1_info.score, CentipawnsFromQ(0.2f));
+
+  // Now update `shared` via `p2` with 5 visits at grandchild q = +0.9 (which is
+  // -0.9 for `shared`, pulling `shared`'s mean far away from -0.2).
+  Visit sync_p2 = MakeVisit(p2);
+  ASSERT_EQ(engine->RunVisit(sync_p2, metrics, false),
+            SearchAlgorithm::RunResult::kCompleted);
+  for (int i = 0; i < 5; ++i) {
+    Visit v = MakeVisit(p2);
+    ASSERT_EQ(engine->RunVisit(v, metrics, false),
+              SearchAlgorithm::RunResult::kNeedsMaterialization);
+    ASSERT_EQ(v.path.size(), 2u);
+    engine->BackupVisit(v, {.q = 0.9f}, metrics, TerminalKind::kNonTerminal);
+  }
+  // `shared` now has 6 visits with mean (-0.2 + 5 * -0.9) / 6 = -4.7 / 6.
+  // Next visit from `p1` must short-circuit at `shared` WITHOUT descending to
+  // a leaf, refreshing `p1`'s edge to +4.7 / 6!
+  const uint64_t shared_visits_before =
+      engine->GetNodeSummary(shared.key).visits;
+  Visit refresh_p1 = MakeVisit(p1);
+  ASSERT_EQ(engine->RunVisit(refresh_p1, metrics, false),
+            SearchAlgorithm::RunResult::kCompleted);
+  EXPECT_EQ(refresh_p1.path.size(), 1u);
+  EXPECT_EQ(engine->GetNodeSummary(shared.key).visits, shared_visits_before);
+  engine->FillThinkingInfo(p1, p1_info);
+  EXPECT_EQ(p1_info.score, CentipawnsFromQ(4.7f / 6.0f));
+
+  // Once refreshed, the next visit from `p1` no longer diverges and descends
+  // through `shared` to its grandchild.
+  Visit descend_p1 = MakeVisit(p1);
+  EXPECT_EQ(engine->RunVisit(descend_p1, metrics, false),
+            SearchAlgorithm::RunResult::kNeedsMaterialization);
+  EXPECT_EQ(descend_p1.path.size(), 2u);
+  engine->CancelVisit(descend_p1);
+}
+
+TEST(Lc5PuctTest, IsBestEdgeBeingOvertakenGuardsSmartPruning) {
+  auto params = TestParams();
+  params.sticky_endgames = true;
+  // Most-visited edge A (100 visits, Q = 0.2) has lower Q than B (50 visits,
+  // Q = 0.4) -> being overtaken!
+  Node node{.stats = {.visits = 151, .q = 0.25f},
+            .edges = {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.5f)},
+            .tried = {MakeTried(100, 0.2f), MakeTried(50, 0.4f)}};
+  EXPECT_TRUE(TestPolicy::IsBestEdgeBeingOvertaken(node, params));
+
+  // Most-visited edge A has higher Q -> not being overtaken.
+  node.tried[0].stats.q = 0.5f;
+  EXPECT_FALSE(TestPolicy::IsBestEdgeBeingOvertaken(node, params));
+
+  // Proven-loss edge is ignored even if it has more visits.
+  Node with_loss = MakeBoundedNode(
+      3, {WithPlies(kLoss, 2), GameResultBounds{}, GameResultBounds{}});
+  with_loss.tried[0].stats.visits = 100;
+  with_loss.tried[1].stats.visits = 20;
+  with_loss.tried[1].stats.q = 0.4f;
+  with_loss.tried[2].stats.visits = 10;
+  with_loss.tried[2].stats.q = 0.2f;
+  EXPECT_FALSE(TestPolicy::IsBestEdgeBeingOvertaken(with_loss, params));
+  with_loss.tried[2].stats.q = 0.6f;
+  EXPECT_TRUE(TestPolicy::IsBestEdgeBeingOvertaken(with_loss, params));
+
+  // Decided (proven) node is never considered being overtaken.
+  with_loss.stats.bounds = WithPlies(kWin, 3);
+  EXPECT_FALSE(TestPolicy::IsBestEdgeBeingOvertaken(with_loss, params));
+
+  // Moves-left utility: shorter win has higher Q + M even with equal Q.
+  params.moves_left.enabled = true;
+  Node ml_node{.stats = {.visits = 151, .q = 0.9f, .m = 20.0f},
+               .edges = {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.5f)},
+               .tried = {MakeTried(100, 0.9f, 31.0f),
+                         MakeTried(50, 0.9f, 11.0f)}};
+  EXPECT_TRUE(TestPolicy::IsBestEdgeBeingOvertaken(ml_node, params));
 }
 
 }  // namespace

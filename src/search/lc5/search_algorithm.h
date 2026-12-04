@@ -56,6 +56,9 @@ struct NodeSummary {
   Move best_move{};
   // The node's result is proven (and StickyEndgames is enabled).
   bool decided = false;
+  // True when a lower-visit visited edge has strictly higher utility (Q + M)
+  // than the most-visited edge, so smart pruning should not stop early.
+  bool best_edge_being_overtaken = false;
 };
 
 // The search-algorithm side of a visit: everything that reads or writes node
