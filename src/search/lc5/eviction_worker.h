@@ -82,6 +82,7 @@ class EvictionWorker {
   bool notified_ ABSL_GUARDED_BY(mutex_) = false;
   bool stop_ ABSL_GUARDED_BY(mutex_) = false;
 
+  std::atomic<bool> is_stopping_{false};
   std::atomic<bool> is_waiting_{false};
   std::thread thread_;
 };

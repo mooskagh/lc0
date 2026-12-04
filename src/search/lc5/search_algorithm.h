@@ -29,6 +29,7 @@
 
 #include <absl/types/span.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -110,9 +111,11 @@ class SearchAlgorithm {
   virtual size_t Evict(NodeStore* store, size_t max, NodeKey keep,
                        Metrics* metrics) = 0;
   // Like Evict, but only evicts stale nodes while keeping live-node recall
-  // under `keep` >= `min_recall`.
-  virtual size_t EvictStale(NodeStore* store, size_t max, NodeKey keep,
-                            float min_recall, Metrics* metrics) = 0;
+  // under `keep` >= `min_recall`. If `is_stopping` is non-null and becomes
+  // true, stops scanning promptly.
+  virtual size_t EvictStale(
+      NodeStore* store, size_t max, NodeKey keep, float min_recall,
+      Metrics* metrics, const std::atomic<bool>* is_stopping = nullptr) = 0;
 };
 
 }  // namespace lczero::lc5

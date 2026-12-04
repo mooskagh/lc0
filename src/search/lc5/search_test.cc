@@ -2222,6 +2222,168 @@ TEST(Lc5SearchTest, EngineUsesMemoryNodeStoreWhenConfigured) {
   EXPECT_GT(CommentMetric(responder.thinking.back(), "stored"), 0u);
 }
 
+TEST(Lc5SearchTest, ImmediateCachedEvaluationBypassesBlockedBackend) {
+  class SelectiveCacheBackend final : public Backend {
+   public:
+    explicit SelectiveCacheBackend(std::unordered_set<uint64_t> cached_hashes)
+        : cached_hashes_(std::move(cached_hashes)) {}
+
+    BackendAttributes GetAttributes() const override {
+      return {.has_mlh = true,
+              .has_wdl = true,
+              .runs_on_cpu = true,
+              .suggested_num_search_threads = 1,
+              .recommended_batch_size = 4,
+              .maximum_batch_size = 4};
+    }
+
+    std::optional<EvalResult> GetCachedEvaluation(
+        const EvalPosition& pos) override {
+      if (!cached_hashes_.contains(pos.pos.back().Hash())) return std::nullopt;
+      EvalResult result{.q = 0.25f, .d = 0.5f, .m = 3.0f, .p = {}};
+      result.p.assign(pos.legal_moves.size(),
+                      1.0f / static_cast<float>(pos.legal_moves.size()));
+      return result;
+    }
+
+    std::unique_ptr<BackendComputation> CreateComputation() override {
+      return std::make_unique<Computation>(*this);
+    }
+
+    bool WaitForCompute() { return compute_barrier.WaitForArrival(); }
+    void Release() { compute_barrier.Release(); }
+
+    OperationBarrier compute_barrier;
+    std::atomic<size_t> computes{0};
+
+   private:
+    class Computation final : public BackendComputation {
+     public:
+      explicit Computation(SelectiveCacheBackend& backend)
+          : backend_(backend) {}
+      size_t UsedBatchSize() const override { return pending_.size(); }
+      AddInputResult AddInput(const EvalPosition&,
+                              EvalResultPtr result) override {
+        pending_.push_back(result);
+        return ENQUEUED_FOR_EVAL;
+      }
+      void ComputeBlocking() override {
+        backend_.compute_barrier.ArriveAndWait();
+        backend_.computes.fetch_add(1);
+        for (auto& result : pending_) {
+          *result.q = 0.25f;
+          *result.d = 0.5f;
+          *result.m = 3.0f;
+          absl::c_fill(result.p, 1.0f / static_cast<float>(result.p.size()));
+        }
+      }
+
+     private:
+      SelectiveCacheBackend& backend_;
+      std::vector<EvalResultPtr> pending_;
+    };
+
+    const std::unordered_set<uint64_t> cached_hashes_;
+  };
+
+  auto engine = MakeTestEngine();
+  const auto root = Origin();
+  const auto origins = InsertUniformRootChildren(*engine, root, 3);
+  SelectiveCacheBackend backend({origins[1].history.Last().Hash(),
+                                 origins[2].history.Last().Hash()});
+  RecordingResponder responder;
+  auto settings = TestSettings(1, 3);
+  settings.minibatch_size = 4;
+  settings.max_batch_delay_ms = 0;
+  SearchSession session(engine.get(), &backend, &responder, settings,
+                        TestTimeManagement(), root, GoParams{.nodes = 3},
+                        std::chrono::steady_clock::now(), 0, nullptr);
+  session.Start();
+  const bool computing = backend.WaitForCompute();
+  // While the single cache miss is blocked in ComputeBlocking(), the two cached
+  // siblings must already be materialized directly by the visit worker.
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while ((!engine->ContainsNode(origins[1].key) ||
+          !engine->ContainsNode(origins[2].key)) &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  const bool cached_resolved_while_blocked =
+      engine->ContainsNode(origins[1].key) &&
+      engine->ContainsNode(origins[2].key);
+  backend.Release();
+  session.Wait();
+  ASSERT_TRUE(computing);
+  EXPECT_TRUE(cached_resolved_while_blocked);
+  EXPECT_EQ(backend.computes.load(), 1u);
+  EXPECT_EQ(CommentMetric(responder.thinking.back(), "cache"), 2u);
+  EXPECT_EQ(CommentMetric(responder.thinking.back(), "eps_evals"), 1u);
+  EXPECT_EQ(engine->GetGraphSize(), 4u);
+  ExpectNoLeakedReservations(*engine);
+}
+
+TEST(Lc5SearchTest, WorkQueueSkipsNonfittingFrontItem) {
+  WorkQueue<int> queue;
+  queue.Push(10);
+  queue.Push(3);
+  queue.Push(2);
+
+  int out = 0;
+  const auto fits = [](int value) { return value <= 5; };
+  EXPECT_TRUE(queue.TryPopIf(&out, fits));
+  EXPECT_EQ(out, 3);
+  EXPECT_EQ(queue.Size(), 2u);
+
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  EXPECT_TRUE(queue.PopUntil(&out, deadline, [] { return false; }, fits));
+  EXPECT_EQ(out, 2);
+  EXPECT_EQ(queue.Size(), 1u);
+
+  // Remaining item (10) does not fit: PopUntil returns false immediately and
+  // leaves it queued.
+  EXPECT_FALSE(queue.PopUntil(&out, deadline, [] { return false; }, fits));
+  EXPECT_EQ(queue.Size(), 1u);
+  EXPECT_TRUE(queue.Pop(&out));
+  EXPECT_EQ(out, 10);
+  EXPECT_EQ(queue.Size(), 0u);
+}
+
+TEST(Lc5SearchTest, EvalWorkerPoolFlushesPartialBatchWhenBackendBecomesIdle) {
+  auto engine = MakeTestEngine();
+  // First 5 loads miss immediately; the 6th load blocks in the store so
+  // AreVisitWorkersStarved() stays false while item 5 is waiting in
+  // EvalWorkerPool. With eval_threads = 2 and minibatch_size = 4, batch 1
+  // (4 items) completes immediately, making the backend idle so batch 2
+  // (1 item) flushes without waiting for the 60s timer.
+  BlockingStore store(6, false);
+  ControlledBackend backend(ControlledBackend::Cache::kNone, /*blocked=*/false,
+                            4, /*evaluator_count=*/2);
+  RecordingResponder responder;
+  const auto root = Origin();
+  InsertUniformRootChildren(*engine, root, 6);
+  auto settings = TestSettings(2, 6);
+  settings.eval_threads = 2;
+  settings.minibatch_size = 4;
+  settings.max_batch_delay_ms = 60'000;
+  SearchSession session(engine.get(), &backend, &responder, settings,
+                        TestTimeManagement(), root, GoParams{.nodes = 6},
+                        std::chrono::steady_clock::now(), 0, &store);
+  session.Start();
+  const bool loading = store.load.WaitForArrival();
+  const bool second_batch = backend.WaitForCompute(2);
+  session.Stop();
+  store.Release();
+  backend.Release();
+  session.Wait();
+  ASSERT_TRUE(loading);
+  ASSERT_TRUE(second_batch)
+      << "Partial batch did not flush when backend became idle";
+  EXPECT_EQ(backend.computes.load(), 2u);
+  ExpectNoLeakedReservations(*engine);
+}
+
 }  // namespace
 }  // namespace lczero::lc5
 

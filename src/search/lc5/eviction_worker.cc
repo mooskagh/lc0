@@ -49,6 +49,7 @@ EvictionWorker::EvictionWorker(Target target) : target_(target) {}
 EvictionWorker::~EvictionWorker() { Stop(); }
 
 void EvictionWorker::Stop() {
+  is_stopping_.store(true, std::memory_order_release);
   {
     absl::MutexLock lock(mutex_);
     stop_ = true;
@@ -59,6 +60,7 @@ void EvictionWorker::Stop() {
 void EvictionWorker::StartActiveSearchEviction() {
   Stop();
   if (target_.algorithm == nullptr || target_.max_graph_size == 0) return;
+  is_stopping_.store(false, std::memory_order_release);
   {
     absl::MutexLock lock(mutex_);
     stop_ = false;
@@ -73,6 +75,7 @@ void EvictionWorker::StartIdleEviction() {
       (target_.max_graph_size == 0 && !HasStaleLimit(target_))) {
     return;
   }
+  is_stopping_.store(false, std::memory_order_release);
   {
     absl::MutexLock lock(mutex_);
     stop_ = false;
@@ -145,8 +148,7 @@ void EvictionWorker::RunActiveLoop() {
 
 void EvictionWorker::RunIdleEviction() {
   const auto is_stopped = [&] {
-    absl::MutexLock lock(mutex_);
-    return stop_;
+    return is_stopping_.load(std::memory_order_acquire);
   };
 
   if (const size_t limit = target_.max_graph_size; limit > 0) {
@@ -166,7 +168,8 @@ void EvictionWorker::RunIdleEviction() {
     while (!is_stopped()) {
       if (target_.algorithm->EvictStale(target_.store, kMaxEvictionBatch,
                                         target_.keep, target_.min_recall,
-                                        /*metrics=*/nullptr) == 0) {
+                                        /*metrics=*/nullptr,
+                                        &is_stopping_) == 0) {
         return;
       }
     }

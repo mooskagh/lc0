@@ -181,6 +181,13 @@ void VisitWorker::RunBlocking() {
     }
     if (!stopping) AdmitNewRootVisits();  // Refill with new root visits.
     SendJobs();  // Dispatch queued store loads and NN evals as AsyncJobs.
+    // Process local wakeups (e.g. from terminal or cached leaves published
+    // during AdvanceVisit) before waking peers, so the owner backs up first.
+    if (!local_wakeups_.empty()) {
+      std::vector<VisitWakeup> local;
+      local.swap(local_wakeups_);
+      for (const auto& wakeup : local) HandleWakeup(wakeup);
+    }
     for (size_t i = 0; i < context_.visit_worker_inboxes.size(); ++i) {
       SendVisitWakeups(i, outgoing_wakeups_[i]);  // Wake peers' waiting visits.
     }
@@ -328,9 +335,22 @@ void VisitWorker::EvaluateMaterialization(Materialization materialization) {
                            std::move(materialization.eval));
     return;
   }
+  context_.metrics.eval_requests.fetch_add(1);
+  if (auto cached = context_.backend.GetCachedEvaluation(
+          EvalPosition{.pos = materialization.history.GetPositions(),
+                       .legal_moves = materialization.eval.moves});
+      cached && cached->p.size() == materialization.eval.moves.size()) {
+    materialization.eval.leaf = {
+        .q = cached->q, .d = cached->d, .m = cached->m};
+    materialization.eval.priors = std::move(cached->p);
+    SortByPrior(materialization.eval);
+    context_.metrics.cache_hits.fetch_add(1);
+    PublishMaterialization(materialization.key,
+                           std::move(materialization.eval));
+    return;
+  }
   materialization.eval.priors.resize(materialization.eval.moves.size());
   materialization.state = Materialization::State::kPending;
-  context_.metrics.eval_requests.fetch_add(1);
   queued_evals_.push_back(std::move(materialization));
 }
 

@@ -43,7 +43,7 @@ namespace {
 using std::chrono::steady_clock;
 constexpr auto kInfoInterval = std::chrono::seconds(1);
 // How often the controller polls for info changes and smart pruning.
-constexpr auto kControllerInterval = std::chrono::milliseconds(10);
+constexpr auto kControllerInterval = std::chrono::milliseconds(2);
 // Root visits are counted in uint32_t; classic caps a search the same way.
 constexpr uint64_t kMaxRootVisits = 4'000'000'000;
 
@@ -122,6 +122,7 @@ SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
       }) {
   const VisitWorker::Context context{
       .algorithm = *algorithm_,
+      .backend = *backend_,
       .store = store_,
       .settings = settings_,
       .root = root_,
@@ -242,6 +243,12 @@ void SearchSession::MaybeOutputInfo(steady_clock::time_point now,
 bool SearchSession::ShouldStop(steady_clock::time_point now) const {
   const NodeSummary root = algorithm_->GetNodeSummary(root_.key);
   if (!root.materialized) return false;
+  // For a fresh root, wait until the first root visit finishes backing up and
+  // releasing before stopping, so final output includes it.
+  if (limiter_.root_visits_at_start() == 0 &&
+      metrics_.visits_completed.load() == 0) {
+    return false;
+  }
   if (stop_requested_.load() || time_manager_.ShouldStop(now) ||
       metrics_.visits_completed.load() >= limiter_.node_limit()) {
     return true;

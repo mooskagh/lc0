@@ -823,6 +823,29 @@ TEST(Lc5GraphTest, EvictStaleNodes) {
   EXPECT_TRUE(graph.ContainsNode(current));
 }
 
+TEST(Lc5GraphTest, EvictStaleNodesStopsWhenFlagSet) {
+  Graph graph;
+  const NodeEval eval{.moves = {M(kFileA, kFileA)}, .priors = {1.0f}};
+  constexpr size_t kTotal = 100;
+  for (uint64_t i = 0; i < kTotal; ++i) {
+    ASSERT_TRUE(graph.InsertNode(NodeKey{i}, eval, /*epoch=*/1));
+  }
+  const NodeKey kNoKeep{std::numeric_limits<uint64_t>::max()};
+  std::atomic<bool> is_stopping{true};
+  const auto stopped_scan =
+      graph.EvictStaleNodes(kTotal, /*current_epoch=*/10, /*min_age=*/2,
+                            kNoKeep, /*collect_for_store=*/false, &is_stopping);
+  EXPECT_EQ(stopped_scan.erased_count, 0u);
+  EXPECT_EQ(graph.Size(), kTotal);
+
+  is_stopping.store(false);
+  const auto full_scan =
+      graph.EvictStaleNodes(kTotal, /*current_epoch=*/10, /*min_age=*/2,
+                            kNoKeep, /*collect_for_store=*/false, &is_stopping);
+  EXPECT_EQ(full_scan.erased_count, kTotal);
+  EXPECT_EQ(graph.Size(), 0u);
+}
+
 TEST(Lc5GraphTest, EvictNodesDrainsEntireGraphAcrossBatches) {
   Graph graph;
   const NodeEval eval{.moves = {M(kFileA, kFileA)}, .priors = {1.0f}};
