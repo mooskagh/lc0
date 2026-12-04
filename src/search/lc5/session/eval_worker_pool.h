@@ -103,13 +103,9 @@ class EvalWorkerPool {
   // Predicates.
   bool IsStopping() const { return context_.stopping.load(); }
   bool AreVisitWorkersStarved() const;
-  bool IsBackendIdleForFlush() const;
 
   const Context context_;
 
-  // Serializes batch collection across eval threads so competing evaluators do
-  // not split partial batches.
-  absl::Mutex batch_collection_mutex_;
   // Eval jobs waiting to be picked up by an eval thread.
   WorkQueue<std::unique_ptr<AsyncJob>> queued_jobs_;
   // Jobs currently held in partially-filled batches waiting for more jobs (not
@@ -119,10 +115,6 @@ class EvalWorkerPool {
   // Number of visit workers currently active (not blocked waiting for jobs to
   // return).
   std::atomic<size_t> producing_workers_;
-  // Number of eval threads currently executing BackendComputation::ComputeBlocking.
-  std::atomic<size_t> active_backend_computes_{0};
-  // Number of ComputeBlocking calls completed so far in this session.
-  std::atomic<uint64_t> completed_backend_computes_{0};
 
   std::vector<std::thread> threads_;
 };

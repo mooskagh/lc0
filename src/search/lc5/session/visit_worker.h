@@ -62,7 +62,6 @@ class VisitWorker {
   // What a visit worker shares with the rest of the session.
   struct Context {
     SearchAlgorithm& algorithm;
-    Backend& backend;
     const NodeStore* store;
     const Settings::Resolved& settings;
     const VisitOrigin& root;
