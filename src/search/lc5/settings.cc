@@ -97,7 +97,7 @@ void Settings::Populate(OptionsParser* options) {
   options->Add<IntOption>(kMaxBatchDelay, 0, 100) = 20;
   options->Add<FloatOption>(kActiveVisitsRatio, 0.0f, 100.0f) = 0.01f;
   options->Add<IntOption>(kGraphNodeLimit, 0, 2'000'000'000) = 10'000'000;
-  options->Add<FloatOption>(kEvictionMinRecall, 0.5f, 1.0f) = 0.9999f;
+  options->Add<FloatOption>(kEvictionMinRecall, 0.5f, 1.0f) = 1.0f;
   options->Add<ChoiceOption>(kNodeStore,
                              std::vector<std::string>{"none", "memory"}) =
       "none";
