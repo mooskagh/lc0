@@ -71,18 +71,25 @@ class VisitLimiter {
   // Returns `count` in-flight visit permits previously granted by
   // TryAcquireVisits.
   void ReleaseVisits(size_t count);
+  // Tracks currently parked collision waiters so admission pauses and flushes
+  // a partial batch once collisions exceed the tree-size-scaled budget.
+  void RecordCollisionWaiterAdded();
+  void RecordCollisionWaitersReleased(size_t count);
   // Returns waiting workers to wake (up to one per free in-flight slot,
   // round-robin) and clears their waiting flag.
   std::vector<size_t> TakeWorkersToWake();
 
  private:
   // Live visits allowed while the tree is still empty; see GetActiveVisitLimit.
-  static constexpr size_t kMinActiveVisits = 16;
+  static constexpr size_t kMinActiveVisits = 4;
 
   // Returns the max number of in-flight visits allowed now. Grows with the
   // tree size (as classic grows its collision limit), so small trees are not
   // flooded.
   size_t GetActiveVisitLimit() const;
+  // Returns the max number of concurrently parked collision waiters allowed
+  // before pausing new root admissions to let the current batch flush.
+  size_t GetCollisionWaiterLimit() const;
   bool IsAdmissionClosedLocked() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
   const Config config_;
@@ -96,6 +103,10 @@ class VisitLimiter {
   uint64_t total_admitted_count_ ABSL_GUARDED_BY(mutex_) = 0;
   // Currently held in-flight visit permits.
   std::atomic<size_t> active_{0};
+  // Currently parked collision waiters subscribed to open materializations.
+  // Signed because Close() on the owner's thread may record a release slightly
+  // before the subscribing worker executes RecordCollisionWaiterAdded().
+  std::atomic<int64_t> active_collision_waiters_{0};
   // Per worker: whether it is waiting for an in-flight slot.
   std::vector<bool> worker_waiting_ ABSL_GUARDED_BY(mutex_);
   // Where TakeWorkersToWake starts its round-robin scan.
