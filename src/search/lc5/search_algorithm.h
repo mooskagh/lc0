@@ -64,38 +64,25 @@ class SearchAlgorithm {
  public:
   virtual ~SearchAlgorithm() = default;
 
-  // Reads the policy's options and what the backend provides; called only
-  // while no search runs.
+  // Applies policy options and backend attributes; called while idle.
   virtual void Configure(const OptionsDict& options,
                          const BackendAttributes& backend) = 0;
-  // Drops the whole graph; called only while no search runs.
+  // Drops the whole graph; called while idle.
   virtual void Clear() = 0;
 
-  // Runs `visit` all the way through the graph (reserving one outgoing edge
-  // per node) until it either finishes completely or hits a missing node:
-  // - kCompleted: the visit is completely finished — it hit an in-graph
-  //   terminal, proven node, or repetition, backed up all the way to the root,
-  //   and released all edge reservations.
-  // - kNeedsMaterialization: paused at `visit.tip_node_key` because that node
-  //   is not in the graph yet. Edge reservations are still held and no backup
-  //   has happened; the caller must materialize the node and then finish the
-  //   visit via BackupVisit, another RunVisit, or CancelVisit.
-  //
-  // If `reselect_at_parent` is true (and `visit` is below the root), re-runs
-  // move selection at the parent node before descending.
+  // Advances `visit` until it completes (backed up and unreserved) or pauses at
+  // a missing `tip_node_key`. If `reselect_at_parent`, reselects at its parent.
   enum class RunResult { kCompleted, kNeedsMaterialization };
   virtual RunResult RunVisit(Visit& visit, Metrics& metrics,
                              bool reselect_at_parent) = 0;
-  // Backs up `value` all the way from `visit.tip_node_key` to the root for a
-  // visit paused at kNeedsMaterialization whose leaf was just inserted by
-  // InsertNode (so `value` is already counted at the leaf), releasing all edge
-  // reservations.
+  // Backs up `value` from `visit.tip_node_key` to root after InsertNode,
+  // releasing all edge reservations.
   virtual void BackupVisit(const Visit& visit, const VisitValue& value,
                            Metrics& metrics, TerminalKind terminal) = 0;
-  // Releases every edge reservation on visit.path without committing a visit.
+  // Releases all edge reservations on `visit.path` without committing a visit.
   virtual void CancelVisit(const Visit& visit) = 0;
 
-  // Fills the score, WDL and PV of `info`; the caller fills the rest.
+  // Fills score, WDL, and PV in `info`.
   virtual void FillThinkingInfo(const VisitOrigin& root,
                                 ThinkingInfo& info) const = 0;
   virtual NodeSummary GetNodeSummary(NodeKey key) const = 0;
@@ -103,29 +90,21 @@ class SearchAlgorithm {
   // Graph node lifecycle and cold-tier serialization.
   virtual size_t GetGraphSize() const = 0;
   virtual bool ContainsNode(NodeKey key) const = 0;
-  // If `root` is already in the graph as an unexpanded draw-by-rule node (from
-  // an earlier search where it was below the root), drops it so this search
-  // expands its legal moves. Called only while no search runs.
+  // Drops `root` if it is an unexpanded draw-by-rule stub; called while idle.
   virtual void PrepareRoot(NodeKey root) = 0;
-  // Installs a node from `eval` and counts `eval.leaf` as its first visit;
-  // returns false if the node was already in the graph.
+  // Inserts a node from `eval` (counting `eval.leaf` as its first visit).
+  // Returns false if already present.
   virtual bool InsertNode(NodeKey key, const NodeEval& eval) = 0;
-  // Installs a node serialized by Evict with its old statistics; returns
-  // false if rejected (already present, or a draw-by-rule stub when `is_root`),
-  // in which case evaluate it instead.
+  // Restores a node serialized by Evict; returns false if already present or
+  // rejected (e.g. a draw-by-rule stub when `is_root`).
   virtual bool RestoreNode(NodeKey key, absl::Span<const uint8_t> record,
                            bool is_root) = 0;
-  // Evicts up to `max` unreserved nodes (never `keep`) from the graph. When
-  // `store` is non-null, multi-visit victims are serialized to `store` before
-  // erasure; single-visit victims and all victims when `store` is null are
-  // erased directly in place. `metrics` may be null. Returns how many were
-  // evicted.
+  // Evicts up to `max` unreserved nodes (never `keep`), persisting multi-visit
+  // nodes to `store` if non-null. `metrics` may be null. Returns count evicted.
   virtual size_t Evict(NodeStore* store, size_t max, NodeKey keep,
                        Metrics* metrics) = 0;
-  // Proactively evicts up to `max` stale unreserved nodes (never `keep`) while
-  // keeping live-node recall under `keep` >= `min_recall`, using the same
-  // store/in-place rule as Evict. `metrics` may be null. Returns how many were
-  // evicted (0 when disabled or nothing qualifies).
+  // Like Evict, but only evicts stale nodes while keeping live-node recall
+  // under `keep` >= `min_recall`.
   virtual size_t EvictStale(NodeStore* store, size_t max, NodeKey keep,
                             float min_recall, Metrics* metrics) = 0;
 };
