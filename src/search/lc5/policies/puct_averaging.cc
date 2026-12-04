@@ -25,6 +25,7 @@
   Program grant you additional permission to convey the resulting work.
 */
 
+#include <algorithm>
 #include <string_view>
 
 #include "search/lc5/graph/graph.h"
@@ -43,18 +44,79 @@ struct PuctAveraging : PuctPolicy<PuctAveraging> {
   static BackupValue BackupLeaf(Node<PuctAveraging>& node,
                                 const BackupValue& backup) {
     BackupLeafNode(node, backup);
-    return {backup.value.Parent(), node.stats.bounds.Parent()};
+    const VisitValue value = node.stats.bounds.Proven()
+                                 ? ProvenValue(node.stats.bounds)
+                                 : backup.value;
+    return {value.Parent(), node.stats.bounds.Parent()};
   }
 
   // Folds `backup` into the node and the edge the visit took, and returns what
-  // the parent receives: the value and the node's own bounds.
+  // the parent receives: the value, the node's own bounds, and any retroactive
+  // terminal adjustment for pre-proof visits.
   static BackupValue BackupThroughEdge(Node<PuctAveraging>& node,
                                        TriedEdge<PuctAveraging>& edge,
                                        const BackupValue& backup) {
+    const bool node_was_proven = node.stats.bounds.Proven();
+    const bool edge_was_proven = edge.stats.bounds.Proven();
+    const uint32_t node_visits_before = node.stats.visits;
+    const VisitValue node_value_before{node.stats.Q(), node.stats.D(),
+                                       node.stats.M()};
+    const uint32_t edge_visits_before = edge.stats.visits;
+    const VisitValue edge_value_before{edge.stats.Q(), edge.stats.D(),
+                                       edge.stats.M()};
+
+    UpdateEdgeBounds(node, edge, backup.bounds);
+
+    if (node.stats.bounds.Proven()) {
+      const VisitValue exact_node = ProvenValue(node.stats.bounds);
+      ++node.stats.visits;
+      node.stats.SetExact(exact_node);
+      if (edge.stats.bounds.Proven()) {
+        ++edge.stats.visits;
+        edge.stats.SetExact(ProvenValue(edge.stats.bounds));
+      } else {
+        edge.stats.Add(backup.value);
+      }
+      TerminalAdjustment adjustment{};
+      if (!node_was_proven && node_visits_before > 0) {
+        adjustment = {.delta = {exact_node.q - node_value_before.q,
+                                exact_node.d - node_value_before.d,
+                                exact_node.m - node_value_before.m},
+                      .visits = node_visits_before};
+      }
+      return {exact_node.Parent(), node.stats.bounds.Parent(),
+              adjustment.Parent()};
+    }
+
+    if (edge.stats.bounds.Proven()) {
+      const VisitValue exact_edge = ProvenValue(edge.stats.bounds);
+      ++edge.stats.visits;
+      edge.stats.SetExact(exact_edge);
+      node.stats.Add(exact_edge);
+      TerminalAdjustment adjustment{};
+      if (!edge_was_proven && edge_visits_before > 0) {
+        adjustment = {.delta = {exact_edge.q - edge_value_before.q,
+                                exact_edge.d - edge_value_before.d,
+                                exact_edge.m - edge_value_before.m},
+                      .visits = edge_visits_before};
+        node.stats.Adjust(adjustment.delta, adjustment.visits);
+      }
+      return {exact_edge.Parent(), node.stats.bounds.Parent(),
+              adjustment.Parent()};
+    }
+
     node.stats.Add(backup.value);
     edge.stats.Add(backup.value);
-    UpdateEdgeBounds(node, edge, backup.bounds);
-    return {backup.value.Parent(), node.stats.bounds.Parent()};
+    TerminalAdjustment forwarded{};
+    if (backup.adjustment.visits > 0 && edge_visits_before > 0) {
+      const uint32_t fix_visits =
+          std::min(backup.adjustment.visits, edge_visits_before);
+      edge.stats.Adjust(backup.adjustment.delta, fix_visits);
+      node.stats.Adjust(backup.adjustment.delta, fix_visits);
+      forwarded = {backup.adjustment.delta, fix_visits};
+    }
+    return {backup.value.Parent(), node.stats.bounds.Parent(),
+            forwarded.Parent()};
   }
 };
 static_assert(sizeof(TriedEdge<PuctAveraging>) <= 24);
