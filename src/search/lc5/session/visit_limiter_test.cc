@@ -85,6 +85,49 @@ TEST(Lc5VisitLimiterTest, FullPoolWakesWaitingWorkersInTurn) {
   EXPECT_TRUE(limiter.TakeWorkersToWake().empty());
 }
 
+TEST(Lc5VisitLimiterTest, WaiterLimitPausesCollisionsWithoutStarvingLeaves) {
+  Metrics metrics;
+  VisitLimiter limiter({.workers = 2,
+                        .max_active_visits = 64,
+                        .node_limit = 1000,
+                        .root_visits_at_start = 0,
+                        .active_visits_ratio = 0.01f},
+                       metrics);
+  // At tree <= 28, waiter_limit is 1: non-colliding leaves can still acquire
+  // freely one by one up to max_active_visits as long as 0 waiters collide.
+  for (int i = 0; i < 10; ++i) {
+    EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 1u);
+  }
+  // Once 1 visit parks as a collision waiter, admission pauses and marks
+  // workers waiting even though 54 active visit slots remain free.
+  limiter.AddWaiters(1);
+  EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 0u);
+  EXPECT_EQ(limiter.TryAcquireVisits(1, 32), 0u);
+  EXPECT_TRUE(limiter.TakeWorkersToWake().empty());
+
+  // Releasing the waiter reopens admission and wakes both waiting workers.
+  limiter.ReleaseWaiters(1);
+  EXPECT_EQ(limiter.TakeWorkersToWake(), (std::vector<size_t>{0, 1}));
+
+  // Once the tree grows to 228 visits, waiter_limit = 1 + (228 - 28) * 0.01 =
+  // 3, so 2 active waiters still allow admission while the 3rd pauses it.
+  metrics.visits_completed.store(228);
+  limiter.AddWaiters(2);
+  EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 1u);
+  limiter.AddWaiters(1);
+  EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 0u);
+  limiter.ReleaseWaiters(3);
+
+  // Even on large trees, waiter_limit is capped at 4.
+  metrics.visits_completed.store(10000);
+  limiter.AddWaiters(3);
+  EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 1u);
+  limiter.AddWaiters(1);
+  EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 0u);
+  limiter.ReleaseWaiters(4);
+  limiter.ReleaseVisits(12);
+}
+
 }  // namespace
 }  // namespace lczero::lc5
 
