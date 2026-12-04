@@ -86,13 +86,9 @@ class SearchSession {
       std::chrono::steady_clock::time_point next_info) const;
   void RespondBestMove();
   bool IsFullyDrained();
-  void JoinThreads();
-  void WakeAllVisitWorkers();
   ThinkingInfo BuildThinkingInfo(bool final) const;
 
-  // Load jobs. A visit worker sends them; a store thread runs them and
-  // returns them to the worker.
-  void RunLoadJob(AsyncJob& job);
+  // Returns a completed store load job to its originating visit worker.
   void SendJobCompletion(std::unique_ptr<AsyncJob> job);
 
   // Configuration, fixed for the session (constructor only).

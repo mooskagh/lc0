@@ -181,10 +181,6 @@ void SearchSession::Wait() {
   if (controller_thread_.joinable()) controller_thread_.join();
 }
 
-void SearchSession::WakeAllVisitWorkers() {
-  for (auto& inbox : visit_worker_inboxes_) inbox.Wake();
-}
-
 void SearchSession::RunControllerWorkerBlocking() {
   auto next_info = steady_clock::now() + kInfoInterval;
   bool responded = false;
@@ -210,7 +206,18 @@ void SearchSession::RunControllerWorkerBlocking() {
 
     controller_signal_.WaitUntil(generation, NextWakeup(now, next_info));
   }
-  JoinThreads();
+
+  // Joining threads.
+  for (auto& inbox : visit_worker_inboxes_) inbox.Shutdown();
+  for (auto& worker : visit_workers_) worker->Join();
+  store_jobs_.Close();
+  for (auto& thread : store_threads_) thread.join();
+  eval_workers_.Join();
+  if (aborted_.load()) {
+    eviction_worker_.Stop();
+  } else {
+    eviction_worker_.StartIdleEviction();
+  }
 }
 
 void SearchSession::MaybeOutputInfo(steady_clock::time_point now,
@@ -275,7 +282,7 @@ void SearchSession::RespondBestMove() {
     }
   }
   // Synchronize the stop transition with sleepers only after the response.
-  WakeAllVisitWorkers();
+  for (auto& inbox : visit_worker_inboxes_) inbox.Wake();
   eval_workers_.NotifyStop();
 }
 
@@ -290,19 +297,6 @@ bool SearchSession::IsFullyDrained() {
     if (!worker->IsDrained()) return false;
   }
   return true;
-}
-
-void SearchSession::JoinThreads() {
-  for (auto& inbox : visit_worker_inboxes_) inbox.Shutdown();
-  for (auto& worker : visit_workers_) worker->Join();
-  store_jobs_.Close();
-  for (auto& thread : store_threads_) thread.join();
-  eval_workers_.Join();
-  if (aborted_.load()) {
-    eviction_worker_.Stop();
-  } else {
-    eviction_worker_.StartIdleEviction();
-  }
 }
 
 ThinkingInfo SearchSession::BuildThinkingInfo(bool final) const {
@@ -336,31 +330,32 @@ void SearchSession::SendJobCompletion(std::unique_ptr<AsyncJob> job) {
 }
 
 void SearchSession::RunStoreWorkerBlocking() {
+  assert(store_);
   std::unique_ptr<AsyncJob> load;
   while (store_jobs_.Pop(&load)) {
-    if (!IsStopping()) RunLoadJob(*load);
+    if (IsStopping()) {
+      SendJobCompletion(std::move(load));
+      continue;
+    }
+    std::vector<NodeKey> keys;
+    for (const auto& materialization : load->materializations) {
+      keys.push_back(materialization.key);
+    }
+    auto loaded = store_->LoadBatch(keys);
+    assert(loaded.size() == load->materializations.size());
+    for (size_t i = 0; i < loaded.size(); ++i) {
+      auto& materialization = load->materializations[i];
+      if (loaded[i]) {
+        materialization.record = std::move(*loaded[i]);
+        materialization.state = Materialization::State::kStoreHit;
+      } else {
+        materialization.state = Materialization::State::kStoreMiss;
+      }
+    }
+    metrics_.node_store_load_batches.fetch_add(1);
+    metrics_.node_store_load_keys.fetch_add(keys.size());
     SendJobCompletion(std::move(load));
   }
-}
-
-void SearchSession::RunLoadJob(AsyncJob& job) {
-  assert(store_);
-  std::vector<NodeKey> keys;
-  for (const auto& materialization : job.materializations)
-    keys.push_back(materialization.key);
-  auto loaded = store_->LoadBatch(keys);
-  assert(loaded.size() == job.materializations.size());
-  for (size_t i = 0; i < loaded.size(); ++i) {
-    auto& materialization = job.materializations[i];
-    if (loaded[i]) {
-      materialization.record = std::move(*loaded[i]);
-      materialization.state = Materialization::State::kStoreHit;
-    } else {
-      materialization.state = Materialization::State::kStoreMiss;
-    }
-  }
-  metrics_.node_store_load_batches.fetch_add(1);
-  metrics_.node_store_load_keys.fetch_add(keys.size());
 }
 
 }  // namespace lczero::lc5
