@@ -335,42 +335,43 @@ template <typename P>
 size_t PolicyAlgorithm<P>::FinishEvict(
     NodeStore* store, typename GameGraph<P>::EvictScanResult scan,
     Metrics* metrics) {
-  size_t erased = scan.erased;
-  size_t skipped = 0;
-  if (!scan.to_store.empty()) {
-    // Store before erasing so a concurrent miss always finds the record.
-    size_t total_bytes = 0;
-    for (const auto& [key, node] : scan.to_store) {
-      total_bytes += SerializedNodeSize(node);
-    }
-    std::vector<uint8_t> buffer(total_bytes);
-    std::vector<StoredNode> records;
-    records.reserve(scan.to_store.size());
-    size_t offset = 0;
-    for (const auto& [key, node] : scan.to_store) {
-      const size_t record_size = SerializedNodeSize(node);
-      const absl::Span<uint8_t> record =
-          absl::MakeSpan(buffer).subspan(offset, record_size);
-      SerializeNode(node, record);
-      records.push_back({.key = key, .record = record});
-      offset += record_size;
-    }
-    store->StoreBatch(records);
-    if (metrics) {
-      metrics->node_store_evict_batches.fetch_add(1);
-      metrics->nodes_stored.fetch_add(records.size());
-    }
-
-    // Modified nodes stay in the graph; stale store records are harmless
-    // because the graph is checked first.
-    size_t store_erased = 0;
-    for (const auto& [key, node] : scan.to_store) {
-      if (graph_.EraseNode(key, node.version)) ++store_erased;
-    }
-    erased += store_erased;
-    skipped = scan.to_store.size() - store_erased;
+  size_t erased = scan.erased_count;
+  if (scan.nodes_to_store.empty()) {
+    if (metrics && erased > 0) metrics->nodes_evicted.fetch_add(erased);
+    return erased;
   }
+
+  // Store before erasing so a concurrent miss always finds the record.
+  size_t total_bytes = 0;
+  for (const auto& [key, node] : scan.nodes_to_store) {
+    total_bytes += SerializedNodeSize(node);
+  }
+  std::vector<uint8_t> buffer(total_bytes);
+  std::vector<StoredNode> records;
+  records.reserve(scan.nodes_to_store.size());
+  size_t offset = 0;
+  for (const auto& [key, node] : scan.nodes_to_store) {
+    const size_t record_size = SerializedNodeSize(node);
+    const absl::Span<uint8_t> record =
+        absl::MakeSpan(buffer).subspan(offset, record_size);
+    SerializeNode(node, record);
+    records.push_back({.key = key, .record = record});
+    offset += record_size;
+  }
+  store->StoreBatch(records);
+
+  // Modified nodes stay in the graph; stale store records are harmless
+  // because the graph is checked first.
+  size_t store_erased = 0;
+  for (const auto& [key, node] : scan.nodes_to_store) {
+    if (graph_.EraseNode(key, node.version)) ++store_erased;
+  }
+  erased += store_erased;
+  const size_t skipped = scan.nodes_to_store.size() - store_erased;
+
   if (metrics) {
+    metrics->node_store_evict_batches.fetch_add(1);
+    metrics->nodes_stored.fetch_add(records.size());
     if (erased > 0) metrics->nodes_evicted.fetch_add(erased);
     if (skipped > 0) metrics->evictions_skipped.fetch_add(skipped);
   }

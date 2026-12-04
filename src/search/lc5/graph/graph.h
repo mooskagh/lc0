@@ -82,8 +82,8 @@ class GameGraph {
   using BackupValue = typename P::BackupValue;
 
   struct EvictScanResult {
-    size_t erased = 0;
-    std::vector<std::pair<NodeKey, Node>> to_store;
+    size_t erased_count = 0;
+    std::vector<std::pair<NodeKey, Node>> nodes_to_store;
   };
 
   size_t Size() const { return size_.load(std::memory_order_relaxed); }
@@ -129,13 +129,13 @@ class GameGraph {
   // Selects up to `max` unreserved nodes (in_flight == 0, key != keep) from
   // rolling shard windows (`fraction` of each), evicting oldest epoch first and
   // then fewest visits. Victims are erased in place when
-  // `!collect_for_store || visits <= 1`, else copied into `to_store`.
+  // `!collect_for_store || visits <= 1`, else copied into `nodes_to_store`.
   EvictScanResult EvictNodes(size_t max, double fraction,
                              uint16_t current_epoch, NodeKey keep,
                              bool collect_for_store);
 
   // Sweeps shards globally for up to `max` unreserved nodes (key != keep) with
-  // epoch age >= `min_age`. Erases in place or copies into `to_store` under the
+  // epoch age >= `min_age`. Erases in place or copies into `nodes_to_store` under the
   // same rule as EvictNodes.
   EvictScanResult EvictStaleNodes(size_t max, uint16_t current_epoch,
                                   uint16_t min_age, NodeKey keep,
@@ -205,6 +205,12 @@ class GameGraph {
     --node.in_flight;
     node.version = ++shard.version;
   }
+
+  // Walks shards round-robin under evict_mutex_ until `max` victims are
+  // selected or all shards are visited, erasing or collecting each victim.
+  template <typename PickFn>
+  EvictScanResult EvictFromShards(size_t max, bool collect_for_store,
+                                  PickFn&& pick_in_shard);
 
   static constexpr size_t kEvictWindow = 4096;
   struct EvictCursor {
@@ -364,18 +370,10 @@ void GameGraph<P>::ReleaseEdge(NodeKey key, Move move) {
 }
 
 template <typename P>
-typename GameGraph<P>::EvictScanResult GameGraph<P>::EvictNodes(
-    size_t max, double fraction, uint16_t current_epoch, NodeKey keep,
-    bool collect_for_store) {
-  struct Candidate {
-    uint16_t inv_age;  // ~age (older first).
-    uint32_t visits;   // Fewest visits first.
-    typename Map::iterator it;
-  };
+template <typename PickFn>
+typename GameGraph<P>::EvictScanResult GameGraph<P>::EvictFromShards(
+    size_t max, bool collect_for_store, PickFn&& pick_in_shard) {
   EvictScanResult result;
-  std::vector<Candidate> candidates;
-  candidates.reserve(kEvictWindow);
-
   absl::MutexLock evict_lock(evict_mutex_);
   size_t selected = 0;
   for (size_t scanned = 0; scanned < kShardCount && selected < max; ++scanned) {
@@ -385,97 +383,101 @@ typename GameGraph<P>::EvictScanResult GameGraph<P>::EvictNodes(
     absl::MutexLock lock(shard.mutex);
     if (shard.nodes.empty()) continue;
 
-    const auto& resume = evict_cursor_.next_keys[shard_index];
-    auto it = resume ? shard.nodes.find(*resume) : shard.nodes.end();
-    if (it == shard.nodes.end()) it = shard.nodes.begin();
-
-    const size_t remaining = max - selected;
-    candidates.clear();
-    size_t window = 0;
-    while (window < kEvictWindow && it != shard.nodes.end() &&
-           (candidates.size() < remaining ||
-            fraction * static_cast<double>(window) <
-                static_cast<double>(remaining))) {
-      if (it->second.in_flight == 0 && it->first != keep) {
-        const uint16_t age =
-            static_cast<uint16_t>(current_epoch - it->second.epoch);
-        candidates.push_back({.inv_age = static_cast<uint16_t>(~age),
-                              .visits = it->second.stats.visits,
-                              .it = it});
-      }
-      ++window;
-      ++it;
-    }
-    evict_cursor_.next_keys[shard_index] =
-        it == shard.nodes.end() ? std::nullopt
-                                : std::optional<NodeKey>(it->first);
-    if (candidates.empty()) continue;
-
-    const size_t wanted = std::max<size_t>(
-        1, static_cast<size_t>(fraction * static_cast<double>(window) + 0.5));
-    const size_t take = std::min({wanted, candidates.size(), remaining});
-    if (take < candidates.size()) {
-      absl::c_nth_element(candidates, candidates.begin() + take,
-                          [](const Candidate& a, const Candidate& b) {
-                            return a.inv_age != b.inv_age
-                                       ? a.inv_age < b.inv_age
-                                       : a.visits < b.visits;
-                          });
-    }
     size_t shard_erased = 0;
-    for (size_t i = 0; i < take; ++i) {
-      const auto vit = candidates[i].it;
-      if (!collect_for_store || vit->second.stats.visits <= 1) {
-        shard.nodes.erase(vit);
+    const auto evict_node = [&](typename Map::iterator it) {
+      if (!collect_for_store || it->second.stats.visits <= 1) {
+        shard.nodes.erase(it);
         ++shard_erased;
       } else {
-        result.to_store.emplace_back(vit->first, vit->second);
+        result.nodes_to_store.emplace_back(it->first, it->second);
       }
-    }
+      ++selected;
+    };
+    pick_in_shard(shard.nodes, evict_cursor_.next_keys[shard_index],
+                  max - selected, evict_node);
     if (shard_erased > 0) {
       size_.fetch_sub(shard_erased, std::memory_order_relaxed);
-      result.erased += shard_erased;
+      result.erased_count += shard_erased;
     }
-    selected += take;
   }
   return result;
+}
+
+template <typename P>
+typename GameGraph<P>::EvictScanResult GameGraph<P>::EvictNodes(
+    size_t max, double fraction, uint16_t current_epoch, NodeKey keep,
+    bool collect_for_store) {
+  struct Candidate {
+    uint16_t inv_age;  // ~age (older first).
+    uint32_t visits;   // Fewest visits first.
+    typename Map::iterator it;
+  };
+  std::vector<Candidate> candidates;
+  candidates.reserve(kEvictWindow);
+
+  return EvictFromShards(
+      max, collect_for_store,
+      [&](Map& nodes, std::optional<NodeKey>& next_key, size_t remaining,
+          auto& evict_node) {
+        auto it = next_key ? nodes.find(*next_key) : nodes.end();
+        if (it == nodes.end()) it = nodes.begin();
+
+        candidates.clear();
+        size_t window = 0;
+        while (window < kEvictWindow && it != nodes.end() &&
+               (candidates.size() < remaining ||
+                fraction * static_cast<double>(window) <
+                    static_cast<double>(remaining))) {
+          if (it->second.in_flight == 0 && it->first != keep) {
+            const uint16_t age =
+                static_cast<uint16_t>(current_epoch - it->second.epoch);
+            candidates.push_back({.inv_age = static_cast<uint16_t>(~age),
+                                  .visits = it->second.stats.visits,
+                                  .it = it});
+          }
+          ++window;
+          ++it;
+        }
+        next_key = it == nodes.end() ? std::nullopt
+                                     : std::optional<NodeKey>(it->first);
+        if (candidates.empty()) return;
+
+        const size_t wanted = std::max<size_t>(
+            1, static_cast<size_t>(fraction * static_cast<double>(window) +
+                                   0.5));
+        const size_t take = std::min({wanted, candidates.size(), remaining});
+        if (take < candidates.size()) {
+          absl::c_nth_element(candidates, candidates.begin() + take,
+                              [](const Candidate& a, const Candidate& b) {
+                                return a.inv_age != b.inv_age
+                                           ? a.inv_age < b.inv_age
+                                           : a.visits < b.visits;
+                              });
+        }
+        for (size_t i = 0; i < take; ++i) evict_node(candidates[i].it);
+      });
 }
 
 template <typename P>
 typename GameGraph<P>::EvictScanResult GameGraph<P>::EvictStaleNodes(
     size_t max, uint16_t current_epoch, uint16_t min_age, NodeKey keep,
     bool collect_for_store) {
-  EvictScanResult result;
-  absl::MutexLock evict_lock(evict_mutex_);
-  size_t selected = 0;
-  for (size_t scanned = 0; scanned < kShardCount && selected < max; ++scanned) {
-    const size_t shard_index = evict_cursor_.shard;
-    evict_cursor_.shard = (shard_index + 1) % kShardCount;
-    Shard& shard = shards_[shard_index];
-    absl::MutexLock lock(shard.mutex);
-    size_t shard_erased = 0;
-    for (auto it = shard.nodes.begin();
-         it != shard.nodes.end() && selected < max;) {
-      auto cur = it++;
-      const uint16_t age =
-          static_cast<uint16_t>(current_epoch - cur->second.epoch);
-      if (cur->second.in_flight != 0 || cur->first == keep || age < min_age) {
-        continue;
-      }
-      if (!collect_for_store || cur->second.stats.visits <= 1) {
-        shard.nodes.erase(cur);
-        ++shard_erased;
-      } else {
-        result.to_store.emplace_back(cur->first, cur->second);
-      }
-      ++selected;
-    }
-    if (shard_erased > 0) {
-      size_.fetch_sub(shard_erased, std::memory_order_relaxed);
-      result.erased += shard_erased;
-    }
-  }
-  return result;
+  return EvictFromShards(
+      max, collect_for_store,
+      [&](Map& nodes, std::optional<NodeKey>& /*next_key*/, size_t remaining,
+          auto& evict_node) {
+        for (auto it = nodes.begin(); it != nodes.end() && remaining > 0;) {
+          auto cur = it++;
+          const uint16_t age =
+              static_cast<uint16_t>(current_epoch - cur->second.epoch);
+          if (cur->second.in_flight != 0 || cur->first == keep ||
+              age < min_age) {
+            continue;
+          }
+          evict_node(cur);
+          --remaining;
+        }
+      });
 }
 
 template <typename P>

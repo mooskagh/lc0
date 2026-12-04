@@ -302,8 +302,8 @@ TEST(Lc5GraphTest, ClearResetsSizeAndAllowsReuse) {
   EXPECT_EQ(graph.Size(), 0u);
   const auto after_clear = graph.EvictNodes(64, 1.0, 0, NodeKey{999},
                                             /*collect_for_store=*/false);
-  EXPECT_EQ(after_clear.erased, 0u);
-  EXPECT_TRUE(after_clear.to_store.empty());
+  EXPECT_EQ(after_clear.erased_count, 0u);
+  EXPECT_TRUE(after_clear.nodes_to_store.empty());
   graph.Clear();
   EXPECT_EQ(graph.Size(), 0u);
   EXPECT_TRUE(graph.InsertNode(NodeKey{0}, eval));
@@ -711,14 +711,14 @@ TEST(Lc5GraphTest, EvictNodesSkipReservedNodesAndCollectMultiVisitForStore) {
   const auto scan = graph.EvictNodes(10, 1.0, /*current_epoch=*/0,
                                      /*keep=*/NodeKey{999},
                                      /*collect_for_store=*/true);
-  EXPECT_EQ(scan.erased, 0u);
-  ASSERT_EQ(scan.to_store.size(), 1u);
-  EXPECT_EQ(scan.to_store[0].first, idle);
+  EXPECT_EQ(scan.erased_count, 0u);
+  ASSERT_EQ(scan.nodes_to_store.size(), 1u);
+  EXPECT_EQ(scan.nodes_to_store[0].first, idle);
   const auto node = graph.SnapshotNode(idle);
-  EXPECT_EQ(scan.to_store[0].second.version, node->version);
-  EXPECT_EQ(scan.to_store[0].second.stats.visits, node->stats.visits);
-  ASSERT_EQ(scan.to_store[0].second.edges.size(), node->edges.size());
-  EXPECT_EQ(scan.to_store[0].second.edges[0].move, node->edges[0].move);
+  EXPECT_EQ(scan.nodes_to_store[0].second.version, node->version);
+  EXPECT_EQ(scan.nodes_to_store[0].second.stats.visits, node->stats.visits);
+  ASSERT_EQ(scan.nodes_to_store[0].second.edges.size(), node->edges.size());
+  EXPECT_EQ(scan.nodes_to_store[0].second.edges[0].move, node->edges[0].move);
   // Multi-visit store candidates are not erased until EraseNode confirms.
   EXPECT_EQ(graph.Size(), 2u);
 }
@@ -735,13 +735,13 @@ TEST(Lc5GraphTest, EvictNodesInPlaceVsStoreAndKeepExclusion) {
       TestPolicy::MakeLeafBackup({.q = 0.0f, .d = 1.0f, .m = 0.0f}, false)));
 
   // With collect_for_store=true: visits==1 erases in place, visits>=2 goes to
-  // to_store, and `keep` is untouched.
+  // nodes_to_store, and `keep` is untouched.
   const auto scan = graph.EvictNodes(10, 1.0, /*current_epoch=*/0, keep,
                                      /*collect_for_store=*/true);
-  EXPECT_EQ(scan.erased, 1u);
+  EXPECT_EQ(scan.erased_count, 1u);
   EXPECT_FALSE(graph.ContainsNode(one_visit));
-  ASSERT_EQ(scan.to_store.size(), 1u);
-  EXPECT_EQ(scan.to_store[0].first, multi_visit);
+  ASSERT_EQ(scan.nodes_to_store.size(), 1u);
+  EXPECT_EQ(scan.nodes_to_store[0].first, multi_visit);
   EXPECT_TRUE(graph.ContainsNode(multi_visit));
   EXPECT_TRUE(graph.ContainsNode(keep));
   EXPECT_EQ(graph.Size(), 2u);
@@ -750,8 +750,8 @@ TEST(Lc5GraphTest, EvictNodesInPlaceVsStoreAndKeepExclusion) {
   // place, while `keep` remains protected.
   const auto direct = graph.EvictNodes(10, 1.0, /*current_epoch=*/0, keep,
                                        /*collect_for_store=*/false);
-  EXPECT_EQ(direct.erased, 1u);
-  EXPECT_TRUE(direct.to_store.empty());
+  EXPECT_EQ(direct.erased_count, 1u);
+  EXPECT_TRUE(direct.nodes_to_store.empty());
   EXPECT_FALSE(graph.ContainsNode(multi_visit));
   EXPECT_TRUE(graph.ContainsNode(keep));
   EXPECT_EQ(graph.Size(), 1u);
@@ -795,7 +795,7 @@ TEST(Lc5GraphTest, EvictNodesRanksOldestEpochFirstThenFewestVisits) {
   const auto scan =
       graph.EvictNodes(kPerGroup, 1.0 / 3.0, /*current_epoch=*/10,
                        /*keep=*/NodeKey{9999999}, /*collect_for_store=*/false);
-  EXPECT_GT(scan.erased, 0u);
+  EXPECT_GT(scan.erased_count, 0u);
   const size_t old_rem = count_remaining(0);
   const size_t low_rem = count_remaining(kPerGroup);
   const size_t high_rem = count_remaining(2 * kPerGroup);
@@ -816,7 +816,7 @@ TEST(Lc5GraphTest, EvictStaleNodes) {
       graph.EvictStaleNodes(10, /*current_epoch=*/10, /*min_age=*/2,
                             /*keep=*/NodeKey{999999},
                             /*collect_for_store=*/false);
-  EXPECT_EQ(stale_scan.erased, 1u);
+  EXPECT_EQ(stale_scan.erased_count, 1u);
   EXPECT_FALSE(graph.ContainsNode(stale));
   EXPECT_TRUE(graph.ContainsNode(recent));
   EXPECT_TRUE(graph.ContainsNode(current));
@@ -837,9 +837,9 @@ TEST(Lc5GraphTest, EvictNodesDrainsEntireGraphAcrossBatches) {
   while (graph.Size() > 0) {
     const auto scan = graph.EvictNodes(512, 1.0, 0, kNoKeep,
                                        /*collect_for_store=*/true);
-    EXPECT_EQ(scan.erased, 0u);
-    ASSERT_FALSE(scan.to_store.empty());
-    for (const auto& [key, node] : scan.to_store) {
+    EXPECT_EQ(scan.erased_count, 0u);
+    ASSERT_FALSE(scan.nodes_to_store.empty());
+    for (const auto& [key, node] : scan.nodes_to_store) {
       EXPECT_TRUE(graph.EraseNode(key, node.version));
       ++erased;
     }
