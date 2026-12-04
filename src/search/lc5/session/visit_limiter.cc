@@ -29,6 +29,9 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
+
+#include "utils/math.h"
 
 namespace lczero::lc5 {
 
@@ -48,13 +51,18 @@ void VisitLimiter::Stop() {
   stopping_.store(true);
 }
 
-size_t VisitLimiter::GetActiveVisitLimit() const {
+size_t VisitLimiter::GetWaiterLimit() const {
   if (config_.active_visits_ratio <= 0.0f) return config_.max_active_visits;
-  const double tree = static_cast<double>(config_.root_visits_at_start +
-                                          metrics_.visits_completed.load());
-  return std::min(config_.max_active_visits,
-                  kMinActiveVisits +
-                      static_cast<size_t>(tree * config_.active_visits_ratio));
+  constexpr size_t kMaxWaiters = 4;
+  const uint64_t tree_visits =
+      config_.root_visits_at_start + metrics_.visits_completed.load();
+  if (tree_visits <= kWaiterScalingStartVisits) return 1;
+  const double limit =
+      1.0 +
+      std::round(static_cast<double>(tree_visits - kWaiterScalingStartVisits) *
+                 static_cast<double>(config_.active_visits_ratio));
+  return static_cast<size_t>(std::min<double>(
+      std::min(config_.max_active_visits, kMaxWaiters), limit));
 }
 
 size_t VisitLimiter::TryAcquireVisits(size_t worker, size_t count) {
@@ -62,20 +70,33 @@ size_t VisitLimiter::TryAcquireVisits(size_t worker, size_t count) {
   worker_waiting_[worker] = false;
   if (IsAdmissionClosedLocked() || count == 0) return 0;
 
-  const size_t limit = GetActiveVisitLimit();
-  const size_t active = active_.load();
-  const size_t available_slots = active < limit ? limit - active : 0;
+  const size_t active_visits = active_visits_.load();
+  const size_t available_visit_slots =
+      active_visits < config_.max_active_visits
+          ? config_.max_active_visits - active_visits
+          : 0;
+  const size_t waiter_limit = GetWaiterLimit();
+  const size_t active_waiters = active_waiters_.load();
+  size_t waiter_slack = config_.max_active_visits;
+  if (config_.active_visits_ratio > 0.0f) {
+    waiter_slack = active_waiters < waiter_limit
+                       ? CeilDiv(waiter_limit - active_waiters,
+                                 std::max<size_t>(1, config_.workers))
+                       : 0;
+  }
   const uint64_t remaining_budget = node_limit_.load() - total_admitted_count_;
-  const size_t granted = static_cast<size_t>(
-      std::min<uint64_t>({count, available_slots, remaining_budget}));
+  const size_t granted = static_cast<size_t>(std::min<uint64_t>(
+      {count, available_visit_slots, waiter_slack, remaining_budget}));
 
   if (granted > 0) {
-    const size_t new_active = active_.fetch_add(granted) + granted;
+    const size_t new_active = active_visits_.fetch_add(granted) + granted;
     total_admitted_count_ += granted;
     metrics_.visits_admitted.fetch_add(granted);
     RaiseHighWater(metrics_.active_visits_high_water, new_active);
   }
-  if (granted < count && !IsAdmissionClosedLocked()) {
+  const bool blocked_on_capacity =
+      granted == available_visit_slots || waiter_slack == 0;
+  if (granted < count && blocked_on_capacity && !IsAdmissionClosedLocked()) {
     // Shares the mutex with the capacity check in TakeWorkersToWake, so
     // it cannot miss a release.
     worker_waiting_[worker] = true;
@@ -84,20 +105,35 @@ size_t VisitLimiter::TryAcquireVisits(size_t worker, size_t count) {
 }
 
 void VisitLimiter::ReleaseVisits(size_t count) {
-  const size_t prev = active_.fetch_sub(count);
+  const size_t prev = active_visits_.fetch_sub(count);
+  assert(prev >= count);
+  (void)prev;
+}
+
+void VisitLimiter::AddWaiters(size_t count) {
+  active_waiters_.fetch_add(count);
+}
+
+void VisitLimiter::ReleaseWaiters(size_t count) {
+  const size_t prev = active_waiters_.fetch_sub(count);
   assert(prev >= count);
   (void)prev;
 }
 
 std::vector<size_t> VisitLimiter::TakeWorkersToWake() {
   absl::MutexLock lock(mutex_);
-  const size_t limit = GetActiveVisitLimit();
-  const size_t active = active_.load();
-  if (IsAdmissionClosedLocked() || active >= limit) return {};
+  const size_t active_visits = active_visits_.load();
+  const size_t waiter_limit = GetWaiterLimit();
+  const size_t active_waiters = active_waiters_.load();
+  if (IsAdmissionClosedLocked() || active_visits >= config_.max_active_visits ||
+      active_waiters >= waiter_limit) {
+    return {};
+  }
 
+  const size_t available_slots = config_.max_active_visits - active_visits;
   std::vector<size_t> wake;
   for (size_t i = 0, w = next_worker_to_wake_;
-       i < config_.workers && wake.size() < limit - active;
+       i < config_.workers && wake.size() < available_slots;
        ++i, w = (w + 1) % config_.workers) {
     if (worker_waiting_[w]) {
       worker_waiting_[w] = false;

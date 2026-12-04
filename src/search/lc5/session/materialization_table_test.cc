@@ -79,6 +79,36 @@ TEST(Lc5MaterializationTableTest, IsNeededCanDecline) {
   EXPECT_TRUE(table.empty());
 }
 
+TEST(Lc5MaterializationTableTest, OnSubscribeRunsOnlyForSubscribedWaiters) {
+  MaterializationTable table;
+  size_t subscribed = 0;
+  const auto on_subscribe = [&] { ++subscribed; };
+  EXPECT_EQ(
+      table
+          .OpenOrSubscribe(
+              NodeKey{1}, VisitId{1}, 0, [] { return false; }, on_subscribe)
+          .status,
+      MaterializationTable::OpenStatus::kNotNeeded);
+  EXPECT_EQ(subscribed, 0u);
+
+  EXPECT_EQ(
+      table
+          .OpenOrSubscribe(
+              NodeKey{1}, VisitId{2}, 0, [] { return true; }, on_subscribe)
+          .status,
+      MaterializationTable::OpenStatus::kOpened);
+  EXPECT_EQ(subscribed, 0u);
+
+  EXPECT_EQ(
+      table
+          .OpenOrSubscribe(
+              NodeKey{1}, VisitId{3}, 1, [] { return false; }, on_subscribe)
+          .status,
+      MaterializationTable::OpenStatus::kSubscribed);
+  EXPECT_EQ(subscribed, 1u);
+  table.Close(NodeKey{1});
+}
+
 }  // namespace
 }  // namespace lczero::lc5
 
