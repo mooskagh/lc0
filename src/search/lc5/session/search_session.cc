@@ -43,7 +43,7 @@ namespace {
 using std::chrono::steady_clock;
 constexpr auto kInfoInterval = std::chrono::seconds(1);
 // How often the controller polls for info changes and smart pruning.
-constexpr auto kControllerInterval = std::chrono::milliseconds(2);
+constexpr auto kControllerInterval = std::chrono::milliseconds(10);
 // Root visits are counted in uint32_t; classic caps a search the same way.
 constexpr uint64_t kMaxRootVisits = 4'000'000'000;
 
@@ -123,7 +123,6 @@ SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
       }) {
   const VisitWorker::Context context{
       .algorithm = *algorithm_,
-      .backend = *backend_,
       .store = store_,
       .settings = settings_,
       .root = root_,

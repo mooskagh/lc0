@@ -160,23 +160,11 @@ void VisitWorker::HandleWakeup(const VisitWakeup& wakeup) {
     CancelVisit(visit);
     return;
   }
-  bool reselect_at_parent = false;
-  if (wakeup.kind == VisitWakeup::Kind::kReselectAndDescend) {
-    if (visit.path.size() > 1) {
-      // Unwind all ancestor reservations and restart from root so parked
-      // waiters are not trapped inside a refuted multi-ply subtree.
-      context_.algorithm.CancelVisit(visit);
-      visit.path.clear();
-      visit.tip_node_history = context_.root.history;
-      visit.tip_node_key = context_.root.key;
-      context_.metrics.visits_reselected.fetch_add(1);
-    } else {
-      reselect_at_parent = true;
-    }
-  }
   context_.metrics.visits_resumed.fetch_add(1);
   ready_visits_.push_back(
-      {.id = wakeup.id, .reselect_at_parent = reselect_at_parent});
+      {.id = wakeup.id,
+       .reselect_at_parent =
+           wakeup.kind == VisitWakeup::Kind::kReselectAndDescend});
 }
 
 void VisitWorker::RunBlocking() {
@@ -318,7 +306,6 @@ bool VisitWorker::SuspendVisit(const Visit& visit) {
 
   context_.metrics.visits_suspended.fetch_add(1);
   if (status == MaterializationTable::OpenStatus::kSubscribed) {
-    context_.limiter.RecordCollisionWaiterAdded();
     context_.metrics.materialization_waiters.fetch_add(1);
     RaiseHighWater(context_.metrics.maximum_waiters_per_materialization,
                    waiters);
@@ -350,32 +337,15 @@ void VisitWorker::EvaluateMaterialization(Materialization materialization) {
                            std::move(materialization.eval));
     return;
   }
-  context_.metrics.eval_requests.fetch_add(1);
-  if (auto cached = context_.backend.GetCachedEvaluation(
-          EvalPosition{.pos = materialization.history.GetPositions(),
-                       .legal_moves = materialization.eval.moves});
-      cached && cached->p.size() == materialization.eval.moves.size()) {
-    materialization.eval.leaf = {
-        .q = cached->q, .d = cached->d, .m = cached->m};
-    materialization.eval.priors = std::move(cached->p);
-    SortByPrior(materialization.eval);
-    context_.metrics.cache_hits.fetch_add(1);
-    PublishMaterialization(materialization.key,
-                           std::move(materialization.eval));
-    return;
-  }
   materialization.eval.priors.resize(materialization.eval.moves.size());
   materialization.state = Materialization::State::kPending;
+  context_.metrics.eval_requests.fetch_add(1);
   queued_evals_.push_back(std::move(materialization));
 }
 
 void VisitWorker::PublishMaterialization(NodeKey key, NodeEval eval) {
   const bool accepted = context_.algorithm.InsertNode(key, eval);
   const auto waiters = context_.materializations.Close(key);
-  if (!waiters.waiters.empty()) {
-    context_.limiter.RecordCollisionWaitersReleased(waiters.waiters.size());
-    notify_admission_waiters_ = true;
-  }
   if (key == context_.root.key && accepted) notify_controller_ = true;
   assert(waiters.owner.worker == worker_id_);
   if (accepted) {
@@ -410,10 +380,6 @@ bool VisitWorker::TryRestoreMaterialization(NodeKey key,
   const bool is_root = key == context_.root.key;
   if (!context_.algorithm.RestoreNode(key, record, is_root)) return false;
   const auto waiters = context_.materializations.Close(key);
-  if (!waiters.waiters.empty()) {
-    context_.limiter.RecordCollisionWaitersReleased(waiters.waiters.size());
-    notify_admission_waiters_ = true;
-  }
   if (is_root) notify_controller_ = true;
   assert(waiters.owner.worker == worker_id_);
   context_.metrics.nodes_restored.fetch_add(1);
@@ -436,9 +402,6 @@ void VisitWorker::CancelMaterialization(NodeKey key) {
   // Only called on stop, for evaluations that will never be computed. The
   // owner and waiters are still alive and must be woken to cancel.
   const auto waiters = context_.materializations.Close(key);
-  if (!waiters.waiters.empty()) {
-    context_.limiter.RecordCollisionWaitersReleased(waiters.waiters.size());
-  }
   assert(waiters.owner.worker == worker_id_);
   const auto wake = [&](MaterializationTable::Waiter waiter) {
     DeliverWakeup({.id = waiter.id,

@@ -29,7 +29,6 @@
 
 #include <algorithm>
 #include <cassert>
-#include <cmath>
 
 namespace lczero::lc5 {
 
@@ -58,25 +57,6 @@ size_t VisitLimiter::GetActiveVisitLimit() const {
                       static_cast<size_t>(tree * config_.active_visits_ratio));
 }
 
-size_t VisitLimiter::GetCollisionWaiterLimit() const {
-  if (config_.active_visits_ratio <= 0.0f) return config_.max_active_visits;
-  constexpr double kCollisionScalingStart = 28.0;
-  constexpr double kCollisionScalingEnd = 145'000.0;
-  constexpr double kCollisionScalingPower = 1.25;
-  constexpr double kMaxCollisionWaiters = 8'000.0;
-  const double tree = static_cast<double>(config_.root_visits_at_start +
-                                          metrics_.visits_completed.load());
-  if (tree <= kCollisionScalingStart) return 1;
-  if (tree >= kCollisionScalingEnd) return config_.max_active_visits;
-  const double ratio =
-      (tree - kCollisionScalingStart) /
-      (kCollisionScalingEnd - kCollisionScalingStart);
-  const size_t scaled =
-      1 + static_cast<size_t>(std::pow(ratio, kCollisionScalingPower) *
-                              kMaxCollisionWaiters);
-  return std::min(config_.max_active_visits, scaled);
-}
-
 size_t VisitLimiter::TryAcquireVisits(size_t worker, size_t count) {
   absl::MutexLock lock(mutex_);
   worker_waiting_[worker] = false;
@@ -84,15 +64,7 @@ size_t VisitLimiter::TryAcquireVisits(size_t worker, size_t count) {
 
   const size_t limit = GetActiveVisitLimit();
   const size_t active = active_.load();
-  const size_t collision_limit = GetCollisionWaiterLimit();
-  const int64_t raw_waiters =
-      active_collision_waiters_.load(std::memory_order_acquire);
-  const size_t active_waiters =
-      raw_waiters > 0 ? static_cast<size_t>(raw_waiters) : 0;
-  const size_t collision_headroom =
-      active_waiters < collision_limit ? collision_limit - active_waiters : 0;
-  const size_t available_slots =
-      active < limit ? std::min(limit - active, collision_headroom) : 0;
+  const size_t available_slots = active < limit ? limit - active : 0;
   const uint64_t remaining_budget = node_limit_.load() - total_admitted_count_;
   const size_t granted = static_cast<size_t>(
       std::min<uint64_t>({count, available_slots, remaining_budget}));
@@ -117,35 +89,15 @@ void VisitLimiter::ReleaseVisits(size_t count) {
   (void)prev;
 }
 
-void VisitLimiter::RecordCollisionWaiterAdded() {
-  active_collision_waiters_.fetch_add(1, std::memory_order_acq_rel);
-}
-
-void VisitLimiter::RecordCollisionWaitersReleased(size_t count) {
-  if (count == 0) return;
-  active_collision_waiters_.fetch_sub(static_cast<int64_t>(count),
-                                      std::memory_order_acq_rel);
-}
-
 std::vector<size_t> VisitLimiter::TakeWorkersToWake() {
   absl::MutexLock lock(mutex_);
   const size_t limit = GetActiveVisitLimit();
   const size_t active = active_.load();
-  const size_t collision_limit = GetCollisionWaiterLimit();
-  const int64_t raw_waiters =
-      active_collision_waiters_.load(std::memory_order_acquire);
-  const size_t active_waiters =
-      raw_waiters > 0 ? static_cast<size_t>(raw_waiters) : 0;
-  if (IsAdmissionClosedLocked() || active >= limit ||
-      active_waiters >= collision_limit) {
-    return {};
-  }
+  if (IsAdmissionClosedLocked() || active >= limit) return {};
 
-  const size_t wake_budget =
-      std::min(limit - active, collision_limit - active_waiters);
   std::vector<size_t> wake;
   for (size_t i = 0, w = next_worker_to_wake_;
-       i < config_.workers && wake.size() < wake_budget;
+       i < config_.workers && wake.size() < limit - active;
        ++i, w = (w + 1) % config_.workers) {
     if (worker_waiting_[w]) {
       worker_waiting_[w] = false;

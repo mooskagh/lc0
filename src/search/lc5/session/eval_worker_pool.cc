@@ -72,8 +72,6 @@ void EvalWorkerPool::RunBlocking() {
 }
 
 std::optional<EvalWorkerPool::Batch> EvalWorkerPool::CollectBatch() {
-  auto computation = context_.backend.CreateComputation();
-  absl::MutexLock collection_lock(batch_collection_mutex_);
   std::unique_ptr<AsyncJob> job;
   for (;;) {
     if (!queued_jobs_.Pop(&job)) return std::nullopt;
@@ -87,15 +85,14 @@ std::optional<EvalWorkerPool::Batch> EvalWorkerPool::CollectBatch() {
           ? std::chrono::steady_clock::time_point::max()
           : job->queued_at +
                 std::chrono::milliseconds(context_.settings.max_batch_delay_ms);
-  Batch batch{.computation = std::move(computation)};
+  Batch batch{.computation = context_.backend.CreateComputation()};
   for (;;) {
     AddJobInputs(*batch.computation, *job);
     batch.jobs.push_back(std::move(job));
     const size_t used = batch.computation->UsedBatchSize();
     if (used >= target || IsStopping()) break;
     // A whole job's size bounds its uncached inputs and must fit before
-    // AddInput. Jobs that don't fit stay queued for a later batch while
-    // smaller fitting jobs behind them may still be packed into this batch.
+    // AddInput. A job that doesn't fit stays queued and starts a later batch.
     const auto fits = [&](const std::unique_ptr<AsyncJob>& next) {
       return used + next->materializations.size() <= target;
     };
@@ -109,11 +106,7 @@ std::optional<EvalWorkerPool::Batch> EvalWorkerPool::CollectBatch() {
       queued_jobs_.NotifyPredicateChanged();
       if (!queued_jobs_.PopUntil(
               &job, deadline,
-              [&] {
-                return IsStopping() || AreVisitWorkersStarved() ||
-                       IsBackendIdleForFlush();
-              },
-              fits)) {
+              [&] { return IsStopping() || AreVisitWorkersStarved(); }, fits)) {
         batch.collection_timed_out =
             std::chrono::steady_clock::now() >= deadline;
         break;
@@ -158,12 +151,7 @@ void EvalWorkerPool::EvaluateBatch(Batch batch) {
     }
     context_.metrics.evaluation_batches.fetch_add(1);
     context_.metrics.nn_evaluations.fetch_add(used);
-    active_backend_computes_.fetch_add(1, std::memory_order_acq_rel);
     batch.computation->ComputeBlocking();
-    completed_backend_computes_.fetch_add(1, std::memory_order_release);
-    if (active_backend_computes_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-      queued_jobs_.NotifyPredicateChanged();
-    }
     for (auto& job : batch.jobs) {
       for (auto& materialization : job->materializations) {
         if (materialization.state == Materialization::State::kQueued) {
@@ -186,12 +174,6 @@ bool EvalWorkerPool::AreVisitWorkersStarved() const {
   // blocked rather than risking an unbounded wait.
   return context_.settings.max_batch_delay_ms == 0 ||
          context_.jobs_in_flight.load() <= jobs_in_collection_.load();
-}
-
-bool EvalWorkerPool::IsBackendIdleForFlush() const {
-  return context_.settings.eval_threads > 1 &&
-         completed_backend_computes_.load(std::memory_order_acquire) > 0 &&
-         active_backend_computes_.load(std::memory_order_acquire) == 0;
 }
 
 void EvalWorkerPool::SendJobCompletion(std::unique_ptr<AsyncJob> job) {
