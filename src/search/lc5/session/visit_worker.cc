@@ -172,14 +172,19 @@ void VisitWorker::RunBlocking() {
     ProcessInbox();  // Ingest finished store/eval jobs and visit wakeups.
     const bool stopping = IsStopping();
     if (stopping) visits_cancelled_ = true;
-    // Step ready visits (up to kVisitsPerPass, or drain all when stopping).
-    for (size_t i = 0;
-         (stopping || i < kVisitsPerPass) && !ready_visits_.empty(); ++i) {
+    // Step ready visits (up to kVisitsPerPass, or drain all when stopping),
+    // admitting from the root on demand so collision waiter limits apply
+    // before excess visits pile onto in-flight leaves.
+    for (size_t i = 0;; ++i) {
+      DrainLocalWakeups();
+      if (ready_visits_.empty() && !IsStopping()) {
+        AdmitNewRootVisits();
+      }
+      if (ready_visits_.empty() || (!stopping && i == kVisitsPerPass)) break;
       const QueuedVisit queued = ready_visits_.front();
       ready_visits_.pop_front();
       AdvanceVisit(queued);
     }
-    if (!stopping) AdmitNewRootVisits();  // Refill with new root visits.
     SendJobs();  // Dispatch queued store loads and NN evals as AsyncJobs.
     for (size_t i = 0; i < context_.visit_worker_inboxes.size(); ++i) {
       SendVisitWakeups(i, outgoing_wakeups_[i]);  // Wake peers' waiting visits.
@@ -218,8 +223,15 @@ void VisitWorker::ProcessInbox() {
   }
   for (const auto& wakeup : wakeups) HandleWakeup(wakeup);
   for (auto& job : completions) FinishJob(std::move(job));
-  for (const auto& wakeup : local_wakeups_) HandleWakeup(wakeup);
-  local_wakeups_.clear();
+  DrainLocalWakeups();
+}
+
+void VisitWorker::DrainLocalWakeups() {
+  while (!local_wakeups_.empty()) {
+    std::vector<VisitWakeup> local;
+    local.swap(local_wakeups_);
+    for (const auto& wakeup : local) HandleWakeup(wakeup);
+  }
 }
 
 void VisitWorker::FlushNotifications() {
@@ -265,6 +277,12 @@ void VisitWorker::CancelVisit(Visit& visit) {
 }
 
 void VisitWorker::ReleaseVisit(VisitId id, bool completed) {
+  --active_visits_;
+  // Release the pool slot before returning the permit and signalling completion
+  // or stop, so both the next acquirer and the controller's final info see the
+  // released slot.
+  context_.visit_pool.Release(id);
+  context_.limiter.ReleaseVisits(1);
   if (completed) {
     const uint64_t count = context_.metrics.visits_completed.fetch_add(1) + 1;
     if (count >= context_.limiter.node_limit()) {
@@ -276,11 +294,6 @@ void VisitWorker::ReleaseVisit(VisitId id, bool completed) {
   } else {
     context_.metrics.visits_cancelled.fetch_add(1);
   }
-  --active_visits_;
-  // Release the pool slot before returning the permit so the next acquirer is
-  // guaranteed a free slot.
-  context_.visit_pool.Release(id);
-  context_.limiter.ReleaseVisits(1);
   // Admission and the controller are signalled once per pass, not per visit.
   notify_admission_waiters_ = true;
 }
@@ -292,7 +305,8 @@ void VisitWorker::ReleaseVisit(VisitId id, bool completed) {
 bool VisitWorker::SuspendVisit(const Visit& visit) {
   const auto [status, waiters] = context_.materializations.OpenOrSubscribe(
       visit.tip_node_key, visit.id, worker_id_,
-      [&] { return !context_.algorithm.ContainsNode(visit.tip_node_key); });
+      [&] { return !context_.algorithm.ContainsNode(visit.tip_node_key); },
+      [&] { context_.limiter.AddWaiters(1); });
   if (status == MaterializationTable::OpenStatus::kNotNeeded) return false;
 
   context_.metrics.visits_suspended.fetch_add(1);
@@ -334,9 +348,18 @@ void VisitWorker::EvaluateMaterialization(Materialization materialization) {
   queued_evals_.push_back(std::move(materialization));
 }
 
+MaterializationTable::Waiters VisitWorker::CloseMaterialization(NodeKey key) {
+  auto waiters = context_.materializations.Close(key);
+  if (!waiters.waiters.empty()) {
+    context_.limiter.ReleaseWaiters(waiters.waiters.size());
+    notify_admission_waiters_ = true;
+  }
+  return waiters;
+}
+
 void VisitWorker::PublishMaterialization(NodeKey key, NodeEval eval) {
   const bool accepted = context_.algorithm.InsertNode(key, eval);
-  const auto waiters = context_.materializations.Close(key);
+  const auto waiters = CloseMaterialization(key);
   if (key == context_.root.key && accepted) notify_controller_ = true;
   assert(waiters.owner.worker == worker_id_);
   if (accepted) {
@@ -370,7 +393,7 @@ bool VisitWorker::TryRestoreMaterialization(NodeKey key,
                                             absl::Span<const uint8_t> record) {
   const bool is_root = key == context_.root.key;
   if (!context_.algorithm.RestoreNode(key, record, is_root)) return false;
-  const auto waiters = context_.materializations.Close(key);
+  const auto waiters = CloseMaterialization(key);
   if (is_root) notify_controller_ = true;
   assert(waiters.owner.worker == worker_id_);
   context_.metrics.nodes_restored.fetch_add(1);
@@ -392,7 +415,7 @@ bool VisitWorker::TryRestoreMaterialization(NodeKey key,
 void VisitWorker::CancelMaterialization(NodeKey key) {
   // Only called on stop, for evaluations that will never be computed. The
   // owner and waiters are still alive and must be woken to cancel.
-  const auto waiters = context_.materializations.Close(key);
+  const auto waiters = CloseMaterialization(key);
   assert(waiters.owner.worker == worker_id_);
   const auto wake = [&](MaterializationTable::Waiter waiter) {
     DeliverWakeup({.id = waiter.id,

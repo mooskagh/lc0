@@ -33,6 +33,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include "search/lc5/graph/key.h"
@@ -70,21 +71,30 @@ class MaterializationTable {
     size_t waiters = 0;  // Waiter count (excluding owner) when kSubscribed.
   };
 
-  // Subscribes to the open materialization for `key`, or opens a new one if
-  // `is_needed()` returns true. Returns `kNotNeeded` if none is open and
-  // `is_needed()` returns false (the node is already materialized).
-  template <typename IsNeeded>
+  // Subscribes to the open materialization for `key` (running `on_subscribe()`
+  // under `mutex_` before any concurrent `Close` can observe the waiter), or
+  // opens a new one if `is_needed()` returns true. Returns `kNotNeeded` if none
+  // is open and `is_needed()` returns false (the node is already materialized).
+  template <typename IsNeeded, typename OnSubscribe>
   OpenResult OpenOrSubscribe(NodeKey key, VisitId visit_id, size_t worker,
-                             IsNeeded&& is_needed) {
+                             IsNeeded&& is_needed, OnSubscribe&& on_subscribe) {
     absl::MutexLock lock(mutex_);
     if (const auto it = open_.find(key); it != open_.end()) {
       it->second.waiters.push_back({.id = visit_id, .worker = worker});
+      on_subscribe();
       return {.status = OpenStatus::kSubscribed,
               .waiters = it->second.waiters.size()};
     }
     if (!is_needed()) return {.status = OpenStatus::kNotNeeded};
     open_.emplace(key, Waiters{.owner = {.id = visit_id, .worker = worker}});
     return {.status = OpenStatus::kOpened};
+  }
+
+  template <typename IsNeeded>
+  OpenResult OpenOrSubscribe(NodeKey key, VisitId visit_id, size_t worker,
+                             IsNeeded&& is_needed) {
+    return OpenOrSubscribe(key, visit_id, worker,
+                           std::forward<IsNeeded>(is_needed), [] {});
   }
 
   // Closes `key`'s open materialization and returns its owner and waiters.

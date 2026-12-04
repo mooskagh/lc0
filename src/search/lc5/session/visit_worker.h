@@ -106,6 +106,7 @@ class VisitWorker {
   // The thread body: runs until the inbox gets shut down.
   void RunBlocking();
   void ProcessInbox();
+  void DrainLocalWakeups();
   void FlushNotifications();
   bool HasReadyWork() const;
   bool HasQueuedIo() const {
@@ -139,6 +140,7 @@ class VisitWorker {
   // Resolves a materialization by evaluation: cancels if stopping, publishes
   // immediately if terminal, or enqueues for async NN evaluation.
   void EvaluateMaterialization(Materialization materialization);
+  MaterializationTable::Waiters CloseMaterialization(NodeKey key);
   void PublishMaterialization(NodeKey key, NodeEval eval);
   // Publishes a node restored from the store; returns false, with the
   // materialization still open, if the record was rejected.
@@ -164,8 +166,8 @@ class VisitWorker {
   std::deque<QueuedVisit> ready_visits_;
   // Owned visits: ready or waiting on a materialization.
   size_t active_visits_ = 0;
-  // Wakeups for this worker's own visits (e.g. from a terminal leaf closed
-  // during AdvanceVisit), buffered to resume in ProcessInbox.
+  // Wakeups for this worker's own visits (e.g. from a terminal or cached leaf
+  // closed during AdvanceVisit), drained via DrainLocalWakeups.
   std::vector<VisitWakeup> local_wakeups_;
   // Indexed by target worker.
   std::vector<std::vector<VisitWakeup>> outgoing_wakeups_;
