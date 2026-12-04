@@ -160,11 +160,23 @@ void VisitWorker::HandleWakeup(const VisitWakeup& wakeup) {
     CancelVisit(visit);
     return;
   }
+  bool reselect_at_parent = false;
+  if (wakeup.kind == VisitWakeup::Kind::kReselectAndDescend) {
+    if (visit.path.size() > 1) {
+      // Unwind all ancestor reservations and restart from root so parked
+      // waiters are not trapped inside a refuted multi-ply subtree.
+      context_.algorithm.CancelVisit(visit);
+      visit.path.clear();
+      visit.tip_node_history = context_.root.history;
+      visit.tip_node_key = context_.root.key;
+      context_.metrics.visits_reselected.fetch_add(1);
+    } else {
+      reselect_at_parent = true;
+    }
+  }
   context_.metrics.visits_resumed.fetch_add(1);
   ready_visits_.push_back(
-      {.id = wakeup.id,
-       .reselect_at_parent =
-           wakeup.kind == VisitWakeup::Kind::kReselectAndDescend});
+      {.id = wakeup.id, .reselect_at_parent = reselect_at_parent});
 }
 
 void VisitWorker::RunBlocking() {
@@ -272,6 +284,12 @@ void VisitWorker::CancelVisit(Visit& visit) {
 }
 
 void VisitWorker::ReleaseVisit(VisitId id, bool completed) {
+  --active_visits_;
+  // Release the pool slot before returning the permit and signalling completion
+  // or stop, so both the next acquirer and the controller's final info see the
+  // released slot.
+  context_.visit_pool.Release(id);
+  context_.limiter.ReleaseVisits(1);
   if (completed) {
     const uint64_t count = context_.metrics.visits_completed.fetch_add(1) + 1;
     if (count >= context_.limiter.node_limit()) {
@@ -283,11 +301,6 @@ void VisitWorker::ReleaseVisit(VisitId id, bool completed) {
   } else {
     context_.metrics.visits_cancelled.fetch_add(1);
   }
-  --active_visits_;
-  // Release the pool slot before returning the permit so the next acquirer is
-  // guaranteed a free slot.
-  context_.visit_pool.Release(id);
-  context_.limiter.ReleaseVisits(1);
   // Admission and the controller are signalled once per pass, not per visit.
   notify_admission_waiters_ = true;
 }

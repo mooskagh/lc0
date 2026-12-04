@@ -2384,6 +2384,118 @@ TEST(Lc5SearchTest, EvalWorkerPoolFlushesPartialBatchWhenBackendBecomesIdle) {
   ExpectNoLeakedReservations(*engine);
 }
 
+TEST(Lc5SearchTest, WaitersUnwindToRootWhenMultiPlyBranchIsRefuted) {
+  class RefutationBackend final : public Backend {
+   public:
+    explicit RefutationBackend(uint64_t refutation_hash)
+        : refutation_hash_(refutation_hash) {}
+
+    BackendAttributes GetAttributes() const override {
+      return {.has_mlh = true,
+              .has_wdl = true,
+              .runs_on_cpu = true,
+              .suggested_num_search_threads = 1,
+              .recommended_batch_size = 8,
+              .maximum_batch_size = 8};
+    }
+
+    std::unique_ptr<BackendComputation> CreateComputation() override {
+      return std::make_unique<Computation>(*this);
+    }
+
+   private:
+    class Computation final : public BackendComputation {
+     public:
+      explicit Computation(RefutationBackend& backend) : backend_(backend) {}
+      size_t UsedBatchSize() const override { return pending_.size(); }
+      AddInputResult AddInput(const EvalPosition& pos,
+                              EvalResultPtr result) override {
+        pending_.push_back({pos.pos.back().Hash(), result});
+        return ENQUEUED_FOR_EVAL;
+      }
+      void ComputeBlocking() override {
+        for (auto& [hash, result] : pending_) {
+          // The depth-2 refutation is strongly losing for root (side to move
+          // at depth 2 is root). All other nodes evaluate as equal (0.0).
+          *result.q = hash == backend_.refutation_hash_ ? -0.95f : 0.0f;
+          *result.d = 0.0f;
+          *result.m = 3.0f;
+          absl::c_fill(result.p, 1.0f / static_cast<float>(result.p.size()));
+        }
+      }
+
+     private:
+      RefutationBackend& backend_;
+      std::vector<std::pair<uint64_t, EvalResultPtr>> pending_;
+    };
+
+    const uint64_t refutation_hash_;
+  };
+
+  for (const int threads : {1, 2}) {
+    SCOPED_TRACE(threads);
+    auto engine = MakeTestEngine();
+    const auto root = Origin();
+    const auto root_moves = root.history.Last().GetBoard().GenerateLegalMoves();
+    const Move trap_move = root_moves[0];
+    const Move solid_move = root_moves[1];
+    ASSERT_TRUE(engine->InsertNode(
+        root.key,
+        {.moves = {trap_move, solid_move}, .priors = {0.8f, 0.2f}}));
+
+    // Pre-materialize `trap_move` with a deceptively good depth-1 value (+0.2
+    // for root, i.e. -0.2 for opponent) and two replies: `refutation_reply`
+    // (0.9) and `sibling_reply` (0.1).
+    VisitOrigin trap_child = root;
+    trap_child.history.Append(trap_move);
+    trap_child.key = MakeNodeKey(trap_child.history, 7);
+    const auto reply_moves =
+        trap_child.history.Last().GetBoard().GenerateLegalMoves();
+    const Move refutation_reply = reply_moves[0];
+    const Move sibling_reply = reply_moves[1];
+    ASSERT_TRUE(engine->InsertNode(
+        trap_child.key, {.leaf = {.q = -0.2f, .d = 0.0f, .m = 3.0f},
+                         .moves = {refutation_reply, sibling_reply},
+                         .priors = {0.9f, 0.1f}}));
+
+    VisitOrigin refutation_node = trap_child;
+    refutation_node.history.Append(refutation_reply);
+    refutation_node.key = MakeNodeKey(refutation_node.history, 7);
+
+    VisitOrigin sibling_node = trap_child;
+    sibling_node.history.Append(sibling_reply);
+    sibling_node.key = MakeNodeKey(sibling_node.history, 7);
+
+    VisitOrigin solid_child = root;
+    solid_child.history.Append(solid_move);
+    solid_child.key = MakeNodeKey(solid_child.history, 7);
+
+    RefutationBackend backend(refutation_node.history.Last().Hash());
+    RecordingResponder responder;
+    auto settings = TestSettings(threads, 6);
+    settings.minibatch_size = 8;
+    // Hold the first batch until all 6 visits suspend (owner + waiters on
+    // `refutation_node`), exercising multi-ply waiter unwinding on refutation.
+    settings.max_batch_delay_ms = 60'000;
+    SearchSession session(engine.get(), &backend, &responder, settings,
+                          TestTimeManagement(), root, GoParams{.nodes = 6},
+                          std::chrono::steady_clock::now(), 0, nullptr);
+    session.Start();
+    session.Wait();
+
+    ExpectIdleFinalOutput(responder, 7);
+    // Waiters must have unwound from `trap_move` back to root and switched to
+    // `solid_move` instead of getting trapped in `trap_move` -> `sibling_node`.
+    EXPECT_TRUE(engine->ContainsNode(refutation_node.key));
+    EXPECT_TRUE(engine->ContainsNode(solid_child.key));
+    EXPECT_FALSE(engine->ContainsNode(sibling_node.key));
+    const NodeSummary root_summary = engine->GetNodeSummary(root.key);
+    EXPECT_EQ(root_summary.best_move, solid_move);
+    EXPECT_GT(CommentMetric(responder.thinking.back(), "reselected"), 0u);
+    ExpectNoLeakedReservations(*engine);
+  }
+}
+
 }  // namespace
 }  // namespace lczero::lc5
 
