@@ -61,7 +61,7 @@ TimeManager::TimeManager(Config config, const GoParams& params,
                          bool black_to_move, int game_ply,
                          bool is_first_move_of_game,
                          Clock::time_point start_time, int64_t saved_ms)
-    : start_time_(start_time), saved_ms_(std::max<int64_t>(0, saved_ms)) {
+    : saved_ms_(std::max<int64_t>(0, saved_ms)) {
   // Compute the budget inline rather than passing `saved_ms_` to a helper:
   // GCC 16 `-O3 -flto` IPA-CP folds `MAX_EXPR(saved_ms, 0)` pass-throughs to 0.
   if (params.ponder) return;

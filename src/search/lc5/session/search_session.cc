@@ -198,17 +198,21 @@ void SearchSession::RunControllerWorkerBlocking() {
     }
     if (!IsStopping() && ShouldStop(now)) limiter_.Stop();
     if (!IsStopping()) {
-      const uint64_t completed = metrics_.visits_completed.load();
-      std::optional<uint64_t> remaining =
-          time_manager_.EstimateRemainingVisits(completed, now);
-      if (is_smart_pruning_enabled_ &&
-          limiter_.node_limit() < std::numeric_limits<uint64_t>::max()) {
-        const uint64_t nodes_left = limiter_.node_limit() > completed
-                                        ? limiter_.node_limit() - completed
-                                        : 0;
-        remaining = remaining ? std::min(*remaining, nodes_left) : nodes_left;
+      if (algorithm_->GetNodeSummary(root_.key).best_edge_being_overtaken) {
+        algorithm_->SetRemainingPlayouts(std::nullopt);
+      } else {
+        const uint64_t completed = metrics_.visits_completed.load();
+        std::optional<uint64_t> remaining =
+            time_manager_.EstimateRemainingVisits(completed, now);
+        if (is_smart_pruning_enabled_ &&
+            limiter_.node_limit() < std::numeric_limits<uint64_t>::max()) {
+          const uint64_t nodes_left = limiter_.node_limit() > completed
+                                          ? limiter_.node_limit() - completed
+                                          : 0;
+          remaining = remaining ? std::min(*remaining, nodes_left) : nodes_left;
+        }
+        algorithm_->SetRemainingPlayouts(remaining);
       }
-      algorithm_->SetRemainingPlayouts(remaining);
       MaybeOutputInfo(now, next_info);
     }
     if (IsStopping() && !responded) {

@@ -308,10 +308,12 @@ size_t PuctPolicy<Self>::PickEdgeToVisit(const Node<Self>& node,
   };
 
   // Per-edge root smart pruning: skip edges that cannot catch the current best
-  // move within `remaining_playouts`. Always keep the current best move.
+  // move within `remaining_playouts`, unless a lower-visit edge has strictly
+  // higher utility (overtaking the current best move). Always keep the current
+  // best move.
   const bool prune_unwinnable =
       remaining_playouts < std::numeric_limits<uint64_t>::max() &&
-      !node.tried.empty();
+      !node.tried.empty() && !IsBestEdgeBeingOvertaken(node, params);
   const size_t current_best_index =
       prune_unwinnable ? GetBestMoveIndex(node, params) : 0;
   const uint64_t current_best_visits =
@@ -441,12 +443,14 @@ bool PuctPolicy<Self>::IsBestEdgeBeingOvertaken(const Node<Self>& node,
                                      tried.stats.M() - 1.0f, node.stats.M(), q)
                            : q;
     }
-    if (max_visits < visits) {
+    if (visits > max_visits) {
       max_visits = visits;
-      max_visits_has_max_utility = false;
+      max_visits_has_max_utility = (edge_utility >= max_utility);
+    } else if (visits == max_visits && edge_utility >= max_utility) {
+      max_visits_has_max_utility = true;
     }
-    if (max_utility <= edge_utility) {
-      max_visits_has_max_utility = (max_visits == visits);
+    if (edge_utility > max_utility) {
+      max_visits_has_max_utility = (visits == max_visits);
       max_utility = edge_utility;
     }
   }

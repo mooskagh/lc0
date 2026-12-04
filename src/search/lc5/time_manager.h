@@ -90,7 +90,6 @@ class TimeManager {
   int64_t UnusedMs(Clock::time_point stop_time) const;
 
  private:
-  const Clock::time_point start_time_;
   const int64_t saved_ms_;
   int64_t retained_saved_ms_ = 0;
   std::optional<Clock::time_point> deadline_;

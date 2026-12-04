@@ -773,6 +773,12 @@ TEST(Lc5PuctTest, RootSmartPruningSkipsEdgesThatCannotCatchBestMove) {
   EXPECT_EQ(TestPolicy::PickEdgeToVisit(node, params, /*remaining_playouts=*/9),
             0u);
 
+  // When a lower-visit edge has strictly higher utility (overtaking A),
+  // per-edge root smart pruning must NOT prune the overtaking move.
+  node.tried[1].stats.q = 0.5f;
+  EXPECT_EQ(TestPolicy::PickEdgeToVisit(node, params, /*remaining_playouts=*/9),
+            1u);
+
   // Verify SearchAlgorithm::SetRemainingPlayouts wires through at root only.
   const VisitOrigin root = StartOrigin();
   const Move move_a = M(kFileA, kFileA);
@@ -1170,6 +1176,84 @@ TEST(Lc5PuctTest, IsBestEdgeBeingOvertakenGuardsSmartPruning) {
                .tried = {MakeTried(100, 0.9f, 31.0f),
                          MakeTried(50, 0.9f, 11.0f)}};
   EXPECT_TRUE(TestPolicy::IsBestEdgeBeingOvertaken(ml_node, params));
+
+  // Equal utility (e.g. two draws at Q == 0.0) must NOT trigger regardless of
+  // edge order.
+  params.moves_left.enabled = false;
+  Node tie_best_first{.stats = {.visits = 151, .q = 0.0f},
+                      .edges = {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.5f)},
+                      .tried = {MakeTried(100, 0.0f), MakeTried(50, 0.0f)}};
+  EXPECT_FALSE(TestPolicy::IsBestEdgeBeingOvertaken(tie_best_first, params));
+  Node tie_best_second{
+      .stats = {.visits = 151, .q = 0.0f},
+      .edges = {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.5f)},
+      .tried = {MakeTried(50, 0.0f), MakeTried(100, 0.0f)}};
+  EXPECT_FALSE(TestPolicy::IsBestEdgeBeingOvertaken(tie_best_second, params));
+  // Tied max visits where either tied-max edge achieves max utility -> false.
+  Node tie_visits{
+      .stats = {.visits = 251, .q = 0.0f},
+      .edges = {MakeEdge(kFileA, 0.4f), MakeEdge(kFileB, 0.3f),
+                MakeEdge(kFileC, 0.3f)},
+      .tried = {MakeTried(50, 0.5f), MakeTried(100, 0.2f),
+                MakeTried(100, 0.5f)}};
+  EXPECT_FALSE(TestPolicy::IsBestEdgeBeingOvertaken(tie_visits, params));
+}
+
+TEST(Lc5PuctTest, PuctDagEvictedProvenChildDoesNotLoopOrWipeBounds) {
+  // Build root -> mid -> mate_leaf so `mid` is proven win (+1) and `root->mid`
+  // is proven loss (-1) with 2 visits. Then evict `mid` and re-materialize it
+  // as an unproven 1-visit node (bounds [-1, 1]). The next visit must descend
+  // into `mid` (not short-circuit forever on bounds mismatch or wipe
+  // `root->mid`'s proven bound).
+  const VisitOrigin root = StartOrigin();
+  const Move move_a = M(kFileA, kFileA);
+  VisitOrigin mid = root;
+  mid.history.Append(move_a);
+  mid.key = MakeNodeKey(mid.history, 0);
+  const auto mid_legal = mid.history.Last().GetBoard().GenerateLegalMoves();
+  const Move mid_m0 = mid_legal[0];
+  VisitOrigin mate_leaf = mid;
+  mate_leaf.history.Append(mid_m0);
+  mate_leaf.key = MakeNodeKey(mate_leaf.history, 0);
+  Metrics metrics;
+
+  auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/true);
+  ASSERT_TRUE(engine->InsertNode(
+      root.key, {.moves = {move_a}, .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(
+      mid.key, {.moves = {mid_m0}, .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(
+      mate_leaf.key, {.terminal = TerminalKind::kCheckmate,
+                      .leaf = TerminalValue(TerminalKind::kCheckmate),
+                      .moves = {},
+                      .priors = {}}));
+
+  // Visit 1 syncs pre-inserted `mid`; visit 2 reaches `mate_leaf`, proving
+  // `mid` (+1) and `root` (-1).
+  Visit sync = MakeVisit(root);
+  ASSERT_EQ(engine->RunVisit(sync, metrics, false),
+            SearchAlgorithm::RunResult::kCompleted);
+  Visit prove = MakeVisit(root);
+  ASSERT_EQ(engine->RunVisit(prove, metrics, false),
+            SearchAlgorithm::RunResult::kCompleted);
+  ASSERT_TRUE(engine->GetNodeSummary(root.key).decided);
+
+  // Evict `mid` and `mate_leaf` (keeping `root`), then re-materialize `mid`
+  // with 1 unproven visit (bounds [-1, 1]).
+  ASSERT_EQ(engine->Evict(nullptr, 10, root.key, nullptr), 2u);
+  ASSERT_TRUE(engine->InsertNode(
+      mid.key, {.leaf = {.q = 0.0f}, .moves = {mid_m0}, .priors = {1.0f}}));
+
+  // Next visit from `root` (stop_at_proven is false at root) must descend
+  // through `mid` to `mate_leaf` (kNeedsMaterialization), NOT short-circuit at
+  // `mid`!
+  Visit after_evict = MakeVisit(root);
+  EXPECT_EQ(engine->RunVisit(after_evict, metrics, false),
+            SearchAlgorithm::RunResult::kNeedsMaterialization);
+  EXPECT_EQ(after_evict.path.size(), 2u);
+  engine->CancelVisit(after_evict);
+  // `root` retains its proven status.
+  EXPECT_TRUE(engine->GetNodeSummary(root.key).decided);
 }
 
 }  // namespace

@@ -80,7 +80,8 @@ struct PuctDag : PuctPolicy<PuctDag> {
     const ValueStats& stats = node.stats;
     if (stats.visits == 0) return std::nullopt;
     if (incoming_edge_stats.visits == 0) return MakeCurrentBackup(node);
-    if (stats.bounds.Parent() != incoming_edge_stats.bounds) {
+    if ((stats.bounds.Proven() || stats.visits > incoming_edge_stats.visits) &&
+        stats.bounds.Parent() != incoming_edge_stats.bounds) {
       return MakeCurrentBackup(node);
     }
     // Only short-circuit for value divergence when the child has more visits
