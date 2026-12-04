@@ -126,13 +126,13 @@ class SearchSession {
   // AsyncJobs in flight, from all workers: queued, running, or returned but
   // not finished.
   std::atomic<size_t> jobs_in_flight_{0};
-  EvictionWorker eviction_worker_;
 
   // Queues, workers and threads.
   std::vector<VisitWorkerInbox>
       visit_worker_inboxes_;  // By visit worker index.
   WorkQueue<std::unique_ptr<AsyncJob>> store_jobs_;
   EvalWorkerPool eval_workers_;
+  EvictionWorker eviction_worker_;
   std::vector<std::unique_ptr<VisitWorker>> visit_workers_;
   std::vector<std::thread> store_threads_;
   std::thread controller_thread_;
