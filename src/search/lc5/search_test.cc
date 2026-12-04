@@ -2098,8 +2098,7 @@ TEST(Lc5SearchTest, MultiMoveEpochAdvancementDeadBranchEvictionAndIdleTrim) {
                              .store = nullptr,
                              .keep = root.key,
                              .max_graph_size = 100});
-      worker.Start();
-      worker.SetSearchInactive();
+      worker.StartIdleEviction();
       const auto deadline =
           std::chrono::steady_clock::now() + std::chrono::seconds(5);
       while (engine->GetGraphSize() > 80u &&
@@ -2144,8 +2143,7 @@ TEST(Lc5SearchTest, MultiMoveEpochAdvancementDeadBranchEvictionAndIdleTrim) {
                              .keep = pos1.key,
                              .max_graph_size = 10'000,
                              .min_recall = 0.9999f});
-      worker.Start();
-      worker.SetSearchInactive();
+      worker.StartIdleEviction();
       const auto deadline =
           std::chrono::steady_clock::now() + std::chrono::seconds(5);
       while (engine->ContainsNode(pos0.key) &&

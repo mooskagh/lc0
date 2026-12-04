@@ -46,49 +46,59 @@ bool HasStaleLimit(const EvictionWorker::Target& target) {
 
 EvictionWorker::EvictionWorker(Target target) : target_(target) {}
 
-EvictionWorker::~EvictionWorker() {
+EvictionWorker::~EvictionWorker() { Stop(); }
+
+void EvictionWorker::Stop() {
   {
     absl::MutexLock lock(mutex_);
-    shutdown_ = true;
+    stop_ = true;
   }
   if (thread_.joinable()) thread_.join();
 }
 
-void EvictionWorker::Start() {
-  if (thread_.joinable() || target_.algorithm == nullptr ||
+void EvictionWorker::StartActiveSearchEviction() {
+  Stop();
+  if (target_.algorithm == nullptr || target_.max_graph_size == 0) return;
+  {
+    absl::MutexLock lock(mutex_);
+    stop_ = false;
+    notified_ = false;
+  }
+  thread_ = std::thread(&EvictionWorker::RunActiveLoop, this);
+}
+
+void EvictionWorker::StartIdleEviction() {
+  Stop();
+  if (target_.algorithm == nullptr ||
       (target_.max_graph_size == 0 && !HasStaleLimit(target_))) {
     return;
   }
-  thread_ = std::thread(&EvictionWorker::RunBlocking, this);
-}
-
-void EvictionWorker::SetSearchInactive() {
-  absl::MutexLock lock(mutex_);
-  is_search_active_ = false;
-  if (in_flight_ && target_.metrics != nullptr) {
-    const auto done = [&] {
-      mutex_.AssertReaderHeld();
-      return !in_flight_;
-    };
-    mutex_.Await(absl::Condition(&done));
+  {
+    absl::MutexLock lock(mutex_);
+    stop_ = false;
   }
+  thread_ = std::thread(&EvictionWorker::RunIdleEviction, this);
 }
 
 void EvictionWorker::Notify() {
-  if (!wake_armed_.load(std::memory_order_seq_cst) ||
-      !wake_armed_.exchange(false, std::memory_order_acq_rel)) {
+  if (!is_waiting_.load(std::memory_order_seq_cst) ||
+      !is_waiting_.exchange(false, std::memory_order_acq_rel)) {
     return;
   }
   absl::MutexLock lock(mutex_);
-  wake_pending_ = true;
-}
-
-void EvictionWorker::RunBlocking() {
-  RunActiveLoop();
-  RunIdleEviction();
+  notified_ = true;
 }
 
 void EvictionWorker::RunActiveLoop() {
+  const auto is_stopped = [&] {
+    mutex_.AssertReaderHeld();
+    return stop_;
+  };
+  const auto should_wake = [&] {
+    mutex_.AssertReaderHeld();
+    return stop_ || notified_;
+  };
+
   const size_t high = target_.max_graph_size;
   const size_t low = high - high / 10;
   bool is_draining = false;
@@ -97,34 +107,28 @@ void EvictionWorker::RunActiveLoop() {
     size_t nodes_to_drain = 0;
     {
       absl::MutexLock lock(mutex_);
-      const auto wake = [&] {
-        mutex_.AssertReaderHeld();
-        return shutdown_ || !is_search_active_ || wake_pending_;
-      };
-      const auto plan = [&] {
-        if (high == 0) return false;
+      const auto plan = [&]() -> size_t {
         const size_t size = target_.algorithm->GetGraphSize();
-        if (size > low && (is_draining || size > high)) {
+        if (size > high || (is_draining && size > low)) {
           is_draining = true;
-          nodes_to_drain = size - low;
-          return true;
+          return size - low;
         }
         is_draining = false;
-        return false;
+        return 0;
       };
 
       for (;;) {
-        if (shutdown_ || !is_search_active_) return;
-        wake_pending_ = false;
-        if (plan()) break;
+        if (stop_) return;
+        notified_ = false;
+        nodes_to_drain = plan();
+        if (nodes_to_drain > 0) break;
 
-        wake_armed_.store(true, std::memory_order_seq_cst);
-        const bool ready = plan();
-        if (!ready) mutex_.Await(absl::Condition(&wake));
-        wake_armed_.store(false, std::memory_order_relaxed);
-        if (ready) break;
+        is_waiting_.store(true, std::memory_order_seq_cst);
+        nodes_to_drain = plan();
+        if (nodes_to_drain == 0) mutex_.Await(absl::Condition(&should_wake));
+        is_waiting_.store(false, std::memory_order_relaxed);
+        if (nodes_to_drain > 0) break;
       }
-      in_flight_ = true;
     }
 
     const size_t evicted = target_.algorithm->Evict(
@@ -132,29 +136,22 @@ void EvictionWorker::RunActiveLoop() {
         target_.keep, target_.metrics);
     if (evicted == 0 || evicted >= nodes_to_drain) is_draining = false;
 
-    {
+    if (evicted == 0) {
       absl::MutexLock lock(mutex_);
-      in_flight_ = false;
-      if (evicted == 0) {
-        const auto stop = [&] {
-          mutex_.AssertReaderHeld();
-          return shutdown_ || !is_search_active_;
-        };
-        mutex_.AwaitWithTimeout(absl::Condition(&stop), kStallBackoff);
-      }
+      mutex_.AwaitWithTimeout(absl::Condition(&is_stopped), kStallBackoff);
     }
   }
 }
 
 void EvictionWorker::RunIdleEviction() {
-  const auto is_shutdown = [&] {
+  const auto is_stopped = [&] {
     absl::MutexLock lock(mutex_);
-    return shutdown_;
+    return stop_;
   };
 
   if (const size_t limit = target_.max_graph_size; limit > 0) {
     const size_t target_size = limit - limit / 5;
-    while (!is_shutdown()) {
+    while (!is_stopped()) {
       const size_t size = target_.algorithm->GetGraphSize();
       if (size <= target_size) break;
       const size_t batch = std::min(size - target_size, kMaxEvictionBatch);
@@ -166,7 +163,7 @@ void EvictionWorker::RunIdleEviction() {
   }
 
   if (HasStaleLimit(target_)) {
-    while (!is_shutdown()) {
+    while (!is_stopped()) {
       if (target_.algorithm->EvictStale(target_.store, kMaxEvictionBatch,
                                         target_.keep, target_.min_recall,
                                         /*metrics=*/nullptr) == 0) {

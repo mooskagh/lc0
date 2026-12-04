@@ -41,8 +41,8 @@
 namespace lczero::lc5 {
 
 // Background worker that evicts nodes for one search lifecycle: enforces
-// `max_graph_size` while the search is active, then runs idle size and
-// stale-node cleanup after SetSearchInactive().
+// `max_graph_size` in active mode, or runs between-moves size and stale-node
+// cleanup in idle mode.
 class EvictionWorker {
  public:
   struct Target {
@@ -51,7 +51,7 @@ class EvictionWorker {
     NodeKey keep{};              // Root key protected from eviction.
     size_t max_graph_size = 0;   // Max nodes kept in the graph; 0 disables.
     float min_recall = 1.0f;     // Idle live-node recall floor (<1 enables).
-    Metrics* metrics = nullptr;  // Optional; only updated while search active.
+    Metrics* metrics = nullptr;  // Optional; only updated during active mode.
   };
 
   explicit EvictionWorker(Target target);
@@ -60,29 +60,29 @@ class EvictionWorker {
   EvictionWorker(const EvictionWorker&) = delete;
   EvictionWorker& operator=(const EvictionWorker&) = delete;
 
-  // Starts background eviction (no-op if no limit is configured).
-  void Start();
-  // Transitions from active-search eviction to idle cleanup. Once this returns,
-  // `metrics` will no longer be accessed.
-  void SetSearchInactive();
-  // Wakes the worker to recheck the graph size. Safe and cheap to call from
-  // search threads whenever the graph may exceed `max_graph_size`.
+  // Starts active-search eviction (enforcing `max_graph_size`). Stops any
+  // previously running mode first.
+  void StartActiveSearchEviction();
+  // Stops active-search eviction (so `metrics` is no longer accessed) and
+  // starts between-moves size and stale-node cleanup.
+  void StartIdleEviction();
+  // Stops background eviction and waits for it to finish.
+  void Stop();
+  // Wakes active-search eviction to recheck the graph size. Safe and cheap to
+  // call from search threads whenever the graph may exceed `max_graph_size`.
   void Notify();
 
  private:
-  void RunBlocking();
   void RunActiveLoop();
   void RunIdleEviction();
 
   const Target target_;
 
   absl::Mutex mutex_;
-  bool is_search_active_ ABSL_GUARDED_BY(mutex_) = true;
-  bool in_flight_ ABSL_GUARDED_BY(mutex_) = false;
-  bool wake_pending_ ABSL_GUARDED_BY(mutex_) = false;
-  bool shutdown_ ABSL_GUARDED_BY(mutex_) = false;
+  bool notified_ ABSL_GUARDED_BY(mutex_) = false;
+  bool stop_ ABSL_GUARDED_BY(mutex_) = false;
 
-  std::atomic<bool> wake_armed_{false};
+  std::atomic<bool> is_waiting_{false};
   std::thread thread_;
 };
 

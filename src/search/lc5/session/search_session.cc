@@ -149,7 +149,7 @@ void SearchSession::Start() {
   if (limiter_.node_limit() == 0 || time_manager_.ShouldStop(start_time_)) {
     Stop();
   }
-  if (!IsStopping()) eviction_worker_.Start();
+  if (!IsStopping()) eviction_worker_.StartActiveSearchEviction();
   if (store_) {
     for (int i = 0; i < settings_.eval_threads; ++i) {
       store_threads_.emplace_back(&SearchSession::RunStoreWorkerBlocking, this);
@@ -298,7 +298,11 @@ void SearchSession::JoinThreads() {
   store_jobs_.Close();
   for (auto& thread : store_threads_) thread.join();
   eval_workers_.Join();
-  eviction_worker_.SetSearchInactive();
+  if (aborted_.load()) {
+    eviction_worker_.Stop();
+  } else {
+    eviction_worker_.StartIdleEviction();
+  }
 }
 
 ThinkingInfo SearchSession::BuildThinkingInfo(bool final) const {
