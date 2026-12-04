@@ -53,7 +53,7 @@ const OptionId kMaxBatchDelay{"max-batch-delay-ms", "MaxBatchDelayMs",
                               "Maximum Lc5 partial-batch delay in ms."};
 const OptionId kActiveVisitsRatio{
     "active-visits-ratio", "ActiveVisitsRatio",
-    "Live visits are limited to 16 plus this fraction of the root's visits "
+    "Live visits are limited to 4 plus this fraction of the root's visits "
     "(and to MaxActiveVisits); 0 disables the limit."};
 const OptionId kGraphNodeLimit{
     "lc5-graph-node-limit", "Lc5GraphNodeLimit",
@@ -94,7 +94,7 @@ void Settings::Populate(OptionsParser* options) {
   options->Add<IntOption>(kMaxActiveVisits, 0, kMaxActiveVisitsLimit) = 0;
   options->Add<IntOption>(kHistoryKeyLength, 0, 7) = 7;
   options->Add<IntOption>(kMaxBatchDelay, 0, 100) = 20;
-  options->Add<FloatOption>(kActiveVisitsRatio, 0.0f, 100.0f) = 0.25f;
+  options->Add<FloatOption>(kActiveVisitsRatio, 0.0f, 100.0f) = 0.02f;
   options->Add<IntOption>(kGraphNodeLimit, 0, 2'000'000'000) = 10'000'000;
   options->Add<FloatOption>(kEvictionMinRecall, 0.5f, 1.0f) = 0.9999f;
   options->Add<ChoiceOption>(kNodeStore,
@@ -146,11 +146,14 @@ Settings::Resolved Settings::Resolve(const BackendAttributes& backend) const {
             : std::min(hardware, std::max(2, 4 * resolved.eval_threads));
   }
   if (resolved.max_active_visits == 0) {
-    // Visits in flight dilute small searches, so keep only enough to fill
-    // the evaluators.
-    resolved.max_active_visits =
-        std::clamp(3 * resolved.eval_threads * resolved.minibatch_size / 2, 256,
-                   kMaxActiveVisitsLimit);
+    // Visits in flight dilute search quality when too large, so cap the
+    // default while keeping at least one visit per evaluator.
+    constexpr int kDefaultMaxActiveVisits = 96;
+    const int target =
+        std::min(kDefaultMaxActiveVisits,
+                 3 * resolved.eval_threads * resolved.minibatch_size / 2);
+    resolved.max_active_visits = std::clamp(
+        target, std::max(1, resolved.eval_threads), kMaxActiveVisitsLimit);
   }
   if (resolved.max_active_visits < resolved.eval_threads) {
     throw Exception(

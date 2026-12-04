@@ -77,7 +77,7 @@ class VisitLimiter {
 
  private:
   // Live visits allowed while the tree is still empty; see GetActiveVisitLimit.
-  static constexpr size_t kMinActiveVisits = 16;
+  static constexpr size_t kMinActiveVisits = 4;
 
   // Returns the max number of in-flight visits allowed now. Grows with the
   // tree size (as classic grows its collision limit), so small trees are not
