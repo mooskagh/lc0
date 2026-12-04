@@ -42,7 +42,6 @@
 #include <utility>
 #include <vector>
 
-#include "search/lc5/graph/eviction.h"
 #include "search/lc5/graph/key.h"
 #include "search/lc5/graph/node.h"
 #include "utils/map_util.h"
@@ -128,16 +127,16 @@ class GameGraph {
   void ReleaseEdge(NodeKey key, Move move);
 
   // Selects up to `max` unreserved nodes (in_flight == 0, key != keep) from
-  // rolling shard windows (`fraction` of each) ranked by EvictionRank. Victims
-  // are erased in place when `!collect_for_store || visits <= 1`, else copied
-  // into `to_store`.
+  // rolling shard windows (`fraction` of each), evicting oldest epoch first and
+  // then fewest visits. Victims are erased in place when
+  // `!collect_for_store || visits <= 1`, else copied into `to_store`.
   EvictScanResult EvictNodes(size_t max, double fraction,
                              uint16_t current_epoch, NodeKey keep,
                              bool collect_for_store);
 
   // Sweeps shards globally for up to `max` unreserved nodes (key != keep) with
-  // `EpochAge(current_epoch, node.epoch) >= min_age`. Erases in place or copies
-  // into `to_store` under the same rule as EvictNodes.
+  // epoch age >= `min_age`. Erases in place or copies into `to_store` under the
+  // same rule as EvictNodes.
   EvictScanResult EvictStaleNodes(size_t max, uint16_t current_epoch,
                                   uint16_t min_age, NodeKey keep,
                                   bool collect_for_store);
@@ -369,7 +368,8 @@ typename GameGraph<P>::EvictScanResult GameGraph<P>::EvictNodes(
     size_t max, double fraction, uint16_t current_epoch, NodeKey keep,
     bool collect_for_store) {
   struct Candidate {
-    EvictionRank rank;
+    uint16_t inv_age;  // ~age (older first).
+    uint32_t visits;   // Fewest visits first.
     typename Map::iterator it;
   };
   EvictScanResult result;
@@ -397,9 +397,10 @@ typename GameGraph<P>::EvictScanResult GameGraph<P>::EvictNodes(
             fraction * static_cast<double>(window) <
                 static_cast<double>(remaining))) {
       if (it->second.in_flight == 0 && it->first != keep) {
-        candidates.push_back({.rank = MakeEvictionRank(it->second.epoch,
-                                                       it->second.stats.visits,
-                                                       current_epoch),
+        const uint16_t age =
+            static_cast<uint16_t>(current_epoch - it->second.epoch);
+        candidates.push_back({.inv_age = static_cast<uint16_t>(~age),
+                              .visits = it->second.stats.visits,
                               .it = it});
       }
       ++window;
@@ -414,9 +415,12 @@ typename GameGraph<P>::EvictScanResult GameGraph<P>::EvictNodes(
         1, static_cast<size_t>(fraction * static_cast<double>(window) + 0.5));
     const size_t take = std::min({wanted, candidates.size(), remaining});
     if (take < candidates.size()) {
-      absl::c_nth_element(
-          candidates, candidates.begin() + take,
-          [](const auto& a, const auto& b) { return a.rank < b.rank; });
+      absl::c_nth_element(candidates, candidates.begin() + take,
+                          [](const Candidate& a, const Candidate& b) {
+                            return a.inv_age != b.inv_age
+                                       ? a.inv_age < b.inv_age
+                                       : a.visits < b.visits;
+                          });
     }
     size_t shard_erased = 0;
     for (size_t i = 0; i < take; ++i) {
@@ -453,8 +457,9 @@ typename GameGraph<P>::EvictScanResult GameGraph<P>::EvictStaleNodes(
     for (auto it = shard.nodes.begin();
          it != shard.nodes.end() && selected < max;) {
       auto cur = it++;
-      if (cur->second.in_flight != 0 || cur->first == keep ||
-          EpochAge(current_epoch, cur->second.epoch) < min_age) {
+      const uint16_t age =
+          static_cast<uint16_t>(current_epoch - cur->second.epoch);
+      if (cur->second.in_flight != 0 || cur->first == keep || age < min_age) {
         continue;
       }
       if (!collect_for_store || cur->second.stats.visits <= 1) {

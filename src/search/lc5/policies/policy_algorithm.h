@@ -32,6 +32,7 @@
 #include <absl/types/span.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -44,6 +45,59 @@
 #include "search/lc5/settings.h"
 
 namespace lczero::lc5 {
+
+// Tracks per-move tree reuse ratios r_j = R_before_j / R_after_j so we can
+// compute the exact global epoch age cutoff whose eviction keeps live-node
+// recall >= min_recall:
+//   prod_{j=0..age-1} r_{t-j} <= 1 - min_recall.
+class ReuseHistory {
+ public:
+  static constexpr size_t kMaxHistory = 64;
+
+  uint16_t current_epoch() const { return static_cast<uint16_t>(epoch_); }
+
+  void Reset() { *this = {}; }
+
+  // Records the finishing epoch's reuse ratio (for epoch >= 1) and advances to
+  // the next epoch.
+  void Advance(uint32_t prev_root_visits_after, uint32_t new_root_visits) {
+    if (epoch_ > 0) {
+      history_[epoch_ % kMaxHistory] = static_cast<float>(
+          ReuseRatio(root_visits_before_, prev_root_visits_after));
+    }
+    ++epoch_;
+    root_visits_before_ = new_root_visits;
+  }
+
+  // Returns the smallest age >= 1 (bounded by elapsed epochs and history) whose
+  // eviction keeps live-node recall >= min_recall, or 0 if disabled or no
+  // cutoff is reached.
+  uint16_t StaleAgeCutoff(uint32_t current_root_visits,
+                          float min_recall) const {
+    if (epoch_ == 0 || min_recall <= 0.0f || min_recall >= 1.0f ||
+        current_root_visits == 0) {
+      return 0;
+    }
+    const double max_miss = 1.0 - static_cast<double>(min_recall);
+    double live_share = ReuseRatio(root_visits_before_, current_root_visits);
+    if (live_share <= max_miss) return 1;
+    const size_t stored = std::min(epoch_ - 1, kMaxHistory);
+    for (size_t i = 0; i < stored; ++i) {
+      live_share *= history_[(epoch_ - 1 - i) % kMaxHistory];
+      if (live_share <= max_miss) return static_cast<uint16_t>(i + 2);
+    }
+    return 0;
+  }
+
+ private:
+  static double ReuseRatio(uint32_t before, uint32_t after) {
+    return after > 0 ? std::min(1.0, static_cast<double>(before) / after) : 1.0;
+  }
+
+  size_t epoch_ = 0;
+  uint32_t root_visits_before_ = 0;
+  std::array<float, kMaxHistory> history_{};
+};
 
 // SearchAlgorithm backed by a GameGraph<P>, delegating node/edge statistics,
 // selection, and backup to policy P (see PuctPolicy in puct.h).
@@ -252,11 +306,14 @@ size_t PolicyAlgorithm<P>::Evict(NodeStore* store, size_t max, NodeKey keep,
                                  Metrics* metrics) {
   const size_t size = graph_.Size();
   if (size == 0 || max == 0) return 0;
-  return FinishEvict(store,
-                     graph_.EvictNodes(max, EvictFraction(size, max),
-                                       reuse_.current_epoch(), keep,
-                                       /*collect_for_store=*/store != nullptr),
-                     metrics);
+  constexpr double kMinEvictFraction = 0.1;
+  const double fraction =
+      std::clamp(static_cast<double>(max) / size, kMinEvictFraction, 1.0);
+  return FinishEvict(
+      store,
+      graph_.EvictNodes(max, fraction, reuse_.current_epoch(), keep,
+                        /*collect_for_store=*/store != nullptr),
+      metrics);
 }
 
 template <typename P>

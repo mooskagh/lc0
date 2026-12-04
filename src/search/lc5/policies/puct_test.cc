@@ -39,6 +39,7 @@
 #include "chess/bitboard.h"
 #include "chess/board.h"
 #include "chess/position.h"
+#include "search/lc5/policies/policy_algorithm.h"
 #include "search/lc5/policies/registry.h"
 #include "search/lc5/search_algorithm.h"
 #include "search/lc5/settings.h"
@@ -675,6 +676,22 @@ TEST(Lc5PuctTest, ReselectParentKeepsGoodEdgeOrSwitchesIntoTwoFold) {
       engine->CancelVisit(waiter);
     }
   }
+}
+
+TEST(Lc5PuctTest, ReuseHistoryStaleAgeCutoff) {
+  // ReuseHistory computes exact global stale-age cutoffs and never returns a
+  // cutoff older than the elapsed epochs.
+  ReuseHistory reuse;
+  EXPECT_EQ(reuse.StaleAgeCutoff(/*current_root_visits=*/1000, 0.99f), 0u);
+  // 500 -> 1000 every move (r = 0.5): 0.5^7 = 0.0078 <= 0.01 -> cutoff = 7.
+  for (int i = 0; i < 6; ++i) reuse.Advance(1000, 500);
+  EXPECT_EQ(reuse.StaleAgeCutoff(/*current_root_visits=*/1000, 0.99f), 0u);
+  reuse.Advance(1000, 500);
+  EXPECT_EQ(reuse.StaleAgeCutoff(/*current_root_visits=*/1000, 0.99f), 7u);
+  EXPECT_EQ(reuse.StaleAgeCutoff(/*current_root_visits=*/1000, 1.0f), 0u);
+  // Surprise move (0 -> 100): cutoff = 1 immediately.
+  reuse.Advance(1000, 0);
+  EXPECT_EQ(reuse.StaleAgeCutoff(/*current_root_visits=*/100, 0.9999f), 1u);
 }
 
 }  // namespace

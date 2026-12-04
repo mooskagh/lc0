@@ -758,20 +758,6 @@ TEST(Lc5GraphTest, EvictNodesInPlaceVsStoreAndKeepExclusion) {
 }
 
 TEST(Lc5GraphTest, EvictNodesRanksOldestEpochFirstThenFewestVisits) {
-  // Direct EvictionRank ordering checks (including uint16_t wrap-around).
-  EXPECT_LT(MakeEvictionRank(/*node_epoch=*/2, /*visits=*/10000,
-                             /*current_epoch=*/10),
-            MakeEvictionRank(/*node_epoch=*/6, /*visits=*/1,
-                             /*current_epoch=*/10));
-  EXPECT_LT(MakeEvictionRank(/*node_epoch=*/65530, /*visits=*/5000,
-                             /*current_epoch=*/1),
-            MakeEvictionRank(/*node_epoch=*/65535, /*visits=*/1,
-                             /*current_epoch=*/1));
-  EXPECT_LT(MakeEvictionRank(/*node_epoch=*/10, /*visits=*/5,
-                             /*current_epoch=*/10),
-            MakeEvictionRank(/*node_epoch=*/10, /*visits=*/20,
-                             /*current_epoch=*/10));
-
   // Verify GameGraph::EvictNodes prefers older epochs over newer ones and
   // fewer visits over more visits through the public interface alone.
   Graph graph;
@@ -817,22 +803,9 @@ TEST(Lc5GraphTest, EvictNodesRanksOldestEpochFirstThenFewestVisits) {
   EXPECT_LT(low_rem, high_rem);
 }
 
-TEST(Lc5GraphTest, ReuseHistoryAndEvictStaleNodes) {
-  // ReuseHistory computes exact global stale-age cutoffs and never returns a
-  // cutoff older than the elapsed epochs.
-  ReuseHistory reuse;
-  EXPECT_EQ(reuse.StaleAgeCutoff(/*current_root_visits=*/1000, 0.99f), 0u);
-  // 500 -> 1000 every move (r = 0.5): 0.5^7 = 0.0078 <= 0.01 -> cutoff = 7.
-  for (int i = 0; i < 6; ++i) reuse.Advance(1000, 500);
-  EXPECT_EQ(reuse.StaleAgeCutoff(/*current_root_visits=*/1000, 0.99f), 0u);
-  reuse.Advance(1000, 500);
-  EXPECT_EQ(reuse.StaleAgeCutoff(/*current_root_visits=*/1000, 0.99f), 7u);
-  EXPECT_EQ(reuse.StaleAgeCutoff(/*current_root_visits=*/1000, 1.0f), 0u);
-  // Surprise move (0 -> 100): cutoff = 1 immediately.
-  reuse.Advance(1000, 0);
-  EXPECT_EQ(reuse.StaleAgeCutoff(/*current_root_visits=*/100, 0.9999f), 1u);
-
-  // Global min_age sweep erases only nodes with age >= min_age.
+TEST(Lc5GraphTest, EvictStaleNodes) {
+  // Global min_age sweep erases only nodes with age >= min_age (including
+  // uint16_t epoch wrap-around).
   Graph graph;
   const NodeEval eval{.moves = {M(kFileA, kFileA)}, .priors = {1.0f}};
   const NodeKey stale{1}, recent{2}, current{3};
