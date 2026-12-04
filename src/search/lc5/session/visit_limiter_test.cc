@@ -85,28 +85,6 @@ TEST(Lc5VisitLimiterTest, FullPoolWakesWaitingWorkersInTurn) {
   EXPECT_TRUE(limiter.TakeWorkersToWake().empty());
 }
 
-TEST(Lc5VisitLimiterTest, CollisionWaiterLimitPausesAndResumesAdmission) {
-  Metrics metrics;
-  VisitLimiter::Config config = TestConfig(2, /*max_active_visits=*/64, 1000);
-  config.active_visits_ratio = 0.05f;
-  VisitLimiter limiter(config, metrics);
-
-  // At tree size 0 (<= 28), collision waiter limit is 1, so TryAcquireVisits
-  // grants at most 1 visit at a time while active_collision_waiters == 0.
-  EXPECT_EQ(limiter.TryAcquireVisits(0, 8), 1u);
-  limiter.RecordCollisionWaiterAdded();
-
-  // With 1 active collision waiter (>= limit 1), further admissions pause and
-  // mark the worker as waiting.
-  EXPECT_EQ(limiter.TryAcquireVisits(1, 8), 0u);
-  EXPECT_TRUE(limiter.TakeWorkersToWake().empty());
-
-  // Releasing the collision waiter reopens admission and wakes the waiter.
-  limiter.RecordCollisionWaitersReleased(1);
-  EXPECT_EQ(limiter.TakeWorkersToWake(), std::vector<size_t>({0}));
-  EXPECT_EQ(limiter.TakeWorkersToWake(), std::vector<size_t>({1}));
-}
-
 }  // namespace
 }  // namespace lczero::lc5
 

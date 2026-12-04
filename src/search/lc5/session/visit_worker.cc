@@ -318,7 +318,6 @@ bool VisitWorker::SuspendVisit(const Visit& visit) {
 
   context_.metrics.visits_suspended.fetch_add(1);
   if (status == MaterializationTable::OpenStatus::kSubscribed) {
-    context_.limiter.RecordCollisionWaiterAdded();
     context_.metrics.materialization_waiters.fetch_add(1);
     RaiseHighWater(context_.metrics.maximum_waiters_per_materialization,
                    waiters);
@@ -372,10 +371,6 @@ void VisitWorker::EvaluateMaterialization(Materialization materialization) {
 void VisitWorker::PublishMaterialization(NodeKey key, NodeEval eval) {
   const bool accepted = context_.algorithm.InsertNode(key, eval);
   const auto waiters = context_.materializations.Close(key);
-  if (!waiters.waiters.empty()) {
-    context_.limiter.RecordCollisionWaitersReleased(waiters.waiters.size());
-    notify_admission_waiters_ = true;
-  }
   if (key == context_.root.key && accepted) notify_controller_ = true;
   assert(waiters.owner.worker == worker_id_);
   if (accepted) {
@@ -410,10 +405,6 @@ bool VisitWorker::TryRestoreMaterialization(NodeKey key,
   const bool is_root = key == context_.root.key;
   if (!context_.algorithm.RestoreNode(key, record, is_root)) return false;
   const auto waiters = context_.materializations.Close(key);
-  if (!waiters.waiters.empty()) {
-    context_.limiter.RecordCollisionWaitersReleased(waiters.waiters.size());
-    notify_admission_waiters_ = true;
-  }
   if (is_root) notify_controller_ = true;
   assert(waiters.owner.worker == worker_id_);
   context_.metrics.nodes_restored.fetch_add(1);
@@ -436,9 +427,6 @@ void VisitWorker::CancelMaterialization(NodeKey key) {
   // Only called on stop, for evaluations that will never be computed. The
   // owner and waiters are still alive and must be woken to cancel.
   const auto waiters = context_.materializations.Close(key);
-  if (!waiters.waiters.empty()) {
-    context_.limiter.RecordCollisionWaitersReleased(waiters.waiters.size());
-  }
   assert(waiters.owner.worker == worker_id_);
   const auto wake = [&](MaterializationTable::Waiter waiter) {
     DeliverWakeup({.id = waiter.id,
