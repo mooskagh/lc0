@@ -51,7 +51,7 @@ TEST(Lc5SettingsTest, DefaultsResolveAgainstBackend) {
   EXPECT_GE(resolved.max_active_visits, 256);
   EXPECT_FLOAT_EQ(resolved.active_visits_ratio, 0.01f);
   EXPECT_EQ(resolved.graph_node_limit, 10'000'000u);
-  EXPECT_FLOAT_EQ(resolved.eviction_min_recall, 0.9999f);
+  EXPECT_FLOAT_EQ(resolved.eviction_min_recall, 1.0f);
   EXPECT_EQ(resolved.node_store, NodeStoreKind::kNone);
   EXPECT_EQ(settings.history_key_length(), 7);
 }
