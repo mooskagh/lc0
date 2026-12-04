@@ -754,52 +754,6 @@ TEST(Lc5PuctTest, GetTopEdgeVisitsIgnoresProvenLossForSmartPruning) {
             (std::pair<uint64_t, uint64_t>{100u, 10u}));
 }
 
-TEST(Lc5PuctTest, RootSmartPruningSkipsEdgesThatCannotCatchBestMove) {
-  auto params = TestParams();
-  params.cpuct = 2.0f;
-  // Edge A is current best with 20 visits (Q = 0.0). Edge B has 10 visits
-  // (higher PUCT due to fewer visits) and edge C has 2 visits.
-  Node node{.stats = {.visits = 33},
-            .edges = {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.4f),
-                      MakeEdge(kFileC, 0.1f)},
-            .tried = {MakeTried(20, 0.0f), MakeTried(10, 0.0f),
-                      MakeTried(2, 0.0f)}};
-  // Unlimited playouts: edge B has higher PUCT score than A.
-  EXPECT_EQ(TestPolicy::PickEdgeToVisit(node, params), 1u);
-  // With 10 remaining playouts: B (gap 10) can still catch A, C (gap 18) not.
-  EXPECT_EQ(TestPolicy::PickEdgeToVisit(node, params, /*remaining_playouts=*/10),
-            1u);
-  // With 9 remaining playouts: neither B (gap 10) nor C (gap 18) can catch A.
-  EXPECT_EQ(TestPolicy::PickEdgeToVisit(node, params, /*remaining_playouts=*/9),
-            0u);
-
-  // Verify SearchAlgorithm::SetRemainingPlayouts wires through at root only.
-  const VisitOrigin root = StartOrigin();
-  const Move move_a = M(kFileA, kFileA);
-  const Move move_b = M(kFileB, kFileB);
-  auto engine = MakeConfiguredEngine("puct", /*sticky_endgames=*/true);
-  Metrics metrics;
-  ASSERT_TRUE(engine->InsertNode(
-      root.key, {.moves = {move_a, move_b}, .priors = {0.8f, 0.2f}}));
-  // Give move_a 5 visits at Q = 0.5 so it leads by 5 visits over untried move_b.
-  for (int i = 0; i < 5; ++i) {
-    Visit v = MakeVisit(root);
-    ASSERT_EQ(engine->RunVisit(v, metrics, false),
-              SearchAlgorithm::RunResult::kNeedsMaterialization);
-    ASSERT_EQ(v.path.front().move, move_a);
-    engine->BackupVisit(v, {.q = -0.5f}, metrics, TerminalKind::kNonTerminal);
-  }
-  // With remaining_playouts = 4, move_b (0 visits, gap 5) is pruned.
-  engine->SetRemainingPlayouts(4);
-  Visit pruned = MakeVisit(root);
-  ASSERT_EQ(engine->RunVisit(pruned, metrics, false),
-            SearchAlgorithm::RunResult::kNeedsMaterialization);
-  EXPECT_EQ(pruned.path.front().move, move_a);
-  engine->CancelVisit(pruned);
-  // Clearing remaining_playouts restores normal selection.
-  engine->SetRemainingPlayouts(std::nullopt);
-}
-
 TEST(Lc5PuctTest, FillThinkingInfoReportsBestChildValue) {
   Node node{.stats = {.visits = 11, .q = 0.0f, .d = 0.0f},
             .edges = {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.5f)},
@@ -1131,45 +1085,6 @@ TEST(Lc5PuctTest, PuctDagDivergenceShortCircuitRefreshesWithoutLeafEval) {
             SearchAlgorithm::RunResult::kNeedsMaterialization);
   EXPECT_EQ(descend_p1.path.size(), 2u);
   engine->CancelVisit(descend_p1);
-}
-
-TEST(Lc5PuctTest, IsBestEdgeBeingOvertakenGuardsSmartPruning) {
-  auto params = TestParams();
-  params.sticky_endgames = true;
-  // Most-visited edge A (100 visits, Q = 0.2) has lower Q than B (50 visits,
-  // Q = 0.4) -> being overtaken!
-  Node node{.stats = {.visits = 151, .q = 0.25f},
-            .edges = {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.5f)},
-            .tried = {MakeTried(100, 0.2f), MakeTried(50, 0.4f)}};
-  EXPECT_TRUE(TestPolicy::IsBestEdgeBeingOvertaken(node, params));
-
-  // Most-visited edge A has higher Q -> not being overtaken.
-  node.tried[0].stats.q = 0.5f;
-  EXPECT_FALSE(TestPolicy::IsBestEdgeBeingOvertaken(node, params));
-
-  // Proven-loss edge is ignored even if it has more visits.
-  Node with_loss = MakeBoundedNode(
-      3, {WithPlies(kLoss, 2), GameResultBounds{}, GameResultBounds{}});
-  with_loss.tried[0].stats.visits = 100;
-  with_loss.tried[1].stats.visits = 20;
-  with_loss.tried[1].stats.q = 0.4f;
-  with_loss.tried[2].stats.visits = 10;
-  with_loss.tried[2].stats.q = 0.2f;
-  EXPECT_FALSE(TestPolicy::IsBestEdgeBeingOvertaken(with_loss, params));
-  with_loss.tried[2].stats.q = 0.6f;
-  EXPECT_TRUE(TestPolicy::IsBestEdgeBeingOvertaken(with_loss, params));
-
-  // Decided (proven) node is never considered being overtaken.
-  with_loss.stats.bounds = WithPlies(kWin, 3);
-  EXPECT_FALSE(TestPolicy::IsBestEdgeBeingOvertaken(with_loss, params));
-
-  // Moves-left utility: shorter win has higher Q + M even with equal Q.
-  params.moves_left.enabled = true;
-  Node ml_node{.stats = {.visits = 151, .q = 0.9f, .m = 20.0f},
-               .edges = {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.5f)},
-               .tried = {MakeTried(100, 0.9f, 31.0f),
-                         MakeTried(50, 0.9f, 11.0f)}};
-  EXPECT_TRUE(TestPolicy::IsBestEdgeBeingOvertaken(ml_node, params));
 }
 
 }  // namespace
