@@ -43,18 +43,21 @@ namespace {
 using std::chrono::steady_clock;
 constexpr auto kInfoInterval = std::chrono::seconds(1);
 // How often the controller polls for info changes and smart pruning.
-constexpr auto kControllerInterval = std::chrono::milliseconds(10);
+constexpr auto kControllerInterval = std::chrono::milliseconds(2);
 // Root visits are counted in uint32_t; classic caps a search the same way.
 constexpr uint64_t kMaxRootVisits = 4'000'000'000;
 
-// Visits a search may complete: `go nodes`, if given and not pondering, but
-// never so many that the root's visit count would overflow, and at least one if
-// the root is not yet materialized.
+// Visits a search may complete: enough for total root visits to reach `go
+// nodes` (if given and not pondering, matching classic's VisitsStopper), never
+// overflowing uint32_t root visits, and at least one if the root is not yet
+// materialized.
 uint64_t GetNodeLimit(const GoParams& go_params, const NodeSummary& root) {
-  uint64_t limit = kMaxRootVisits - std::min(root.visits, kMaxRootVisits);
+  uint64_t target_visits = kMaxRootVisits;
   if (!go_params.ponder && go_params.nodes && *go_params.nodes >= 0) {
-    limit = std::min(limit, static_cast<uint64_t>(*go_params.nodes));
+    target_visits =
+        std::min(target_visits, static_cast<uint64_t>(*go_params.nodes));
   }
+  uint64_t limit = target_visits - std::min(root.visits, target_visits);
   if (!root.materialized) limit = std::max<uint64_t>(limit, 1);
   return limit;
 }
@@ -121,6 +124,7 @@ SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
       }) {
   const VisitWorker::Context context{
       .algorithm = *algorithm_,
+      .backend = *backend_,
       .store = store_,
       .settings = settings_,
       .root = root_,
@@ -194,8 +198,14 @@ void SearchSession::RunControllerWorkerBlocking() {
         (stop_requested_.load() || time_manager_.ShouldStop(now))) {
       limiter_.CapNodeLimit(1);
     }
-    if (!IsStopping() && ShouldStop(now)) limiter_.Stop();
-    if (!IsStopping()) MaybeOutputInfo(now, next_info);
+    if (!IsStopping()) {
+      const NodeSummary root = algorithm_->GetNodeSummary(root_.key);
+      if (ShouldStop(root, now)) {
+        limiter_.Stop();
+      } else {
+        MaybeOutputInfo(root, now, next_info);
+      }
+    }
     if (IsStopping() && !responded) {
       RespondBestMove();
       responded = true;
@@ -220,9 +230,9 @@ void SearchSession::RunControllerWorkerBlocking() {
   }
 }
 
-void SearchSession::MaybeOutputInfo(steady_clock::time_point now,
+void SearchSession::MaybeOutputInfo(const NodeSummary& root,
+                                    steady_clock::time_point now,
                                     steady_clock::time_point& next_info) {
-  const NodeSummary root = algorithm_->GetNodeSummary(root_.key);
   const int depth = static_cast<int>(metrics_.max_depth.load());
   const int seldepth = static_cast<int>(metrics_.max_selected_depth.load());
   const bool changed = root.materialized && (depth > 0 || seldepth > 0) &&
@@ -238,9 +248,15 @@ void SearchSession::MaybeOutputInfo(steady_clock::time_point now,
   next_info = now + kInfoInterval;
 }
 
-bool SearchSession::ShouldStop(steady_clock::time_point now) const {
-  const NodeSummary root = algorithm_->GetNodeSummary(root_.key);
+bool SearchSession::ShouldStop(const NodeSummary& root,
+                               steady_clock::time_point now) const {
   if (!root.materialized) return false;
+  // For a fresh root, wait until the first root visit finishes backing up and
+  // releasing before stopping, so final output includes it.
+  if (limiter_.root_visits_at_start() == 0 &&
+      metrics_.visits_completed.load() == 0) {
+    return false;
+  }
   if (stop_requested_.load() || time_manager_.ShouldStop(now) ||
       metrics_.visits_completed.load() >= limiter_.node_limit()) {
     return true;

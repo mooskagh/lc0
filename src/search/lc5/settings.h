@@ -45,7 +45,8 @@ class Settings {
     int minibatch_size;         // Target NN batch size.
     int max_active_visits;      // VisitPool capacity: live visits, hard cap.
     int max_batch_delay_ms;     // Longest wait to fill a partial batch.
-    float active_visits_ratio;  // Live visits <= 16 + this * root visits.
+    // Collision waiters <= 1 + this * max(0, tree visits - 28).
+    float active_visits_ratio;
     // Graph nodes kept in RAM; 0 means unlimited.
     size_t graph_node_limit;
     // Minimum live-node recall to maintain during proactive idle eviction below

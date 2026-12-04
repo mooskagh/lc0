@@ -62,6 +62,7 @@ class VisitWorker {
   // What a visit worker shares with the rest of the session.
   struct Context {
     SearchAlgorithm& algorithm;
+    Backend& backend;
     const NodeStore* store;
     const Settings::Resolved& settings;
     const VisitOrigin& root;
@@ -94,18 +95,19 @@ class VisitWorker {
   // admits at most this many new ones, then checks its inbox again.
   static constexpr size_t kVisitsPerPass = 32;
   // At most this many jobs sent and not yet finished...
-  static constexpr size_t kMaxJobsInFlight = 16;
+  static constexpr size_t kMaxJobsInFlight = 64;
   // ...holding at most this many minibatches of materializations.
   static constexpr size_t kMaxItemsInFlightBatches = 2;
   // A job holds at most 1/kJobsPerBatch of a minibatch, so an evaluator can
-  // mix several jobs into one batch.
-  static constexpr size_t kJobsPerBatch = 4;
+  // mix several jobs into one batch without large tail truncation.
+  static constexpr size_t kJobsPerBatch = 16;
 
   bool IsStopping() const { return context_.limiter.IsStopping(); }
 
   // The thread body: runs until the inbox gets shut down.
   void RunBlocking();
   void ProcessInbox();
+  void DrainLocalWakeups();
   void FlushNotifications();
   bool HasReadyWork() const;
   bool HasQueuedIo() const {
@@ -137,8 +139,9 @@ class VisitWorker {
   // caller can descend.
   bool SuspendVisit(const Visit& visit);
   // Resolves a materialization by evaluation: cancels if stopping, publishes
-  // immediately if terminal, or enqueues for async NN evaluation.
+  // immediately if terminal or cached, or enqueues for async NN evaluation.
   void EvaluateMaterialization(Materialization materialization);
+  MaterializationTable::Waiters CloseMaterialization(NodeKey key);
   void PublishMaterialization(NodeKey key, NodeEval eval);
   // Publishes a node restored from the store; returns false, with the
   // materialization still open, if the record was rejected.
