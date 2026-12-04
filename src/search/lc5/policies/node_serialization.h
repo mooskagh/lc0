@@ -86,7 +86,10 @@ void SerializeNode(const Node<P>& node, absl::Span<uint8_t> data) {
   write(&header, sizeof(header));
   write(&node.stats, sizeof(NodeStats));
   write(node.edges.data(), node.edges.size() * sizeof(LegalEdge));
-  for (const auto& tried : node.tried) write(&tried.stats, sizeof(EdgeStats));
+  for (const auto& tried : node.tried) {
+    const EdgeStats stats = tried.stats;
+    write(&stats, sizeof(EdgeStats));
+  }
 }
 
 // The node from SerializeNode<P>, with no reservations.
@@ -114,7 +117,11 @@ Node<P> DeserializeNode(absl::Span<const uint8_t> data) {
   node.edges.resize(header.edges);
   read(node.edges.data(), header.edges * sizeof(LegalEdge));
   node.tried.resize(tried_count);
-  for (auto& tried : node.tried) read(&tried.stats, sizeof(EdgeStats));
+  for (auto& tried : node.tried) {
+    EdgeStats stats;
+    read(&stats, sizeof(EdgeStats));
+    tried.stats = stats;
+  }
   return node;
 }
 

@@ -65,7 +65,9 @@ struct TestPolicy : PuctPolicy<TestPolicy> {
 };
 
 using Graph = GameGraph<TestPolicy>;
-static_assert(sizeof(Node<TestPolicy>) == 64);
+using SelectResult = Graph::SelectResult;
+static_assert(sizeof(TriedEdge<TestPolicy>) == 32);
+static_assert(sizeof(Node<TestPolicy>) == 80);
 
 // The statistics of edge `i`; an untried edge has none, so it reads as empty.
 const TriedEdge<TestPolicy>& TriedAt(const Node<TestPolicy>& node, size_t i) {

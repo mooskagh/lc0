@@ -53,7 +53,7 @@ TEST(Lc5SettingsTest, DefaultsResolveAgainstBackend) {
   EXPECT_EQ(resolved.graph_node_limit, 10'000'000u);
   EXPECT_FLOAT_EQ(resolved.eviction_min_recall, 1.0f);
   EXPECT_EQ(resolved.node_store, NodeStoreKind::kNone);
-  EXPECT_EQ(settings.history_key_length(), 7);
+  EXPECT_EQ(settings.history_key_length(), 0);
 }
 
 TEST(Lc5SettingsTest, ParsesEvictionAndNodeStoreSettings) {
