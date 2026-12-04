@@ -169,11 +169,11 @@ class PolicyAlgorithm final : public SearchAlgorithm {
                      typename GameGraph<P>::EvictScanResult scan,
                      Metrics* metrics);
   void Backup(const Visit& visit, const VisitValue& value, bool exact,
-              bool update_leaf, Metrics& metrics);
+              bool update_leaf, Metrics& metrics, bool path_dependent = false);
 
   GameGraph<P> graph_;
   typename P::Params params_{};
-  int history_key_length_ = 7;  // Preceding positions hashed into a NodeKey.
+  int history_key_length_ = 0;  // Preceding positions hashed into a NodeKey.
   ReuseHistory reuse_history_;
   std::optional<NodeKey> last_root_key_;
   std::atomic<uint64_t> remaining_playouts_{kUnlimitedPlayouts};
@@ -225,7 +225,7 @@ SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(
       metrics.terminal_visits.fetch_add(1);
       metrics.two_fold_visits.fetch_add(1);
       Backup(visit, TerminalValue(TerminalKind::kRepetition), /*exact=*/false,
-             /*update_leaf=*/false, metrics);
+             /*update_leaf=*/false, metrics, /*path_dependent=*/true);
       return RunResult::kCompleted;
     }
     ++selection_steps;
@@ -394,11 +394,11 @@ size_t PolicyAlgorithm<P>::FinishEvict(
 
 template <typename P>
 void PolicyAlgorithm<P>::Backup(const Visit& visit, const VisitValue& value,
-                                bool exact, bool update_leaf,
-                                Metrics& metrics) {
+                                bool exact, bool update_leaf, Metrics& metrics,
+                                bool path_dependent) {
   RaiseHighWater(metrics.max_depth, visit.path.size() + 1);
   metrics.backup_node_steps.fetch_add(visit.path.size() + (update_leaf ? 1 : 0));
-  const auto leaf = P::MakeLeafBackup(value, exact);
+  const auto leaf = P::MakeLeafBackup(value, exact, path_dependent);
   auto backup = update_leaf ? graph_.BackupLeaf(visit.tip_node_key, leaf)
                                   .value_or(P::MakeStaleBackup(leaf))
                             : P::MakeSkipBackup(leaf);

@@ -119,12 +119,11 @@ struct PuctAveraging : PuctPolicy<PuctAveraging> {
             forwarded.Parent()};
   }
 };
-static_assert(sizeof(TriedEdge<PuctAveraging>) <= 24);
-static_assert(sizeof(Node<PuctAveraging>) == 64);
+static_assert(sizeof(TriedEdge<PuctAveraging>) <= 40);
+static_assert(sizeof(Node<PuctAveraging>) == 80);
 
 }  // namespace
 
-// The default policy.
-REGISTER_LC5_POLICY(PuctAveraging, 100)
+REGISTER_LC5_POLICY(PuctAveraging, 90)
 
 }  // namespace lczero::lc5

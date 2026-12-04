@@ -117,6 +117,12 @@ struct PuctPolicy {
     VisitValue value;
     GameResultBounds bounds = {};
     TerminalAdjustment adjustment = {};
+    // True for path-dependent outcomes (in-search 2-fold repetitions, stale
+    // evicted leaves) that must not overwrite shared DAG parent statistics.
+    bool path_dependent = false;
+    // Non-zero when forwarded from a materialized child node (used by PuctDag
+    // to detect eviction + re-materialization).
+    uint32_t child_visits = 0;
   };
 
   // Exact value corresponding to proven `bounds`.
@@ -137,20 +143,27 @@ struct PuctPolicy {
 
   // Starts backprop from a leaf; `exact` (non-repetition terminals, proven
   // nodes) sets proven bounds.
-  static BackupValue MakeLeafBackup(const VisitValue& value, bool exact) {
-    return {value, exact ? GameResultBounds::Exact(value.q, value.m)
-                         : GameResultBounds{}};
+  static BackupValue MakeLeafBackup(const VisitValue& value, bool exact,
+                                    bool path_dependent = false) {
+    return {.value = value,
+            .bounds = exact ? GameResultBounds::Exact(value.q, value.m)
+                            : GameResultBounds{},
+            .path_dependent = path_dependent};
   }
   // Sent to the parent during backprop when skipping a node update (an
   // in-search repetition leaf, or a leaf already counted at install).
   static BackupValue MakeSkipBackup(const BackupValue& backup) {
-    return {backup.value.Parent(), backup.bounds.Parent(),
-            backup.adjustment.Parent()};
+    return {.value = backup.value.Parent(),
+            .bounds = backup.bounds.Parent(),
+            .adjustment = backup.adjustment.Parent(),
+            .path_dependent = backup.path_dependent};
   }
   // Sent to the parent during backprop when a node is missing from the graph
   // (evicted before backup): forwards the flipped value without bounds.
   static BackupValue MakeStaleBackup(const BackupValue& backup) {
-    return {backup.value.Parent(), GameResultBounds{}};
+    return {.value = backup.value.Parent(),
+            .bounds = GameResultBounds{},
+            .path_dependent = true};
   }
 
   // The edge index to visit next; `node` is materialized, non-terminal, with

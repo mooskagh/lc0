@@ -51,11 +51,17 @@ namespace {
 struct PuctDag : PuctPolicy<PuctDag> {
   static constexpr std::string_view kName = "puct-dag";
 
-  // Sent to the parent during backprop: the node's current mean and bounds.
+  // Sent to the parent during backprop: the node's current mean (or exact
+  // proven value) and bounds.
   static BackupValue MakeCurrentBackup(const Node<PuctDag>& node) {
     const ValueStats& stats = node.stats;
-    return {VisitValue{.q = stats.Q(), .d = stats.D(), .m = stats.M()}.Parent(),
-            stats.bounds.Parent()};
+    const VisitValue value =
+        stats.bounds.Proven()
+            ? ProvenValue(stats.bounds)
+            : VisitValue{.q = stats.Q(), .d = stats.D(), .m = stats.M()};
+    return {.value = value.Parent(),
+            .bounds = stats.bounds.Parent(),
+            .child_visits = stats.visits};
   }
 
   static BackupValue BackupLeaf(Node<PuctDag>& node,
@@ -65,25 +71,64 @@ struct PuctDag : PuctPolicy<PuctDag> {
   }
 
   // Folds `backup` into the node and the edge the visit took, and returns the
-  // node's current value and bounds. The node's mean swaps the edge's old
-  // contribution (n visits at its cached value) for the new one (n + 1 visits
-  // at the child's value).
+  // node's current value and bounds. Normally, the node's mean swaps the edge's
+  // old contribution (n visits at its cached value) for the new one (n + 1
+  // visits at the child's value). Path-dependent backups (in-search 2-fold
+  // repetitions, stale evicted leaves) and freshly re-materialized children
+  // with fewer visits than the edge average in a single visit instead so they
+  // cannot poison shared parent statistics.
   static BackupValue BackupThroughEdge(Node<PuctDag>& node,
                                        TriedEdge<PuctDag>& edge,
                                        const BackupValue& backup) {
     ValueStats& stats = node.stats;
     ValueStats& edge_stats = edge.stats;
     const VisitValue& value = backup.value;
-    const float n = static_cast<float>(edge_stats.visits++);
-    const float total = static_cast<float>(++stats.visits);
-    stats.q += ((n + 1.0f) * value.q - n * edge_stats.q - stats.q) / total;
-    stats.d += ((n + 1.0f) * value.d - n * edge_stats.d - stats.d) / total;
-    stats.m += ((n + 1.0f) * value.m - n * edge_stats.m - stats.m) / total;
-    // Against float drift.
-    stats.q = std::clamp(stats.q, -1.0f, 1.0f);
-    stats.d = std::clamp(stats.d, 0.0f, 1.0f);
-    edge_stats.q = value.q;
-    edge_stats.d = value.d;
+    const bool average_only =
+        backup.path_dependent ||
+        (backup.child_visits > 0 && backup.child_visits <= edge_stats.visits &&
+         !backup.bounds.Proven());
+    if (average_only) {
+      if (stats.bounds.Proven()) {
+        ++stats.visits;
+        stats.SetExact(ProvenValue(stats.bounds));
+        if (edge_stats.bounds.Proven()) {
+          ++edge_stats.visits;
+          edge_stats.SetExact(ProvenValue(edge_stats.bounds));
+        } else {
+          edge_stats.Add(value);
+        }
+        return MakeCurrentBackup(node);
+      }
+      stats.Add(value);
+      edge_stats.Add(value);
+      UpdateEdgeBounds(node, edge, backup.bounds);
+      if (edge_stats.bounds.Proven()) {
+        edge_stats.SetExact(ProvenValue(edge_stats.bounds));
+      }
+      if (stats.bounds.Proven()) {
+        stats.SetExact(ProvenValue(stats.bounds));
+        return MakeCurrentBackup(node);
+      }
+      if (backup.path_dependent) {
+        return {.value = value.Parent(),
+                .bounds = stats.bounds.Parent(),
+                .path_dependent = true};
+      }
+      return MakeCurrentBackup(node);
+    }
+
+    const double n = static_cast<double>(edge_stats.visits++);
+    const double total = static_cast<double>(++stats.visits);
+    stats.q += ((n + 1.0) * value.q - n * edge_stats.q - stats.q) / total;
+    stats.d += ((n + 1.0) * value.d - n * edge_stats.d - stats.d) / total;
+    stats.m += static_cast<float>(
+        ((n + 1.0) * value.m - n * edge_stats.m - stats.m) / total);
+    // Against floating-point drift.
+    stats.q = std::clamp(stats.q, -1.0, 1.0);
+    stats.d = std::clamp(stats.d, 0.0, 1.0);
+    stats.m = std::max(0.0f, stats.m);
+    edge_stats.q = static_cast<double>(value.q);
+    edge_stats.d = static_cast<double>(value.d);
     edge_stats.m = value.m;
     UpdateEdgeBounds(node, edge, backup.bounds);
     if (edge_stats.bounds.Proven()) {
@@ -95,11 +140,12 @@ struct PuctDag : PuctPolicy<PuctDag> {
     return MakeCurrentBackup(node);
   }
 };
-static_assert(sizeof(TriedEdge<PuctDag>) <= 24);
-static_assert(sizeof(Node<PuctDag>) == 64);
+static_assert(sizeof(TriedEdge<PuctDag>) <= 40);
+static_assert(sizeof(Node<PuctDag>) == 80);
 
 }  // namespace
 
-REGISTER_LC5_POLICY(PuctDag, 90)
+// The default policy.
+REGISTER_LC5_POLICY(PuctDag, 100)
 
 }  // namespace lczero::lc5

@@ -107,7 +107,7 @@ std::unique_ptr<SearchAlgorithm> MakeConfiguredEngine(
 VisitOrigin StartOrigin() {
   PositionHistory history;
   history.Reset(Position::FromFen(ChessBoard::kStartposFen));
-  return {.key = MakeNodeKey(history, 7), .history = std::move(history)};
+  return {.key = MakeNodeKey(history, 0), .history = std::move(history)};
 }
 
 Visit MakeVisit(const VisitOrigin& origin) {
@@ -120,7 +120,7 @@ Visit MakeVisit(const VisitOrigin& origin) {
 TEST(Lc5PuctTest, OptionDefaultsMatchParams) {
   OptionsParser parser;
   PopulatePolicyOptions(&parser);
-  EXPECT_EQ(PolicyName(parser.GetOptionsDict()), "puct");
+  EXPECT_EQ(PolicyName(parser.GetOptionsDict()), "puct-dag");
   const auto params = PuctParams::FromOptions(parser.GetOptionsDict(), kMlh);
   const PuctParams defaults;
   EXPECT_EQ(params.cpuct, defaults.cpuct);
@@ -564,7 +564,7 @@ TEST(Lc5PuctTest, DagForwardsSharedChildMeanToParent) {
   const Move move_a = M(kFileA, kFileA);
   VisitOrigin child = root;
   child.history.Append(move_a);
-  child.key = MakeNodeKey(child.history, 7);
+  child.key = MakeNodeKey(child.history, 0);
   const Move reply = child.history.Last().GetBoard().GenerateLegalMoves()[0];
   Metrics metrics;
 
@@ -601,7 +601,7 @@ TEST(Lc5PuctTest, BothPoliciesProveWinFromCheckmateChild) {
   const Move move_b = M(kFileB, kFileB);
   VisitOrigin child = root;
   child.history.Append(move_a);
-  child.key = MakeNodeKey(child.history, 7);
+  child.key = MakeNodeKey(child.history, 0);
   Metrics metrics;
 
   for (const std::string_view name : {"puct", "puct-dag"}) {
@@ -642,20 +642,20 @@ TEST(Lc5PuctTest, ReselectParentKeepsGoodEdgeOrSwitchesIntoTwoFold) {
     auto engine = MakeConfiguredEngine("puct");
     Metrics metrics;
     PositionHistory h = root.history;
-    EXPECT_TRUE(engine->InsertNode(MakeNodeKey(h, 7),
+    EXPECT_TRUE(engine->InsertNode(MakeNodeKey(h, 0),
                                    {.moves = {w_nf3}, .priors = {1.0f}}));
     h.Append(w_nf3);
-    EXPECT_TRUE(engine->InsertNode(MakeNodeKey(h, 7),
+    EXPECT_TRUE(engine->InsertNode(MakeNodeKey(h, 0),
                                    {.moves = {b_nf6}, .priors = {1.0f}}));
     h.Append(b_nf6);
-    EXPECT_TRUE(engine->InsertNode(MakeNodeKey(h, 7),
+    EXPECT_TRUE(engine->InsertNode(MakeNodeKey(h, 0),
                                    {.moves = {w_ng1}, .priors = {1.0f}}));
     h.Append(w_ng1);
     EXPECT_TRUE(engine->InsertNode(
-        MakeNodeKey(h, 7),
+        MakeNodeKey(h, 0),
         {.moves = {move_alt, move_rep}, .priors = {0.8f, 0.2f}}));
     h.Append(move_alt);
-    const NodeKey alt_key = MakeNodeKey(h, 7);
+    const NodeKey alt_key = MakeNodeKey(h, 0);
     const Move alt_reply = h.Last().GetBoard().GenerateLegalMoves()[0];
 
     // Both owner and waiter pick move_alt (0.8, then 0.8 / 2 = 0.4 > 0.2).
@@ -810,13 +810,13 @@ TEST(Lc5PuctTest, AdjustForTerminalRemovesPreProofDilution) {
   const Move move_b = M(kFileB, kFileB);
   VisitOrigin mid = root;
   mid.history.Append(move_a);
-  mid.key = MakeNodeKey(mid.history, 7);
+  mid.key = MakeNodeKey(mid.history, 0);
   const auto mid_legal = mid.history.Last().GetBoard().GenerateLegalMoves();
   const Move mid_m0 = mid_legal[0];
   const Move mid_m1 = mid_legal[1];
   VisitOrigin mate_leaf = mid;
   mate_leaf.history.Append(mid_m1);
-  mate_leaf.key = MakeNodeKey(mate_leaf.history, 7);
+  mate_leaf.key = MakeNodeKey(mate_leaf.history, 0);
   Metrics metrics;
 
   for (const std::string_view name : {"puct", "puct-dag"}) {
@@ -876,6 +876,146 @@ TEST(Lc5PuctTest, AdjustForTerminalRemovesPreProofDilution) {
     ASSERT_TRUE(root_info.score);
     EXPECT_EQ(*root_info.score, CentipawnsFromQ(-2.0f / 3.0f));
   }
+}
+
+TEST(Lc5PuctTest, PuctDagTwoFoldRepetitionDoesNotPoisonSharedParent) {
+  // 1. Nf3 Nf6 2. Ng1 reaches `parent` (ply 3), where `move_rep` (Ng8) repeats
+  // startpos. Build up 20 visits on `parent`'s `move_rep` edge from a
+  // non-repeating origin (so it has Q = +0.8), then hit a path-dependent
+  // 2-fold repetition through `parent -> move_rep` from startpos. PuctDag must
+  // average the single repetition visit rather than wiping all 20 prior visits
+  // to 0.0.
+  const Move w_nf3 = Move::White({kFileG, kRank1}, {kFileF, kRank3});
+  const Move b_nf6 = Move::White({kFileG, kRank1}, {kFileF, kRank3});
+  const Move w_ng1 = Move::White({kFileF, kRank3}, {kFileG, kRank1});
+  const Move move_rep = Move::White({kFileF, kRank3}, {kFileG, kRank1});
+
+  OptionsParser parser;
+  Settings::Populate(&parser);
+  PopulatePolicyOptions(&parser);
+  parser.SetUciOption("CPuct", "1");
+  parser.SetUciOption("CPuctBase", "100");
+  parser.SetUciOption("CPuctFactor", "0");
+  parser.SetUciOption("FpuStrategy", "absolute");
+  parser.SetUciOption("FpuValue", "0");
+  parser.SetUciOption("MovesLeft", "false");
+  parser.SetUciOption("StickyEndgames", "true");
+  parser.SetUciOption("HistoryKeyLength", "0");
+  auto engine = MakeSearchAlgorithm("puct-dag");
+  engine->Configure(parser.GetOptionsDict(), kMlh);
+
+  Metrics metrics;
+  PositionHistory h;
+  h.Reset(Position::FromFen(ChessBoard::kStartposFen));
+  const VisitOrigin root{.key = MakeNodeKey(h, 0), .history = h};
+  ASSERT_TRUE(engine->InsertNode(MakeNodeKey(h, 0),
+                                 {.moves = {w_nf3}, .priors = {1.0f}}));
+  h.Append(w_nf3);
+  ASSERT_TRUE(engine->InsertNode(MakeNodeKey(h, 0),
+                                 {.moves = {b_nf6}, .priors = {1.0f}}));
+  h.Append(b_nf6);
+  ASSERT_TRUE(engine->InsertNode(MakeNodeKey(h, 0),
+                                 {.moves = {w_ng1}, .priors = {1.0f}}));
+  h.Append(w_ng1);
+  const VisitOrigin parent_origin{.key = MakeNodeKey(h, 0), .history = h};
+  ASSERT_TRUE(engine->InsertNode(parent_origin.key,
+                                 {.leaf = {.q = 0.8f},
+                                  .moves = {move_rep},
+                                  .priors = {1.0f}}));
+
+  // Build 20 non-repeating visits from `parent_origin` (starting a fresh
+  // history at `parent_origin` so `move_rep` is not a 2-fold repetition).
+  PositionHistory non_rep_history;
+  non_rep_history.Reset(parent_origin.history.Last());
+  const VisitOrigin non_rep_origin{.key = MakeNodeKey(non_rep_history, 0),
+                                   .history = non_rep_history};
+  ASSERT_EQ(non_rep_origin.key, parent_origin.key);
+  for (int i = 0; i < 20; ++i) {
+    Visit v = MakeVisit(non_rep_origin);
+    ASSERT_EQ(engine->RunVisit(v, metrics, false),
+              SearchAlgorithm::RunResult::kNeedsMaterialization);
+    engine->BackupVisit(v, {.q = -0.8f}, metrics, TerminalKind::kNonTerminal);
+  }
+
+  // Now a single visit from `root` triggers a path-dependent 2-fold repetition
+  // at `parent_origin -> move_rep`.
+  Visit rep_visit = MakeVisit(root);
+  ASSERT_EQ(engine->RunVisit(rep_visit, metrics, false),
+            SearchAlgorithm::RunResult::kCompleted);
+  EXPECT_EQ(metrics.two_fold_visits.load(), 1u);
+
+  // `parent_origin`'s edge should be ~(20 * 0.8 + 0.0) / 21 = 0.7619, NOT 0.0!
+  ThinkingInfo info;
+  engine->FillThinkingInfo(parent_origin, info);
+  ASSERT_TRUE(info.score);
+  EXPECT_EQ(*info.score, CentipawnsFromQ(16.0f / 21.0f));
+}
+
+TEST(Lc5PuctTest, PuctDagDoublePrecisionPreventsCancellationDrift) {
+  const VisitOrigin root = StartOrigin();
+  const Move move_a = M(kFileA, kFileA);
+  auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/true);
+  ASSERT_TRUE(engine->InsertNode(
+      root.key, {.leaf = {.q = 0.0f}, .moves = {move_a}, .priors = {1.0f}}));
+  Metrics metrics;
+  // 20,000 updates oscillating between +0.5 and +0.5001 on the same edge.
+  for (int i = 0; i < 20000; ++i) {
+    Visit v = MakeVisit(root);
+    ASSERT_EQ(engine->RunVisit(v, metrics, false),
+              SearchAlgorithm::RunResult::kNeedsMaterialization);
+    const float child_q = (i % 2 == 0) ? -0.5f : -0.5001f;
+    engine->BackupVisit(v, {.q = child_q}, metrics, TerminalKind::kNonTerminal);
+  }
+  ThinkingInfo info;
+  engine->FillThinkingInfo(root, info);
+  ASSERT_TRUE(info.score);
+  EXPECT_EQ(*info.score, CentipawnsFromQ(0.5001f));
+}
+
+TEST(Lc5PuctTest, PuctDagEvictionReMaterializationDoesNotWipeEdge) {
+  const VisitOrigin root = StartOrigin();
+  const Move move_a = M(kFileA, kFileA);
+  VisitOrigin child = root;
+  child.history.Append(move_a);
+  child.key = MakeNodeKey(child.history, 0);
+  const Move reply = child.history.Last().GetBoard().GenerateLegalMoves()[0];
+  Metrics metrics;
+
+  auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/true);
+  ASSERT_TRUE(engine->InsertNode(
+      root.key, {.leaf = {.q = 0.0f}, .moves = {move_a}, .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(
+      child.key, {.leaf = {.q = -0.8f}, .moves = {reply}, .priors = {1.0f}}));
+
+  // Build 10 visits through root -> child at child_q = -0.8 (+0.8 for root).
+  for (int i = 0; i < 10; ++i) {
+    Visit v = MakeVisit(root);
+    ASSERT_EQ(engine->RunVisit(v, metrics, false),
+              SearchAlgorithm::RunResult::kNeedsMaterialization);
+    ASSERT_EQ(v.path.size(), 2u);
+    engine->BackupVisit(v, {.q = 0.8f}, metrics, TerminalKind::kNonTerminal);
+  }
+  // Evict `child` (keeping `root`), then re-materialize `child` with a bad
+  // 1-visit eval (q = +0.6, which is -0.6 for root).
+  ASSERT_EQ(engine->Evict(nullptr, 10, root.key, nullptr), 1u);
+  ASSERT_FALSE(engine->ContainsNode(child.key));
+  ASSERT_TRUE(engine->InsertNode(
+      child.key, {.leaf = {.q = 0.6f}, .moves = {reply}, .priors = {1.0f}}));
+
+  // A visit traverses root -> re-materialized child -> grandchild (q = -0.6).
+  // Because child has fewer visits (2) than root's edge (10), PuctDag must
+  // average this visit rather than wiping all 10 prior visits to -0.6.
+  Visit v = MakeVisit(root);
+  ASSERT_EQ(engine->RunVisit(v, metrics, false),
+            SearchAlgorithm::RunResult::kNeedsMaterialization);
+  ASSERT_EQ(v.path.size(), 2u);
+  engine->BackupVisit(v, {.q = -0.6f}, metrics, TerminalKind::kNonTerminal);
+
+  ThinkingInfo info;
+  engine->FillThinkingInfo(root, info);
+  ASSERT_TRUE(info.score);
+  // (10 * 0.8 + (-0.6)) / 11 = 7.4 / 11 ≈ 0.6727 (not -0.6!).
+  EXPECT_EQ(*info.score, CentipawnsFromQ(7.4f / 11.0f));
 }
 
 }  // namespace
