@@ -102,6 +102,7 @@ SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
                     root_.history.Last().GetGamePly(),
                     algorithm_->GetGraphSize() == 0, start_time_, saved_ms),
       may_stop_early_(!go_params.infinite && !go_params.ponder),
+      is_smart_pruning_enabled_(time_management.smart_pruning_factor > 0.0f),
       visit_pool_(settings_.max_active_visits),
       limiter_(MakeLimiterConfig(settings_, go_params, *algorithm_, root_.key),
                metrics_),
@@ -197,7 +198,20 @@ void SearchSession::RunControllerWorkerBlocking() {
       limiter_.CapNodeLimit(1);
     }
     if (!IsStopping() && ShouldStop(now)) limiter_.Stop();
-    if (!IsStopping()) MaybeOutputInfo(now, next_info);
+    if (!IsStopping()) {
+      const uint64_t completed = metrics_.visits_completed.load();
+      std::optional<uint64_t> remaining =
+          time_manager_.EstimateRemainingVisits(completed, now);
+      if (is_smart_pruning_enabled_ &&
+          limiter_.node_limit() < std::numeric_limits<uint64_t>::max()) {
+        const uint64_t nodes_left = limiter_.node_limit() > completed
+                                        ? limiter_.node_limit() - completed
+                                        : 0;
+        remaining = remaining ? std::min(*remaining, nodes_left) : nodes_left;
+      }
+      algorithm_->SetRemainingPlayouts(remaining);
+      MaybeOutputInfo(now, next_info);
+    }
     if (IsStopping() && !responded) {
       RespondBestMove();
       responded = true;

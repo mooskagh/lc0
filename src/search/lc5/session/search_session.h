@@ -103,6 +103,7 @@ class SearchSession {
   // Not in infinite or ponder searches: a decided root or smart pruning may
   // stop the search before its limits.
   const bool may_stop_early_;
+  const bool is_smart_pruning_enabled_;
 
   // Lifecycle and the controller's wakeups.
   std::atomic<bool> started_{false};
