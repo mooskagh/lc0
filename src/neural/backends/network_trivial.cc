@@ -47,6 +47,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <thread>
 
 #include "chess/board.h"
@@ -807,15 +808,17 @@ class TrivialBackend : public Backend {
 
   float immediate_fraction() const { return immediate_fraction_; }
 
-  std::chrono::nanoseconds ComputeBatchDelay(size_t batch_size) const {
-    if (batch_size == 0) return std::chrono::nanoseconds::zero();
+  void SleepForBatchDelay(size_t batch_size) const {
+    if (batch_size == 0) return;
     const double delay_ms = std::max(
         static_cast<double>(min_delay_ms_),
         static_cast<double>(base_delay_ms_) +
             static_cast<double>(per_item_delay_ms_) * batch_size);
-    if (delay_ms <= 0.0) return std::chrono::nanoseconds::zero();
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+    if (delay_ms <= 0.0) return;
+    const auto delay = std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::duration<double, std::milli>(delay_ms));
+    std::lock_guard<std::mutex> lock(compute_delay_mutex_);
+    std::this_thread::sleep_for(delay);
   }
 
   void Evaluate(const EvalPosition& pos, EvalResultPtr result) const {
@@ -846,6 +849,9 @@ class TrivialBackend : public Backend {
   float min_delay_ms_ = 0.0f;
   float base_delay_ms_ = 0.0f;
   float per_item_delay_ms_ = 0.0f;
+  // Serialize simulated GPU compute sleeps so multi-threaded callers share one
+  // simulated GPU regardless of Threads / EvalThreads.
+  mutable std::mutex compute_delay_mutex_;
 };
 
 TrivialComputation::TrivialComputation(const TrivialBackend* backend)
@@ -876,10 +882,7 @@ BackendComputation::AddInputResult TrivialComputation::AddInput(
 }
 
 void TrivialComputation::ComputeBlocking() {
-  const auto delay = backend_->ComputeBatchDelay(batch_size_);
-  if (delay > std::chrono::nanoseconds::zero()) {
-    std::this_thread::sleep_for(delay);
-  }
+  backend_->SleepForBatchDelay(batch_size_);
 }
 
 class TrivialBackendFactory : public BackendFactory {
