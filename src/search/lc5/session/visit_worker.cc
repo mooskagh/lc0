@@ -191,15 +191,16 @@ void VisitWorker::RunBlocking() {
       ready_visits_.pop_front();
       AdvanceVisit(queued);
     }
-    if (!stopping) AdmitNewRootVisits();  // Refill with new root visits.
-    SendJobs();  // Dispatch queued store loads and NN evals as AsyncJobs.
     // Process local wakeups (e.g. from terminal or cached leaves published
-    // during AdvanceVisit) before waking peers, so the owner backs up first.
+    // during AdvanceVisit) before admitting new visits or waking peers, so
+    // released slots are immediately refillable and the owner backs up first.
     if (!local_wakeups_.empty()) {
       std::vector<VisitWakeup> local;
       local.swap(local_wakeups_);
       for (const auto& wakeup : local) HandleWakeup(wakeup);
     }
+    if (!IsStopping()) AdmitNewRootVisits();  // Refill with new root visits.
+    SendJobs();  // Dispatch queued store loads and NN evals as AsyncJobs.
     for (size_t i = 0; i < context_.visit_worker_inboxes.size(); ++i) {
       SendVisitWakeups(i, outgoing_wakeups_[i]);  // Wake peers' waiting visits.
     }

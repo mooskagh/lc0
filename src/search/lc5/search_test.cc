@@ -2496,6 +2496,61 @@ TEST(Lc5SearchTest, WaitersUnwindToRootWhenMultiPlyBranchIsRefuted) {
   }
 }
 
+TEST(Lc5SearchTest, SingleActiveVisitWithCachedEvaluationsDoesNotHang) {
+  class AllCachedBackend final : public Backend {
+   public:
+    BackendAttributes GetAttributes() const override {
+      return {.has_mlh = true,
+              .has_wdl = true,
+              .runs_on_cpu = true,
+              .suggested_num_search_threads = 1,
+              .recommended_batch_size = 1,
+              .maximum_batch_size = 1};
+    }
+
+    std::optional<EvalResult> GetCachedEvaluation(
+        const EvalPosition& pos) override {
+      EvalResult result{.q = 0.0f, .d = 0.5f, .m = 3.0f, .p = {}};
+      result.p.assign(pos.legal_moves.size(),
+                      1.0f / static_cast<float>(pos.legal_moves.size()));
+      return result;
+    }
+
+    std::unique_ptr<BackendComputation> CreateComputation() override {
+      return std::make_unique<DummyComputation>();
+    }
+
+   private:
+    class DummyComputation final : public BackendComputation {
+     public:
+      size_t UsedBatchSize() const override { return 0; }
+      AddInputResult AddInput(const EvalPosition&, EvalResultPtr) override {
+        return FETCHED_IMMEDIATELY;
+      }
+      void ComputeBlocking() override {}
+    };
+  };
+
+  for (const int threads : {1, 2}) {
+    SCOPED_TRACE(threads);
+    auto engine = MakeTestEngine();
+    AllCachedBackend backend;
+    RecordingResponder responder;
+    const auto root = Origin();
+    auto settings = TestSettings(threads, /*capacity=*/1);
+    settings.minibatch_size = 1;
+    settings.max_active_visits = 1;
+    SearchSession session(engine.get(), &backend, &responder, settings,
+                          TestTimeManagement(), root, GoParams{.nodes = 200},
+                          std::chrono::steady_clock::now(), 0, nullptr);
+    session.Start();
+    session.Wait();
+    ExpectIdleFinalOutput(responder, 200);
+    EXPECT_EQ(CommentMetric(responder.thinking.back(), "cache"), 200u);
+    ExpectNoLeakedReservations(*engine);
+  }
+}
+
 }  // namespace
 }  // namespace lczero::lc5
 
