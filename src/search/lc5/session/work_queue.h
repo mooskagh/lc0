@@ -57,7 +57,7 @@ class WorkQueue {
   bool Pop(T* value) {
     absl::MutexLock lock(mutex_);
     mutex_.Await(absl::Condition(this, &WorkQueue::ReadyLocked));
-    return TakeFrontLocked(value);
+    return TakeFrontLocked(value, [](const T&) { return true; });
   }
   template <typename Accept>
   bool TryPopIf(T* value, Accept&& accept) {
@@ -93,9 +93,6 @@ class WorkQueue {
  private:
   bool ReadyLocked() const ABSL_SHARED_LOCKS_REQUIRED(mutex_) {
     return closed_ || !queue_.empty();
-  }
-  bool TakeFrontLocked(T* value) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
-    return TakeFrontLocked(value, [](const T&) { return true; });
   }
   template <typename Accept>
   bool TakeFrontLocked(T* value, Accept&& accept)

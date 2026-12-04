@@ -403,15 +403,6 @@ void VisitWorker::CancelMaterialization(NodeKey key) {
   for (const auto& waiter : waiters.waiters) wake(waiter);
 }
 
-void VisitWorker::CancelQueuedMaterializations() {
-  for (auto* materializations : {&queued_loads_, &queued_evals_}) {
-    for (const auto& materialization : *materializations) {
-      CancelMaterialization(materialization.key);
-    }
-    materializations->clear();
-  }
-}
-
 void VisitWorker::MaybeRequestEviction() {
   // Wakes the eviction worker once the graph outgrows its limit.
   if (context_.eviction_worker && context_.settings.graph_node_limit > 0 &&
@@ -480,7 +471,14 @@ void VisitWorker::SendJobs() {
       context_.eval_workers.PushJob(std::move(job));
     }
   }
-  if (IsStopping()) CancelQueuedMaterializations();
+  if (!IsStopping()) return;
+  // Cancel queued materializations that will not be sent.
+  for (auto* materializations : {&queued_loads_, &queued_evals_}) {
+    for (const auto& materialization : *materializations) {
+      CancelMaterialization(materialization.key);
+    }
+    materializations->clear();
+  }
 }
 
 void VisitWorker::FinishJob(std::unique_ptr<AsyncJob> job) {

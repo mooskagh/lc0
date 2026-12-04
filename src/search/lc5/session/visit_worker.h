@@ -144,7 +144,6 @@ class VisitWorker {
   // materialization still open, if the record was rejected.
   bool TryRestoreMaterialization(NodeKey key, absl::Span<const uint8_t> record);
   void CancelMaterialization(NodeKey key);
-  void CancelQueuedMaterializations();
   void MaybeRequestEviction();
 
   // AsyncJobs. A store thread or an evaluator runs a job and returns it to
