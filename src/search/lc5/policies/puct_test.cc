@@ -83,7 +83,8 @@ PuctParams TestParams() {
           .cpuct_base = 100.0f,
           .cpuct_factor = 0.0f,
           .fpu_strategy = FpuStrategy::kAbsolute,
-          .fpu_value = 0.0f};
+          .fpu_value = 0.0f,
+          .sticky_endgames = false};
 }
 
 std::unique_ptr<SearchAlgorithm> MakeConfiguredEngine(
@@ -136,7 +137,7 @@ TEST(Lc5PuctTest, OptionDefaultsMatchParams) {
   EXPECT_EQ(params.moves_left.scaled_factor, defaults.moves_left.scaled_factor);
   EXPECT_EQ(params.moves_left.quadratic_factor,
             defaults.moves_left.quadratic_factor);
-  EXPECT_FALSE(params.sticky_endgames);
+  EXPECT_TRUE(params.sticky_endgames);
 }
 
 TEST(Lc5PuctTest, OptionsReachParams) {
@@ -190,16 +191,31 @@ TEST(Lc5PuctTest, InFlightEdgeLosesUrgency) {
   EXPECT_EQ(TestPolicy::PickEdgeToVisit(node, TestParams()), 1u);
 }
 
-TEST(Lc5PuctTest, InFlightCountsInTotals) {
+TEST(Lc5PuctTest, InFlightExcludedFromTotalsAndFpu) {
   Tried tried = MakeTried(1, 0.25f);
   tried.in_flight = 3;
   const Node node{.stats = {.visits = 2},
                   .edges = {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.3f)},
                   .tried = {tried}};
-  // Started totals: sqrt(N) = 2, edge A scores 0.25 + 0.5 * 2 / 5 = 0.45 and
-  // edge B 0.3 * 2 = 0.6. (Counting only completed visits, sqrt(N) = 1 would
-  // pick A: 0.35 against 0.3.)
-  EXPECT_EQ(TestPolicy::PickEdgeToVisit(node, TestParams()), 1u);
+  // Completed totals only: sqrt(N) = sqrt(1) = 1, so edge A scores
+  // 0.25 + 0.5 * 1 / 5 = 0.35 and edge B scores 0.3 * 1 = 0.30 -> picks A.
+  EXPECT_EQ(TestPolicy::PickEdgeToVisit(node, TestParams()), 0u);
+
+  // In-flight-only edges (0 completed visits) must not depress FPU
+  // visited_policy under FpuStrategy::kReduction.
+  auto reduction = TestParams();
+  reduction.fpu_strategy = FpuStrategy::kReduction;
+  reduction.fpu_value = 0.5f;
+  const Node unvisited_in_flight{
+      .stats = {.visits = 1, .q = 0.0f},
+      .edges = {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.4f),
+                MakeEdge(kFileC, 0.1f)},
+      .tried = {Tried{.in_flight = 1}, MakeTried(1, -0.05f)}};
+  // Only edge B (prior 0.4) has completed visits; A is in-flight only so
+  // visited_policy = 0.4 (fpu = -0.5 * sqrt(0.4) = -0.316).
+  // Edge A scores fpu + 0.5 / 2 = -0.066, edge B scores -0.05 + 0.4 / 2 = 0.15,
+  // edge C scores fpu + 0.1 = -0.216.
+  EXPECT_EQ(TestPolicy::PickEdgeToVisit(unvisited_in_flight, reduction), 1u);
 }
 
 TEST(Lc5PuctTest, MovesLeftPrefersShorterWinsAndLongerLosses) {
@@ -539,8 +555,8 @@ TEST(Lc5PuctTest, PuctAveragesWhileDagReplacesEdgeValue) {
     return std::pair(selected, info.score.value_or(0));
   };
 
-  EXPECT_EQ(run("puct"), std::pair(move_a, CentipawnsFromQ(0.68f)));
-  EXPECT_EQ(run("puct-dag"), std::pair(move_b, CentipawnsFromQ(0.32f)));
+  EXPECT_EQ(run("puct"), std::pair(move_a, CentipawnsFromQ(0.65f)));
+  EXPECT_EQ(run("puct-dag"), std::pair(move_b, CentipawnsFromQ(0.2f)));
 }
 
 TEST(Lc5PuctTest, DagForwardsSharedChildMeanToParent) {
@@ -574,9 +590,9 @@ TEST(Lc5PuctTest, DagForwardsSharedChildMeanToParent) {
   };
 
   // "puct" forwards only the 0.0 grandchild sample; "puct-dag" forwards child's
-  // current mean (-0.4 -> +0.4 at root, so root mean is +0.2).
+  // current mean (-0.4 -> +0.4 on root's best edge).
   EXPECT_EQ(run("puct"), 0);
-  EXPECT_EQ(run("puct-dag"), CentipawnsFromQ(0.2f));
+  EXPECT_EQ(run("puct-dag"), CentipawnsFromQ(0.4f));
 }
 
 TEST(Lc5PuctTest, BothPoliciesProveWinFromCheckmateChild) {
@@ -692,6 +708,240 @@ TEST(Lc5PuctTest, ReuseHistoryStaleAgeCutoff) {
   // Surprise move (0 -> 100): cutoff = 1 immediately.
   reuse.Advance(1000, 0);
   EXPECT_EQ(reuse.StaleAgeCutoff(/*current_root_visits=*/100, 0.9999f), 1u);
+}
+
+TEST(Lc5PuctTest, ProvenLossGetsZeroExplorationBonus) {
+  auto params = TestParams();
+  params.cpuct = 10.0f;
+  params.sticky_endgames = true;
+  // Edge A has huge prior (0.99) but is a proven loss; edge B has tiny prior
+  // (0.01) and Q = -0.5. Without zeroing U on proven losses, A's exploration
+  // bonus (+7.0) would overwhelm its -1 utility and waste visits.
+  Node node = MakeBoundedNode(2, {kLoss, GameResultBounds{}});
+  node.edges[0].prior = 0.99f;
+  node.edges[1].prior = 0.01f;
+  node.tried[0].stats.q = -1.0f;
+  node.tried[1].stats.q = -0.5f;
+  EXPECT_EQ(TestPolicy::PickEdgeToVisit(node, params), 1u);
+}
+
+TEST(Lc5PuctTest, GetTopEdgeVisitsIgnoresProvenLossForSmartPruning) {
+  auto params = TestParams();
+  params.sticky_endgames = true;
+  Node node = MakeBoundedNode(
+      3, {WithPlies(kLoss, 2), GameResultBounds{}, GameResultBounds{}});
+  node.tried[0].stats.visits = 100;
+  node.tried[1].stats.visits = 10;
+  node.tried[2].stats.visits = 8;
+  EXPECT_EQ(TestPolicy::GetTopEdgeVisits(node, params),
+            (std::pair<uint64_t, uint64_t>{10u, 8u}));
+
+  // Without sticky_endgames, raw visit counts are used.
+  params.sticky_endgames = false;
+  EXPECT_EQ(TestPolicy::GetTopEdgeVisits(node, params),
+            (std::pair<uint64_t, uint64_t>{100u, 10u}));
+}
+
+TEST(Lc5PuctTest, RootSmartPruningSkipsEdgesThatCannotCatchBestMove) {
+  auto params = TestParams();
+  params.cpuct = 2.0f;
+  // Edge A is current best with 20 visits (Q = 0.0). Edge B has 10 visits
+  // (higher PUCT due to fewer visits) and edge C has 2 visits.
+  Node node{.stats = {.visits = 33},
+            .edges = {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.4f),
+                      MakeEdge(kFileC, 0.1f)},
+            .tried = {MakeTried(20, 0.0f), MakeTried(10, 0.0f),
+                      MakeTried(2, 0.0f)}};
+  // Unlimited playouts: edge B has higher PUCT score than A.
+  EXPECT_EQ(TestPolicy::PickEdgeToVisit(node, params), 1u);
+  // With 10 remaining playouts: B (gap 10) can still catch A, C (gap 18) not.
+  EXPECT_EQ(TestPolicy::PickEdgeToVisit(node, params, /*remaining_playouts=*/10),
+            1u);
+  // With 9 remaining playouts: neither B (gap 10) nor C (gap 18) can catch A.
+  EXPECT_EQ(TestPolicy::PickEdgeToVisit(node, params, /*remaining_playouts=*/9),
+            0u);
+
+  // When a lower-visit edge has strictly higher utility (overtaking A),
+  // per-edge root smart pruning must NOT prune the overtaking move.
+  node.tried[1].stats.q = 0.5f;
+  EXPECT_EQ(TestPolicy::PickEdgeToVisit(node, params, /*remaining_playouts=*/9),
+            1u);
+
+  // Verify SearchAlgorithm::SetRemainingPlayouts wires through at root only.
+  const VisitOrigin root = StartOrigin();
+  const Move move_a = M(kFileA, kFileA);
+  const Move move_b = M(kFileB, kFileB);
+  auto engine = MakeConfiguredEngine("puct", /*sticky_endgames=*/true);
+  Metrics metrics;
+  ASSERT_TRUE(engine->InsertNode(
+      root.key, {.moves = {move_a, move_b}, .priors = {0.8f, 0.2f}}));
+  // Give move_a 5 visits at Q = 0.5 so it leads by 5 visits over untried move_b.
+  for (int i = 0; i < 5; ++i) {
+    Visit v = MakeVisit(root);
+    ASSERT_EQ(engine->RunVisit(v, metrics, false),
+              SearchAlgorithm::RunResult::kNeedsMaterialization);
+    ASSERT_EQ(v.path.front().move, move_a);
+    engine->BackupVisit(v, {.q = -0.5f}, metrics, TerminalKind::kNonTerminal);
+  }
+  // With remaining_playouts = 4, move_b (0 visits, gap 5) is pruned.
+  engine->SetRemainingPlayouts(4);
+  Visit pruned = MakeVisit(root);
+  ASSERT_EQ(engine->RunVisit(pruned, metrics, false),
+            SearchAlgorithm::RunResult::kNeedsMaterialization);
+  EXPECT_EQ(pruned.path.front().move, move_a);
+  engine->CancelVisit(pruned);
+  // Clearing remaining_playouts restores normal selection.
+  engine->SetRemainingPlayouts(std::nullopt);
+}
+
+TEST(Lc5PuctTest, FillThinkingInfoReportsBestChildValue) {
+  Node node{.stats = {.visits = 11, .q = 0.0f, .d = 0.0f},
+            .edges = {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.5f)},
+            .tried = {MakeTried(8, 0.5f), MakeTried(2, -0.5f)}};
+  node.tried[0].stats.d = 0.25f;
+  ThinkingInfo info;
+  TestPolicy::FillThinkingInfo(node, TestParams(), info);
+  ASSERT_TRUE(info.score);
+  EXPECT_EQ(*info.score, CentipawnsFromQ(0.5f));
+  ASSERT_TRUE(info.wdl);
+  const auto expected_wdl = WdlFromValue(0.5f, 0.25f);
+  EXPECT_EQ(info.wdl->w, expected_wdl.w);
+  EXPECT_EQ(info.wdl->d, expected_wdl.d);
+  EXPECT_EQ(info.wdl->l, expected_wdl.l);
+}
+
+TEST(Lc5PuctTest, AdjustForTerminalRemovesPreProofDilution) {
+  const VisitOrigin root = StartOrigin();
+  const Move move_a = M(kFileA, kFileA);
+  const Move move_b = M(kFileB, kFileB);
+  VisitOrigin mid = root;
+  mid.history.Append(move_a);
+  mid.key = MakeNodeKey(mid.history, 7);
+  const auto mid_legal = mid.history.Last().GetBoard().GenerateLegalMoves();
+  const Move mid_m0 = mid_legal[0];
+  const Move mid_m1 = mid_legal[1];
+  VisitOrigin mate_leaf = mid;
+  mate_leaf.history.Append(mid_m1);
+  mate_leaf.key = MakeNodeKey(mate_leaf.history, 7);
+  Metrics metrics;
+
+  for (const std::string_view name : {"puct", "puct-dag"}) {
+    SCOPED_TRACE(name);
+    auto engine = MakeConfiguredEngine(name, /*sticky_endgames=*/true);
+    // Root has two moves; move_a leads to `mid`, move_b is unexplored.
+    ASSERT_TRUE(engine->InsertNode(
+        root.key, {.leaf = {.q = 0.0f},
+                   .moves = {move_a, move_b},
+                   .priors = {0.9f, 0.1f}}));
+    // `mid` has mid_m0 (high prior, non-terminal) and mid_m1 (mate in 1).
+    ASSERT_TRUE(engine->InsertNode(
+        mid.key, {.leaf = {.q = 0.0f},
+                  .moves = {mid_m0, mid_m1},
+                  .priors = {0.8f, 0.2f}}));
+    ASSERT_TRUE(engine->InsertNode(
+        mate_leaf.key, {.terminal = TerminalKind::kCheckmate,
+                        .leaf = TerminalValue(TerminalKind::kCheckmate),
+                        .moves = {},
+                        .priors = {}}));
+
+    // Visit 1 goes root -> mid -> mid_m0 with a bad value for mid (-0.5 -> +0.5
+    // at root), diluting mid and root->mid before the mate is found.
+    Visit v1 = MakeVisit(root);
+    ASSERT_EQ(engine->RunVisit(v1, metrics, false),
+              SearchAlgorithm::RunResult::kNeedsMaterialization);
+    ASSERT_EQ(v1.path.size(), 2u);
+    ASSERT_EQ(v1.path[1].move, mid_m0);
+    engine->BackupVisit(v1, {.q = 0.5f}, metrics, TerminalKind::kNonTerminal);
+
+    // Visit 2 goes root -> mid -> mid_m1 -> mate_leaf (proves mid = +1 win,
+    // root->mid = -1 loss).
+    Visit v2 = MakeVisit(root);
+    ASSERT_EQ(engine->RunVisit(v2, metrics, false),
+              SearchAlgorithm::RunResult::kCompleted);
+    ASSERT_EQ(v2.path.size(), 2u);
+    ASSERT_EQ(v2.path[1].move, mid_m1);
+
+    // `mid` is now proven win (+1, mate in 1); its ThinkingInfo shows mate 1.
+    ThinkingInfo mid_info;
+    engine->FillThinkingInfo(mid, mid_info);
+    EXPECT_EQ(mid_info.mate, 1);
+
+    // `root->move_a` is now proven loss, so `root`'s best move is move_b
+    // (untried) and `GetNodeSummary` excludes proven-loss move_a's visits.
+    const NodeSummary root_summary = engine->GetNodeSummary(root.key);
+    EXPECT_FALSE(root_summary.decided);
+    EXPECT_EQ(root_summary.best_move, move_b);
+    EXPECT_EQ(root_summary.best_edge_visits, 0u);
+    EXPECT_EQ(root_summary.second_edge_visits, 0u);
+
+    // Because `root`'s pre-proof visit through move_a was adjusted from +0.5 to
+    // -1.0, root's own stats reflect exact loss on move_a: (0 + 2 * -1) / 3 =
+    // -2/3 (not diluted (0 + 0.5 - 1) / 3 = -1/6).
+    ThinkingInfo root_info;
+    engine->FillThinkingInfo(root, root_info);
+    ASSERT_TRUE(root_info.score);
+    EXPECT_EQ(*root_info.score, CentipawnsFromQ(-2.0f / 3.0f));
+  }
+}
+
+TEST(Lc5PuctTest, IsBestEdgeBeingOvertakenGuardsSmartPruning) {
+  auto params = TestParams();
+  params.sticky_endgames = true;
+  // Most-visited edge A (100 visits, Q = 0.2) has lower Q than B (50 visits,
+  // Q = 0.4) -> being overtaken!
+  Node node{.stats = {.visits = 151, .q = 0.25f},
+            .edges = {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.5f)},
+            .tried = {MakeTried(100, 0.2f), MakeTried(50, 0.4f)}};
+  EXPECT_TRUE(TestPolicy::IsBestEdgeBeingOvertaken(node, params));
+
+  // Most-visited edge A has higher Q -> not being overtaken.
+  node.tried[0].stats.q = 0.5f;
+  EXPECT_FALSE(TestPolicy::IsBestEdgeBeingOvertaken(node, params));
+
+  // Proven-loss edge is ignored even if it has more visits.
+  Node with_loss = MakeBoundedNode(
+      3, {WithPlies(kLoss, 2), GameResultBounds{}, GameResultBounds{}});
+  with_loss.tried[0].stats.visits = 100;
+  with_loss.tried[1].stats.visits = 20;
+  with_loss.tried[1].stats.q = 0.4f;
+  with_loss.tried[2].stats.visits = 10;
+  with_loss.tried[2].stats.q = 0.2f;
+  EXPECT_FALSE(TestPolicy::IsBestEdgeBeingOvertaken(with_loss, params));
+  with_loss.tried[2].stats.q = 0.6f;
+  EXPECT_TRUE(TestPolicy::IsBestEdgeBeingOvertaken(with_loss, params));
+
+  // Decided (proven) node is never considered being overtaken.
+  with_loss.stats.bounds = WithPlies(kWin, 3);
+  EXPECT_FALSE(TestPolicy::IsBestEdgeBeingOvertaken(with_loss, params));
+
+  // Moves-left utility: shorter win has higher Q + M even with equal Q.
+  params.moves_left.enabled = true;
+  Node ml_node{.stats = {.visits = 151, .q = 0.9f, .m = 20.0f},
+               .edges = {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.5f)},
+               .tried = {MakeTried(100, 0.9f, 31.0f),
+                         MakeTried(50, 0.9f, 11.0f)}};
+  EXPECT_TRUE(TestPolicy::IsBestEdgeBeingOvertaken(ml_node, params));
+
+  // Equal utility (e.g. two draws at Q == 0.0) must NOT trigger regardless of
+  // edge order.
+  params.moves_left.enabled = false;
+  Node tie_best_first{.stats = {.visits = 151, .q = 0.0f},
+                      .edges = {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.5f)},
+                      .tried = {MakeTried(100, 0.0f), MakeTried(50, 0.0f)}};
+  EXPECT_FALSE(TestPolicy::IsBestEdgeBeingOvertaken(tie_best_first, params));
+  Node tie_best_second{
+      .stats = {.visits = 151, .q = 0.0f},
+      .edges = {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.5f)},
+      .tried = {MakeTried(50, 0.0f), MakeTried(100, 0.0f)}};
+  EXPECT_FALSE(TestPolicy::IsBestEdgeBeingOvertaken(tie_best_second, params));
+  // Tied max visits where either tied-max edge achieves max utility -> false.
+  Node tie_visits{
+      .stats = {.visits = 251, .q = 0.0f},
+      .edges = {MakeEdge(kFileA, 0.4f), MakeEdge(kFileB, 0.3f),
+                MakeEdge(kFileC, 0.3f)},
+      .tried = {MakeTried(50, 0.5f), MakeTried(100, 0.2f),
+                MakeTried(100, 0.5f)}};
+  EXPECT_FALSE(TestPolicy::IsBestEdgeBeingOvertaken(tie_visits, params));
 }
 
 }  // namespace

@@ -101,6 +101,7 @@ SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
                     root_.history.Last().IsBlackToMove(), start_time_,
                     saved_ms),
       may_stop_early_(!go_params.infinite && !go_params.ponder),
+      is_smart_pruning_enabled_(time_management.smart_pruning_factor > 0.0f),
       visit_pool_(settings_.max_active_visits),
       limiter_(MakeLimiterConfig(settings_, go_params, *algorithm_, root_.key),
                metrics_),
@@ -195,7 +196,24 @@ void SearchSession::RunControllerWorkerBlocking() {
       limiter_.CapNodeLimit(1);
     }
     if (!IsStopping() && ShouldStop(now)) limiter_.Stop();
-    if (!IsStopping()) MaybeOutputInfo(now, next_info);
+    if (!IsStopping()) {
+      if (algorithm_->GetNodeSummary(root_.key).best_edge_being_overtaken) {
+        algorithm_->SetRemainingPlayouts(std::nullopt);
+      } else {
+        const uint64_t completed = metrics_.visits_completed.load();
+        std::optional<uint64_t> remaining =
+            time_manager_.EstimateRemainingVisits(completed, now);
+        if (is_smart_pruning_enabled_ &&
+            limiter_.node_limit() < std::numeric_limits<uint64_t>::max()) {
+          const uint64_t nodes_left = limiter_.node_limit() > completed
+                                          ? limiter_.node_limit() - completed
+                                          : 0;
+          remaining = remaining ? std::min(*remaining, nodes_left) : nodes_left;
+        }
+        algorithm_->SetRemainingPlayouts(remaining);
+      }
+      MaybeOutputInfo(now, next_info);
+    }
     if (IsStopping() && !responded) {
       RespondBestMove();
       responded = true;
@@ -249,6 +267,9 @@ bool SearchSession::ShouldStop(steady_clock::time_point now) const {
   if (may_stop_early_ && (root.decided || root.edges == 1)) {
     return true;
   }
+  // Do not smart-prune while a lower-visit move has higher Q + M (overtaking
+  // the current best move), matching classic's kNeedMoreTime guard.
+  if (root.best_edge_being_overtaken) return false;
   // The runner-up can't catch up within the remaining budget.
   return !time_manager_.CanAffordVisits(
       root.best_edge_visits - root.second_edge_visits,

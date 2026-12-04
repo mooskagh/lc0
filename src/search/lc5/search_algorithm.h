@@ -31,6 +31,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 #include "chess/callbacks.h"
 #include "neural/backend.h"
@@ -54,6 +55,9 @@ struct NodeSummary {
   Move best_move{};
   // The node's result is proven (and StickyEndgames is enabled).
   bool decided = false;
+  // True when a lower-visit visited edge has strictly higher utility (Q + M)
+  // than the most-visited edge, so smart pruning should not stop early.
+  bool best_edge_being_overtaken = false;
 };
 
 // The search-algorithm side of a visit: everything that reads or writes node
@@ -86,6 +90,11 @@ class SearchAlgorithm {
   virtual void FillThinkingInfo(const VisitOrigin& root,
                                 ThinkingInfo& info) const = 0;
   virtual NodeSummary GetNodeSummary(NodeKey key) const = 0;
+
+  // Sets the estimated remaining playouts for per-edge root smart pruning.
+  // Passing nullopt disables root edge pruning (e.g. infinite/ponder search).
+  virtual void SetRemainingPlayouts(
+      std::optional<uint64_t> /*remaining_playouts*/) {}
 
   // Graph node lifecycle and cold-tier serialization.
   virtual size_t GetGraphSize() const = 0;
