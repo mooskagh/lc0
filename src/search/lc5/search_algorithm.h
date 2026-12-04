@@ -31,6 +31,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 #include "chess/callbacks.h"
 #include "neural/backend.h"
@@ -86,6 +87,11 @@ class SearchAlgorithm {
   virtual void FillThinkingInfo(const VisitOrigin& root,
                                 ThinkingInfo& info) const = 0;
   virtual NodeSummary GetNodeSummary(NodeKey key) const = 0;
+
+  // Sets the estimated remaining playouts for per-edge root smart pruning.
+  // Passing nullopt disables root edge pruning (e.g. infinite/ponder search).
+  virtual void SetRemainingPlayouts(
+      std::optional<uint64_t> /*remaining_playouts*/) {}
 
   // Graph node lifecycle and cold-tier serialization.
   virtual size_t GetGraphSize() const = 0;

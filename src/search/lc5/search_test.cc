@@ -877,9 +877,9 @@ TEST(Lc5SearchTest, TwoFoldDrawBacksUpToRoot) {
     ThinkingInfo info;
     engine->FillThinkingInfo(origins[i], info);
     ASSERT_TRUE(info.score.has_value());
-    EXPECT_EQ(*info.score, CentipawnsFromQ(0.25f));
+    EXPECT_EQ(*info.score, 0);
     ASSERT_TRUE(info.wdl.has_value());
-    EXPECT_EQ(info.wdl->d, 500);
+    EXPECT_EQ(info.wdl->d, 1000);
   }
   RecordingStore store;
   EXPECT_EQ(engine->Evict(&store, kNodes, NodeKey{~0ull}, &metrics), kNodes);

@@ -86,6 +86,12 @@ struct PuctDag : PuctPolicy<PuctDag> {
     edge_stats.d = value.d;
     edge_stats.m = value.m;
     UpdateEdgeBounds(node, edge, backup.bounds);
+    if (edge_stats.bounds.Proven()) {
+      edge_stats.SetExact(ProvenValue(edge_stats.bounds));
+    }
+    if (stats.bounds.Proven()) {
+      stats.SetExact(ProvenValue(stats.bounds));
+    }
     return MakeCurrentBackup(node);
   }
 };
