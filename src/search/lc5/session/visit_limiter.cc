@@ -53,17 +53,26 @@ size_t VisitLimiter::GetActiveVisitLimit() const {
   if (config_.active_visits_ratio <= 0.0f) return config_.max_active_visits;
   const double tree = static_cast<double>(config_.root_visits_at_start +
                                           metrics_.visits_completed.load());
+  // Keep parallelism conservative on small trees (<= 1000 visits) to avoid
+  // spraying visits across suboptimal moves, then ramp faster above 1000
+  // visits so mid-sized STC trees (2k-6k visits) saturate multi-stream GPUs.
+  constexpr double kRampKnee = 1'000.0;
+  constexpr double kHighTreeRatioMultiplier = 4.0;
+  double scaled = tree * config_.active_visits_ratio;
+  if (tree > kRampKnee) {
+    scaled += (tree - kRampKnee) * config_.active_visits_ratio *
+              (kHighTreeRatioMultiplier - 1.0);
+  }
   return std::min(config_.max_active_visits,
-                  kMinActiveVisits +
-                      static_cast<size_t>(tree * config_.active_visits_ratio));
+                  kMinActiveVisits + static_cast<size_t>(scaled));
 }
 
 size_t VisitLimiter::GetCollisionWaiterLimit() const {
   if (config_.active_visits_ratio <= 0.0f) return config_.max_active_visits;
   constexpr double kCollisionScalingStart = 28.0;
   constexpr double kCollisionScalingEnd = 145'000.0;
-  constexpr double kCollisionScalingPower = 1.25;
-  constexpr double kMaxCollisionWaiters = 8'000.0;
+  constexpr double kCollisionScalingPower = 1.5;
+  constexpr double kMaxCollisionWaiters = 80'000.0;
   const double tree = static_cast<double>(config_.root_visits_at_start +
                                           metrics_.visits_completed.load());
   if (tree <= kCollisionScalingStart) return 1;

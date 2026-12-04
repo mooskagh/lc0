@@ -107,6 +107,24 @@ TEST(Lc5VisitLimiterTest, CollisionWaiterLimitPausesAndResumesAdmission) {
   EXPECT_EQ(limiter.TakeWorkersToWake(), std::vector<size_t>({1}));
 }
 
+TEST(Lc5VisitLimiterTest, ActiveVisitLimitRampsFasterAboveLowNKnee) {
+  Metrics metrics;
+  VisitLimiter::Config config = TestConfig(1, /*max_active_visits=*/768, 10000);
+  config.active_visits_ratio = 0.05f;
+
+  // At N=1000 (at the knee), limit stays conservative (4 + 50 = 54) and
+  // collision_limit is 45.
+  config.root_visits_at_start = 1000;
+  VisitLimiter low_n(config, metrics);
+  EXPECT_LE(low_n.TryAcquireVisits(0, 768), 54u);
+
+  // At N=4500 (typical STC GPU tree), limit ramps up to saturate multi-stream
+  // GPUs (4 + 50 + 3500*0.20 = 754, capped by collision_limit).
+  config.root_visits_at_start = 4500;
+  VisitLimiter mid_n(config, metrics);
+  EXPECT_GE(mid_n.TryAcquireVisits(0, 768), 400u);
+}
+
 }  // namespace
 }  // namespace lczero::lc5
 
