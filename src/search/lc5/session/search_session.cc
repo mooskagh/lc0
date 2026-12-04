@@ -241,6 +241,12 @@ void SearchSession::MaybeOutputInfo(steady_clock::time_point now,
 bool SearchSession::ShouldStop(steady_clock::time_point now) const {
   const NodeSummary root = algorithm_->GetNodeSummary(root_.key);
   if (!root.materialized) return false;
+  // For a fresh root, wait until the first root visit finishes backing up and
+  // releasing before stopping, so final output includes it.
+  if (limiter_.root_visits_at_start() == 0 &&
+      metrics_.visits_completed.load() == 0) {
+    return false;
+  }
   if (stop_requested_.load() || time_manager_.ShouldStop(now) ||
       metrics_.visits_completed.load() >= limiter_.node_limit()) {
     return true;

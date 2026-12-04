@@ -66,23 +66,27 @@ class VisitLimiter {
   void Stop();
 
   // Grants up to `count` in-flight visit permits; if blocked by the in-flight
-  // limit, marks `worker` as waiting for TakeWorkersToWake.
+  // or waiter limit, marks `worker` as waiting for TakeWorkersToWake.
   size_t TryAcquireVisits(size_t worker, size_t count);
   // Returns `count` in-flight visit permits previously granted by
   // TryAcquireVisits.
   void ReleaseVisits(size_t count);
+  // Tracks visits parked as collision waiters on in-flight materializations.
+  void AddWaiters(size_t count);
+  void ReleaseWaiters(size_t count);
   // Returns waiting workers to wake (up to one per free in-flight slot,
   // round-robin) and clears their waiting flag.
   std::vector<size_t> TakeWorkersToWake();
 
  private:
-  // Live visits allowed while the tree is still empty; see GetActiveVisitLimit.
-  static constexpr size_t kMinActiveVisits = 16;
+  // Tree size up to which at most 1 collision waiter is allowed, matching
+  // classic's MaxCollisionVisitsScalingStart.
+  static constexpr uint64_t kWaiterScalingStartVisits = 28;
 
-  // Returns the max number of in-flight visits allowed now. Grows with the
-  // tree size (as classic grows its collision limit), so small trees are not
-  // flooded.
-  size_t GetActiveVisitLimit() const;
+  // Returns the max number of collision waiters allowed now. Grows with the
+  // tree size (as classic grows its collision limit), so forced lines flush
+  // promptly without starving non-colliding leaf batches on small trees.
+  size_t GetWaiterLimit() const;
   bool IsAdmissionClosedLocked() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
   const Config config_;
@@ -95,8 +99,10 @@ class VisitLimiter {
   // All visits admitted in this session (not just in flight).
   uint64_t total_admitted_count_ ABSL_GUARDED_BY(mutex_) = 0;
   // Currently held in-flight visit permits.
-  std::atomic<size_t> active_{0};
-  // Per worker: whether it is waiting for an in-flight slot.
+  std::atomic<size_t> active_visits_{0};
+  // Currently parked collision waiters across open materializations.
+  std::atomic<size_t> active_waiters_{0};
+  // Per worker: whether it is waiting for an in-flight or waiter slot.
   std::vector<bool> worker_waiting_ ABSL_GUARDED_BY(mutex_);
   // Where TakeWorkersToWake starts its round-robin scan.
   size_t next_worker_to_wake_ ABSL_GUARDED_BY(mutex_) = 0;

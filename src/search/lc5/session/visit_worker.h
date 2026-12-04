@@ -106,6 +106,7 @@ class VisitWorker {
   // The thread body: runs until the inbox gets shut down.
   void RunBlocking();
   void ProcessInbox();
+  void DrainLocalWakeups();
   void FlushNotifications();
   bool HasReadyWork() const;
   bool HasQueuedIo() const {
@@ -139,6 +140,7 @@ class VisitWorker {
   // Resolves a materialization by evaluation: cancels if stopping, publishes
   // immediately if terminal, or enqueues for async NN evaluation.
   void EvaluateMaterialization(Materialization materialization);
+  MaterializationTable::Waiters CloseMaterialization(NodeKey key);
   void PublishMaterialization(NodeKey key, NodeEval eval);
   // Publishes a node restored from the store; returns false, with the
   // materialization still open, if the record was rejected.
