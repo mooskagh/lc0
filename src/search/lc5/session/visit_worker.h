@@ -94,12 +94,12 @@ class VisitWorker {
   // admits at most this many new ones, then checks its inbox again.
   static constexpr size_t kVisitsPerPass = 32;
   // At most this many jobs sent and not yet finished...
-  static constexpr size_t kMaxJobsInFlight = 16;
+  static constexpr size_t kMaxJobsInFlight = 64;
   // ...holding at most this many minibatches of materializations.
   static constexpr size_t kMaxItemsInFlightBatches = 2;
   // A job holds at most 1/kJobsPerBatch of a minibatch, so an evaluator can
-  // mix several jobs into one batch.
-  static constexpr size_t kJobsPerBatch = 4;
+  // mix several jobs into one batch without large tail truncation.
+  static constexpr size_t kJobsPerBatch = 16;
 
   bool IsStopping() const { return context_.limiter.IsStopping(); }
 

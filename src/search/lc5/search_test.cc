@@ -1379,9 +1379,9 @@ TEST(Lc5SearchTest, MultiworkerMixedCacheResultsRespectBatchAndItemLimits) {
       EXPECT_EQ(engine->GetNodeSummary(root.key).visits,
                 1u + static_cast<uint64_t>(test.capacity));
       EXPECT_EQ(engine->GetGraphSize(), 1u + test.capacity);
-      const size_t job_size = (test.batch_size + 3) / 4;
+      const size_t job_size = (test.batch_size + 15) / 16;
       const size_t max_jobs =
-          std::min<size_t>(16, 2 * test.batch_size / job_size);
+          std::min<size_t>(64, 2 * test.batch_size / job_size);
       EXPECT_LE(CommentMetric(final, "io_high"), 4 * max_jobs);
       size_t evaluated = 0;
       for (const auto size : backend.batch_sizes) {
@@ -1496,24 +1496,24 @@ TEST(Lc5SearchTest, BlockedStoreLoadsDrainAfterStopOrAbort) {
 }
 
 TEST(Lc5SearchTest, QueuedBacklogCannotComputeAgainAfterStop) {
-  // Position with 27 legal moves so up to 24 visits fan out 1-to-1 from root.
-  constexpr std::string_view kOpenFen =
-      "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3";
+  // Position with > 130 legal moves so up to 60 visits fan out 1-to-1.
+  constexpr std::string_view kWideFen =
+      "kr6/pp6/3Q4/1Q2Q2Q/8/2Q2Q2/1Q4Q1/3RK3 w - - 0 1";
   for (const int evaluators : {1, 3}) {
     SCOPED_TRACE(evaluators);
     auto engine = MakeTestEngine();
-    ControlledBackend backend(ControlledBackend::Cache::kNone, true, 5,
+    ControlledBackend backend(ControlledBackend::Cache::kNone, true, 17,
                               evaluators);
     RecordingResponder responder;
-    const auto root = Origin(kOpenFen);
-    const int capacity = 8 * evaluators;
+    const auto root = Origin(kWideFen);
+    const int capacity = 20 * evaluators;
     InsertUniformRootChildren(*engine, root, capacity);
     auto settings = TestSettings(evaluators, capacity);
     settings.eval_threads = evaluators;
-    // Jobs hold CeilDiv(5, 4) = 2 items. Each evaluator collects 2 jobs (4
+    // Jobs hold CeilDiv(17, 16) = 2 items. Each evaluator collects 8 jobs (16
     // items) and waits in PopUntil until a non-fitting 2-item backlog job is
-    // already queued (4 + 2 > 5) before entering ComputeBlocking.
-    settings.minibatch_size = 5;
+    // already queued (16 + 2 > 17) before entering ComputeBlocking.
+    settings.minibatch_size = 17;
     settings.max_batch_delay_ms = 60'000;
     SearchSession session(engine.get(), &backend, &responder, settings,
                           TestTimeManagement(), root,
@@ -1538,10 +1538,10 @@ TEST(Lc5SearchTest, QueuedBacklogCannotComputeAgainAfterStop) {
     for (const auto& [id, calls] : backend.calls_by_evaluator) {
       EXPECT_EQ(calls, 1u);
     }
-    EXPECT_EQ(backend.inputs.load(), 4u * evaluators);
-    EXPECT_EQ(engine->GetGraphSize(), 1u + 4u * evaluators);
+    EXPECT_EQ(backend.inputs.load(), 16u * evaluators);
+    EXPECT_EQ(engine->GetGraphSize(), 1u + 16u * evaluators);
     // Authorized batches back up their visits; the queued backlog cancels.
-    EXPECT_EQ(engine->GetNodeSummary(root.key).visits, 1u + 4u * evaluators);
+    EXPECT_EQ(engine->GetNodeSummary(root.key).visits, 1u + 16u * evaluators);
     ExpectLegalBestmove(responder, root);
     ExpectNoLeakedReservations(*engine);
   }
@@ -1581,13 +1581,13 @@ TEST(Lc5SearchTest, AuthorizedEvaluationsBackUpToRootAfterStop) {
 
 TEST(Lc5SearchTest, StopDuringAddInputKeepsOnlyImmediateResults) {
   auto engine = MakeTestEngine();
-  ControlledBackend backend(ControlledBackend::Cache::kAlternating, true, 8);
+  ControlledBackend backend(ControlledBackend::Cache::kAlternating, true, 32);
   backend.blocked_input = 2;
   RecordingResponder responder;
   const auto root = Origin();
   const auto origins = InsertUniformRootChildren(*engine, root, 4);
   auto settings = TestSettings(1, 4);
-  settings.minibatch_size = 8;
+  settings.minibatch_size = 32;
   SearchSession session(engine.get(), &backend, &responder, settings,
                         TestTimeManagement(), root, GoParams{.nodes = 4},
                         std::chrono::steady_clock::now(), 0, nullptr);
@@ -1623,19 +1623,19 @@ TEST(Lc5SearchTest, StopDuringAddInputKeepsOnlyImmediateResults) {
 
 TEST(Lc5SearchTest, NonfittingJobStaysQueuedAndIsCancelledAfterStop) {
   auto engine = MakeTestEngine();
-  ControlledBackend backend(ControlledBackend::Cache::kNone, true, 5);
+  ControlledBackend backend(ControlledBackend::Cache::kNone, true, 17);
   RecordingResponder responder;
   const auto root = Origin();
-  const auto origins = InsertUniformRootChildren(*engine, root, 6);
-  auto settings = TestSettings(1, 6);
-  settings.minibatch_size = 5;
+  const auto origins = InsertUniformRootChildren(*engine, root, 18);
+  auto settings = TestSettings(1, 18);
+  settings.minibatch_size = 17;
   settings.max_batch_delay_ms = 60'000;
   SearchSession session(engine.get(), &backend, &responder, settings,
-                        TestTimeManagement(), root, GoParams{.nodes = 6},
+                        TestTimeManagement(), root, GoParams{.nodes = 18},
                         std::chrono::steady_clock::now(), 0, nullptr);
   session.Start();
-  // Three whole jobs of two inputs: after adding four inputs, the collector
-  // leaves the last job queued because 4 + 2 exceeds the target 5.
+  // Nine whole jobs of two inputs: after adding 16 inputs, the collector
+  // leaves the last job queued because 16 + 2 exceeds the target 17.
   const bool computing = backend.WaitForCompute();
   session.Stop();
   const bool responding = responder.WaitForBestmove();
@@ -1644,11 +1644,11 @@ TEST(Lc5SearchTest, NonfittingJobStaysQueuedAndIsCancelledAfterStop) {
   ASSERT_TRUE(computing);
   ASSERT_TRUE(responding);
   EXPECT_EQ(CommentMetric(responder.thinking.back(), "ready_eval"), 1u);
-  EXPECT_EQ(backend.batch_sizes, (std::vector<size_t>{4}));
-  EXPECT_EQ(backend.inputs.load(), 4u);
+  EXPECT_EQ(backend.batch_sizes, (std::vector<size_t>{16}));
+  EXPECT_EQ(backend.inputs.load(), 16u);
   EXPECT_EQ(backend.computes.load(), 1u);
-  EXPECT_EQ(engine->GetGraphSize(), 5u);
-  for (size_t i = 4; i < origins.size(); ++i) {
+  EXPECT_EQ(engine->GetGraphSize(), 17u);
+  for (size_t i = 16; i < origins.size(); ++i) {
     EXPECT_FALSE(engine->ContainsNode(origins[i].key));
   }
   ExpectNoLeakedReservations(*engine);
