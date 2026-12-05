@@ -80,8 +80,10 @@ class EvictionWorker {
 
   absl::Mutex mutex_;
   bool notified_ ABSL_GUARDED_BY(mutex_) = false;
-  bool stop_ ABSL_GUARDED_BY(mutex_) = false;
 
+  // Written under mutex_ so Await conditions wake reliably; read lock-free by
+  // idle eviction and shard scans.
+  std::atomic<bool> is_stopping_{false};
   std::atomic<bool> is_waiting_{false};
   std::thread thread_;
 };
