@@ -60,7 +60,7 @@ Visit* VisitPool::Allocate() {
 void VisitPool::Release(VisitId id) {
   assert(id.value < slots_.size());
   Visit& visit = slots_[id.value].visit;
-  visit.tip_node_history = {};
+  visit.tip_node_history.Trim(0);
   visit.tip_node_key = {};
   visit.path.clear();
   // Publish only after resetting the visit.

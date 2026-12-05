@@ -43,7 +43,7 @@ namespace {
 using std::chrono::steady_clock;
 constexpr auto kInfoInterval = std::chrono::seconds(1);
 // How often the controller polls for info changes and smart pruning.
-constexpr auto kControllerInterval = std::chrono::milliseconds(10);
+constexpr auto kControllerInterval = std::chrono::milliseconds(2);
 // Root visits are counted in uint32_t; classic caps a search the same way.
 constexpr uint64_t kMaxRootVisits = 4'000'000'000;
 
@@ -197,8 +197,14 @@ void SearchSession::RunControllerWorkerBlocking() {
         (stop_requested_.load() || time_manager_.ShouldStop(now))) {
       limiter_.CapNodeLimit(1);
     }
-    if (!IsStopping() && ShouldStop(now)) limiter_.Stop();
-    if (!IsStopping()) MaybeOutputInfo(now, next_info);
+    if (!IsStopping()) {
+      const NodeSummary root = algorithm_->GetNodeSummary(root_.key);
+      if (ShouldStop(root, now)) {
+        limiter_.Stop();
+      } else {
+        MaybeOutputInfo(root, now, next_info);
+      }
+    }
     if (IsStopping() && !responded) {
       RespondBestMove();
       responded = true;
@@ -223,9 +229,9 @@ void SearchSession::RunControllerWorkerBlocking() {
   }
 }
 
-void SearchSession::MaybeOutputInfo(steady_clock::time_point now,
+void SearchSession::MaybeOutputInfo(const NodeSummary& root,
+                                    steady_clock::time_point now,
                                     steady_clock::time_point& next_info) {
-  const NodeSummary root = algorithm_->GetNodeSummary(root_.key);
   const int depth = static_cast<int>(metrics_.max_depth.load());
   const int seldepth = static_cast<int>(metrics_.max_selected_depth.load());
   const bool changed = root.materialized && (depth > 0 || seldepth > 0) &&
@@ -241,8 +247,8 @@ void SearchSession::MaybeOutputInfo(steady_clock::time_point now,
   next_info = now + kInfoInterval;
 }
 
-bool SearchSession::ShouldStop(steady_clock::time_point now) const {
-  const NodeSummary root = algorithm_->GetNodeSummary(root_.key);
+bool SearchSession::ShouldStop(const NodeSummary& root,
+                               steady_clock::time_point now) const {
   if (!root.materialized) return false;
   // For a fresh root, wait until the first root visit finishes backing up and
   // releasing before stopping, so final output includes it.
