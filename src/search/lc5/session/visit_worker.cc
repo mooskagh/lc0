@@ -342,6 +342,20 @@ void VisitWorker::EvaluateMaterialization(Materialization materialization) {
                            std::move(materialization.eval));
     return;
   }
+  if (auto cached = context_.backend.GetCachedEvaluation(
+          EvalPosition{.pos = materialization.history.GetPositions(),
+                       .legal_moves = materialization.eval.moves})) {
+    assert(cached->p.size() == materialization.eval.moves.size());
+    materialization.eval.leaf = {
+        .q = cached->q, .d = cached->d, .m = cached->m};
+    materialization.eval.priors = std::move(cached->p);
+    SortByPrior(materialization.eval);
+    context_.metrics.eval_requests.fetch_add(1);
+    context_.metrics.cache_hits.fetch_add(1);
+    PublishMaterialization(materialization.key,
+                           std::move(materialization.eval));
+    return;
+  }
   materialization.eval.priors.resize(materialization.eval.moves.size());
   materialization.state = Materialization::State::kPending;
   context_.metrics.eval_requests.fetch_add(1);

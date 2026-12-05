@@ -62,6 +62,7 @@ class VisitWorker {
   // What a visit worker shares with the rest of the session.
   struct Context {
     SearchAlgorithm& algorithm;
+    Backend& backend;
     const NodeStore* store;
     const Settings::Resolved& settings;
     const VisitOrigin& root;
@@ -138,7 +139,7 @@ class VisitWorker {
   // caller can descend.
   bool SuspendVisit(const Visit& visit);
   // Resolves a materialization by evaluation: cancels if stopping, publishes
-  // immediately if terminal, or enqueues for async NN evaluation.
+  // immediately if terminal or cached, or enqueues for async NN evaluation.
   void EvaluateMaterialization(Materialization materialization);
   MaterializationTable::Waiters CloseMaterialization(NodeKey key);
   void PublishMaterialization(NodeKey key, NodeEval eval);
