@@ -2222,6 +2222,74 @@ TEST(Lc5SearchTest, EngineUsesMemoryNodeStoreWhenConfigured) {
   EXPECT_GT(CommentMetric(responder.thinking.back(), "stored"), 0u);
 }
 
+TEST(Lc5SearchTest, SingleActiveVisitWithCachedEvaluationsDoesNotHang) {
+  class AllCachedBackend final : public Backend {
+   public:
+    BackendAttributes GetAttributes() const override {
+      return {.has_mlh = true,
+              .has_wdl = true,
+              .runs_on_cpu = true,
+              .suggested_num_search_threads = 1,
+              .recommended_batch_size = 1,
+              .maximum_batch_size = 1};
+    }
+
+    std::optional<EvalResult> GetCachedEvaluation(
+        const EvalPosition& pos) override {
+      EvalResult result{.q = 0.0f, .d = 0.5f, .m = 3.0f, .p = {}};
+      result.p.assign(pos.legal_moves.size(),
+                      1.0f / static_cast<float>(pos.legal_moves.size()));
+      return result;
+    }
+
+    std::unique_ptr<BackendComputation> CreateComputation() override {
+      return std::make_unique<DummyComputation>(computes);
+    }
+
+    std::atomic<size_t> computes{0};
+
+   private:
+    class DummyComputation final : public BackendComputation {
+     public:
+      explicit DummyComputation(std::atomic<size_t>& computes)
+          : computes_(computes) {}
+      size_t UsedBatchSize() const override { return 0; }
+      AddInputResult AddInput(const EvalPosition&,
+                              EvalResultPtr result) override {
+        *result.q = 0.0f;
+        *result.d = 0.5f;
+        *result.m = 3.0f;
+        absl::c_fill(result.p, 1.0f / static_cast<float>(result.p.size()));
+        return FETCHED_IMMEDIATELY;
+      }
+      void ComputeBlocking() override { computes_.fetch_add(1); }
+
+     private:
+      std::atomic<size_t>& computes_;
+    };
+  };
+
+  for (const int threads : {1, 2}) {
+    SCOPED_TRACE(threads);
+    auto engine = MakeTestEngine();
+    AllCachedBackend backend;
+    RecordingResponder responder;
+    const auto root = Origin();
+    auto settings = TestSettings(threads, /*capacity=*/1);
+    settings.minibatch_size = 1;
+    settings.max_active_visits = 1;
+    SearchSession session(engine.get(), &backend, &responder, settings,
+                          TestTimeManagement(), root, GoParams{.nodes = 1000},
+                          std::chrono::steady_clock::now(), 0, nullptr);
+    session.Start();
+    session.Wait();
+    ExpectIdleFinalOutput(responder, 1000);
+    EXPECT_GT(CommentMetric(responder.thinking.back(), "cache"), 0u);
+    EXPECT_EQ(backend.computes.load(), 0u);
+    ExpectNoLeakedReservations(*engine);
+  }
+}
+
 TEST(Lc5SearchTest, WaiterLimitFlushesForcedLineAndFillsBroadBatch) {
   constexpr std::string_view kWideFen =
       "kr6/pp6/3Q4/1Q2Q2Q/8/2Q2Q2/1Q4Q1/3RK3 w - - 0 1";
