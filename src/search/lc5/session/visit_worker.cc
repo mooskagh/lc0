@@ -345,9 +345,15 @@ void VisitWorker::EvaluateMaterialization(Materialization materialization) {
                            std::move(materialization.eval));
     return;
   }
+  context_.metrics.eval_requests.fetch_add(1);
+  if (context_.eval_workers.TryEvaluateCached(materialization)) {
+    SortByPrior(materialization.eval);
+    PublishMaterialization(materialization.key,
+                           std::move(materialization.eval));
+    return;
+  }
   materialization.eval.priors.resize(materialization.eval.moves.size());
   materialization.state = Materialization::State::kPending;
-  context_.metrics.eval_requests.fetch_add(1);
   queued_evals_.push_back(std::move(materialization));
 }
 

@@ -72,6 +72,9 @@ class EvalWorkerPool {
   void NotifyStop() { queued_jobs_.NotifyPredicateChanged(); }
   void Join();
 
+  // If `materialization` is already in the backend cache, fills its `eval`
+  // (leaf value and priors) and returns true; otherwise returns false.
+  bool TryEvaluateCached(Materialization& materialization);
   // Enqueues an eval job to be batched and evaluated; returns immediately.
   void PushJob(std::unique_ptr<AsyncJob> job);
   // Called by visit workers when they become active or go idle waiting for

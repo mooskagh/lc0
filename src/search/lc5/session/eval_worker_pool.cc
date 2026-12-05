@@ -29,6 +29,7 @@
 
 #include <absl/synchronization/mutex.h>
 
+#include <cassert>
 #include <chrono>
 #include <utility>
 
@@ -49,6 +50,18 @@ void EvalWorkerPool::Join() {
   for (auto& thread : threads_) {
     if (thread.joinable()) thread.join();
   }
+}
+
+bool EvalWorkerPool::TryEvaluateCached(Materialization& materialization) {
+  auto cached = context_.backend.GetCachedEvaluation(
+      EvalPosition{.pos = materialization.history.GetPositions(),
+                   .legal_moves = materialization.eval.moves});
+  if (!cached) return false;
+  assert(cached->p.size() == materialization.eval.moves.size());
+  materialization.eval.leaf = {.q = cached->q, .d = cached->d, .m = cached->m};
+  materialization.eval.priors = std::move(cached->p);
+  context_.metrics.cache_hits.fetch_add(1);
+  return true;
 }
 
 void EvalWorkerPool::PushJob(std::unique_ptr<AsyncJob> job) {

@@ -139,7 +139,7 @@ class VisitWorker {
   // caller can descend.
   bool SuspendVisit(const Visit& visit);
   // Resolves a materialization by evaluation: cancels if stopping, publishes
-  // immediately if terminal, or enqueues for async NN evaluation.
+  // immediately if terminal or cached, or enqueues for async NN evaluation.
   void EvaluateMaterialization(Materialization materialization);
   // Closes `key` in the materialization table, releases its collision waiters
   // from the limiter, and returns the owner and waiters to wake.
