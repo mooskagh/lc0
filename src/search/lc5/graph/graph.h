@@ -135,11 +135,12 @@ class GameGraph {
                              bool collect_for_store);
 
   // Sweeps shards globally for up to `max` unreserved nodes (key != keep) with
-  // epoch age >= `min_age`. Erases in place or copies into `nodes_to_store` under the
-  // same rule as EvictNodes.
-  EvictScanResult EvictStaleNodes(size_t max, uint16_t current_epoch,
-                                  uint16_t min_age, NodeKey keep,
-                                  bool collect_for_store);
+  // epoch age >= `min_age`. Erases in place or copies into `nodes_to_store`
+  // under the same rule as EvictNodes. If `is_stopping` is non-null and becomes
+  // true, stops scanning promptly between shards (and within large shards).
+  EvictScanResult EvictStaleNodes(
+      size_t max, uint16_t current_epoch, uint16_t min_age, NodeKey keep,
+      bool collect_for_store, const std::atomic<bool>* is_stopping = nullptr);
 
   // Erases the node if still at `version` with no reservations (in_flight ==
   // 0); returns true if erased.
@@ -207,10 +208,12 @@ class GameGraph {
   }
 
   // Walks shards round-robin under evict_mutex_ until `max` victims are
-  // selected or all shards are visited, erasing or collecting each victim.
+  // selected, all shards are visited, or `is_stopping` becomes true, erasing or
+  // collecting each victim.
   template <typename PickFn>
-  EvictScanResult EvictFromShards(size_t max, bool collect_for_store,
-                                  PickFn&& pick_in_shard);
+  EvictScanResult EvictFromShards(
+      size_t max, bool collect_for_store, PickFn&& pick_in_shard,
+      const std::atomic<bool>* is_stopping = nullptr);
 
   static constexpr size_t kEvictWindow = 4096;
   struct EvictCursor {
@@ -372,11 +375,13 @@ void GameGraph<P>::ReleaseEdge(NodeKey key, Move move) {
 template <typename P>
 template <typename PickFn>
 typename GameGraph<P>::EvictScanResult GameGraph<P>::EvictFromShards(
-    size_t max, bool collect_for_store, PickFn&& pick_in_shard) {
+    size_t max, bool collect_for_store, PickFn&& pick_in_shard,
+    const std::atomic<bool>* is_stopping) {
   EvictScanResult result;
   absl::MutexLock evict_lock(evict_mutex_);
   size_t selected = 0;
   for (size_t scanned = 0; scanned < kShardCount && selected < max; ++scanned) {
+    if (is_stopping && is_stopping->load(std::memory_order_relaxed)) break;
     const size_t shard_index = evict_cursor_.shard;
     evict_cursor_.shard = (shard_index + 1) % kShardCount;
     Shard& shard = shards_[shard_index];
@@ -461,12 +466,17 @@ typename GameGraph<P>::EvictScanResult GameGraph<P>::EvictNodes(
 template <typename P>
 typename GameGraph<P>::EvictScanResult GameGraph<P>::EvictStaleNodes(
     size_t max, uint16_t current_epoch, uint16_t min_age, NodeKey keep,
-    bool collect_for_store) {
+    bool collect_for_store, const std::atomic<bool>* is_stopping) {
   return EvictFromShards(
       max, collect_for_store,
       [&](Map& nodes, std::optional<NodeKey>& /*next_key*/, size_t remaining,
           auto& evict_node) {
+        size_t scanned_in_shard = 0;
         for (auto it = nodes.begin(); it != nodes.end() && remaining > 0;) {
+          if ((++scanned_in_shard & 0xff) == 0 && is_stopping &&
+              is_stopping->load(std::memory_order_relaxed)) {
+            break;
+          }
           auto cur = it++;
           const uint16_t age =
               static_cast<uint16_t>(current_epoch - cur->second.epoch);
@@ -477,7 +487,8 @@ typename GameGraph<P>::EvictScanResult GameGraph<P>::EvictStaleNodes(
           evict_node(cur);
           --remaining;
         }
-      });
+      },
+      is_stopping);
 }
 
 template <typename P>

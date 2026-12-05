@@ -1784,7 +1784,7 @@ TEST(Lc5SearchTest, EvictionKeepsGraphSmallAndLosesNoVisits) {
     RecordingResponder responder;
     const auto root = Origin();
     auto settings = TestSettings(threads, 8);
-    settings.graph_node_limit = 32;
+    settings.graph_node_limit = 16;
     {
       SearchSession session(engine.get(), &backend, &responder, settings,
                             TestTimeManagement(), root, GoParams{.nodes = 3000},
@@ -2021,7 +2021,7 @@ TEST(Lc5SearchTest, RamOnlyEvictionKeepsGraphBoundedWithoutStore) {
     RecordingResponder responder;
     const auto root = Origin();
     auto settings = TestSettings(threads, 8);
-    settings.graph_node_limit = 32;
+    settings.graph_node_limit = 16;
     {
       SearchSession session(engine.get(), &backend, &responder, settings,
                             TestTimeManagement(), root, GoParams{.nodes = 3000},
@@ -2207,7 +2207,7 @@ TEST(Lc5SearchTest, EngineUsesMemoryNodeStoreWhenConfigured) {
   parser.SetUciOption("EvalThreads", "1");
   parser.SetUciOption("MaxActiveVisits", "8");
   parser.SetUciOption("Lc5NodeStore", "memory");
-  parser.SetUciOption("Lc5GraphNodeLimit", "32");
+  parser.SetUciOption("Lc5GraphNodeLimit", "16");
   ControlledBackend backend;
   RecordingResponder responder;
   Lc5Engine engine(&responder, &parser.GetOptionsDict());
