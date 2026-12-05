@@ -121,6 +121,7 @@ SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
       }) {
   const VisitWorker::Context context{
       .algorithm = *algorithm_,
+      .backend = *backend_,
       .store = store_,
       .settings = settings_,
       .root = root_,
