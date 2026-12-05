@@ -149,7 +149,8 @@ class PolicyAlgorithm final : public SearchAlgorithm {
   size_t Evict(NodeStore* store, size_t max, NodeKey keep,
                Metrics* metrics) override;
   size_t EvictStale(NodeStore* store, size_t max, NodeKey keep,
-                    float min_recall, Metrics* metrics) override;
+                    float min_recall, Metrics* metrics,
+                    const std::atomic<bool>& is_stopping) override;
 
  private:
   static constexpr size_t kMaxPvLength = 256;
@@ -319,7 +320,8 @@ size_t PolicyAlgorithm<P>::Evict(NodeStore* store, size_t max, NodeKey keep,
 template <typename P>
 size_t PolicyAlgorithm<P>::EvictStale(NodeStore* store, size_t max,
                                       NodeKey keep, float min_recall,
-                                      Metrics* metrics) {
+                                      Metrics* metrics,
+                                      const std::atomic<bool>& is_stopping) {
   if (graph_.Size() == 0 || max == 0) return 0;
   const uint16_t min_age =
       reuse_history_.StaleAgeCutoff(graph_.GetNodeVisits(keep), min_recall);
@@ -327,7 +329,7 @@ size_t PolicyAlgorithm<P>::EvictStale(NodeStore* store, size_t max,
   return FinishEvict(store,
                      graph_.EvictStaleNodes(
                          max, reuse_history_.current_epoch(), min_age, keep,
-                         /*collect_for_store=*/store != nullptr),
+                         /*collect_for_store=*/store != nullptr, is_stopping),
                      metrics);
 }
 

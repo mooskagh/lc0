@@ -1784,7 +1784,7 @@ TEST(Lc5SearchTest, EvictionKeepsGraphSmallAndLosesNoVisits) {
     RecordingResponder responder;
     const auto root = Origin();
     auto settings = TestSettings(threads, 8);
-    settings.graph_node_limit = 32;
+    settings.graph_node_limit = 16;
     {
       SearchSession session(engine.get(), &backend, &responder, settings,
                             TestTimeManagement(), root, GoParams{.nodes = 3000},
@@ -2021,7 +2021,7 @@ TEST(Lc5SearchTest, RamOnlyEvictionKeepsGraphBoundedWithoutStore) {
     RecordingResponder responder;
     const auto root = Origin();
     auto settings = TestSettings(threads, 8);
-    settings.graph_node_limit = 32;
+    settings.graph_node_limit = 16;
     {
       SearchSession session(engine.get(), &backend, &responder, settings,
                             TestTimeManagement(), root, GoParams{.nodes = 3000},
@@ -2063,7 +2063,10 @@ TEST(Lc5SearchTest, MultiMoveEpochAdvancementDeadBranchEvictionAndIdleTrim) {
                            std::chrono::steady_clock::now(), 0, nullptr);
     s0_again.Start();
     s0_again.Wait();
-    EXPECT_EQ(engine->EvictStale(nullptr, 100, pos0.key, 0.9999f, nullptr), 0u);
+    const std::atomic<bool> is_stopping{false};
+    EXPECT_EQ(
+        engine->EvictStale(nullptr, 100, pos0.key, 0.9999f, nullptr, is_stopping),
+        0u);
 
     const auto pos1 =
         Origin("rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq - 0 1");
@@ -2073,7 +2076,9 @@ TEST(Lc5SearchTest, MultiMoveEpochAdvancementDeadBranchEvictionAndIdleTrim) {
                      std::chrono::steady_clock::now(), 0, nullptr);
     s1.Start();
     s1.Wait();
-    EXPECT_GT(engine->EvictStale(nullptr, 100, pos1.key, 0.9999f, nullptr), 0u);
+    EXPECT_GT(
+        engine->EvictStale(nullptr, 100, pos1.key, 0.9999f, nullptr, is_stopping),
+        0u);
     EXPECT_FALSE(engine->ContainsNode(pos0.key));
     EXPECT_TRUE(engine->ContainsNode(pos1.key));
     ExpectNoLeakedReservations(*engine);
@@ -2207,7 +2212,7 @@ TEST(Lc5SearchTest, EngineUsesMemoryNodeStoreWhenConfigured) {
   parser.SetUciOption("EvalThreads", "1");
   parser.SetUciOption("MaxActiveVisits", "8");
   parser.SetUciOption("Lc5NodeStore", "memory");
-  parser.SetUciOption("Lc5GraphNodeLimit", "32");
+  parser.SetUciOption("Lc5GraphNodeLimit", "16");
   ControlledBackend backend;
   RecordingResponder responder;
   Lc5Engine engine(&responder, &parser.GetOptionsDict());
