@@ -372,12 +372,14 @@ TEST(Lc5TimeManagerTest, AnyVisitsAffordableWithoutEstimate) {
         GoParams{.wtime = 10200, .infinite = true},
         GoParams{.wtime = 10200, .movetime = 700}, GoParams{}}) {
     const TimeManager manager(kConfig, params, false, 0, false, kStart, 0);
+    EXPECT_EQ(manager.EstimateRemainingVisits(1000, kStart, now), std::nullopt);
     EXPECT_TRUE(manager.CanAffordVisits(1'000'000, 1000, kStart, now));
   }
   TimeManager::Config disabled = kConfig;
   disabled.smart_pruning_factor = 0.0f;
   const TimeManager manager(disabled, GoParams{.wtime = 10200}, false, 0, false,
                             kStart, 0);
+  EXPECT_EQ(manager.EstimateRemainingVisits(1000, kStart, now), std::nullopt);
   EXPECT_TRUE(manager.CanAffordVisits(1'000'000, 1000, kStart, now));
 }
 
@@ -390,17 +392,30 @@ TEST(Lc5TimeManagerTest, AffordableVisitsFollowRateAndFactor) {
                             false, 0, false, kStart, 0);
   ASSERT_EQ(BudgetMs(manager), 300);
   const auto now = kStart + milliseconds(100);
+  EXPECT_EQ(manager.EstimateRemainingVisits(1000, kStart, now), 1000u);
   EXPECT_TRUE(manager.CanAffordVisits(1000, 1000, kStart, now));
   EXPECT_FALSE(manager.CanAffordVisits(1001, 1000, kStart, now));
   // The rate isn't trusted before 100 visits, before warmup, or with no time
   // elapsed.
+  EXPECT_EQ(manager.EstimateRemainingVisits(99, kStart, now), std::nullopt);
   EXPECT_TRUE(manager.CanAffordVisits(1'000'000, 99, kStart, now));
+  EXPECT_EQ(
+      manager.EstimateRemainingVisits(100, kStart, kStart + milliseconds(59)),
+      std::nullopt);
   EXPECT_TRUE(manager.CanAffordVisits(1'000'000, 100, kStart,
                                       kStart + milliseconds(59)));
   EXPECT_FALSE(manager.CanAffordVisits(1'000'000, 100, kStart,
                                        kStart + milliseconds(60)));
+  EXPECT_EQ(manager.EstimateRemainingVisits(1000, kStart, kStart),
+            std::nullopt);
   EXPECT_TRUE(manager.CanAffordVisits(1'000'000, 1000, kStart, kStart));
   // At or past the deadline, only 0 visits remain affordable.
+  EXPECT_EQ(
+      manager.EstimateRemainingVisits(1000, kStart, kStart + milliseconds(300)),
+      0u);
+  EXPECT_EQ(
+      manager.EstimateRemainingVisits(1000, kStart, kStart + milliseconds(400)),
+      0u);
   EXPECT_TRUE(
       manager.CanAffordVisits(0, 1000, kStart, kStart + milliseconds(300)));
   EXPECT_FALSE(
@@ -437,12 +452,16 @@ TEST(Lc5TimeManagerTest, SmartPruningMeasuresElapsedFromFirstVisitTime) {
   ASSERT_EQ(BudgetMs(manager), 300);
   const auto first_visit = kStart + milliseconds(50);
   // 59 ms after first visit (109 ms after start): still in warmup.
+  EXPECT_EQ(manager.EstimateRemainingVisits(1000, first_visit,
+                                            first_visit + milliseconds(59)),
+            std::nullopt);
   EXPECT_TRUE(manager.CanAffordVisits(1'000'000, 1000, first_visit,
                                       first_visit + milliseconds(59)));
   // 100 ms after first visit (150 ms after start, 150 ms remaining):
   // rate is 1000 visits / 100 ms = 10/ms -> 1500 visits left -> 750 after
   // factor 2.0.
   const auto now = first_visit + milliseconds(100);
+  EXPECT_EQ(manager.EstimateRemainingVisits(1000, first_visit, now), 750u);
   EXPECT_TRUE(manager.CanAffordVisits(750, 1000, first_visit, now));
   EXPECT_FALSE(manager.CanAffordVisits(751, 1000, first_visit, now));
 }

@@ -62,6 +62,12 @@ class TimeManager {
   bool ShouldStop(Clock::time_point now) const {
     return search_deadline_ && now >= *search_deadline_;
   }
+  // Estimated remaining visits before the deadline, at the rate of
+  // `visits_completed` since `first_visit_time` divided by the smart pruning
+  // factor; nullopt if there is no reliable estimate yet.
+  std::optional<uint64_t> EstimateRemainingVisits(
+      uint64_t visits_completed, Clock::time_point first_visit_time,
+      Clock::time_point now) const;
   // Whether `visits_needed` more visits likely fit before the deadline, at the
   // rate of `visits_completed` since `first_visit_time` divided by the pruning
   // factor. True if there is no reliable estimate yet.

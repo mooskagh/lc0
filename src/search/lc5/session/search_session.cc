@@ -203,7 +203,13 @@ void SearchSession::RunControllerWorkerBlocking() {
       limiter_.CapNodeLimit(1);
     }
     if (!IsStopping() && ShouldStop(now)) limiter_.Stop();
-    if (!IsStopping()) MaybeOutputInfo(now, next_info);
+    if (!IsStopping()) {
+      if (may_stop_early_ && first_visit_time_) {
+        algorithm_->SetRemainingPlayouts(time_manager_.EstimateRemainingVisits(
+            metrics_.visits_completed.load(), *first_visit_time_, now));
+      }
+      MaybeOutputInfo(now, next_info);
+    }
     if (IsStopping() && !responded) {
       RespondBestMove();
       responded = true;

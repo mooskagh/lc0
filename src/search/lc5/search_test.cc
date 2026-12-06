@@ -2350,6 +2350,37 @@ TEST(Lc5SearchTest, WaiterLimitFlushesForcedLineAndFillsBroadBatch) {
   }
 }
 
+TEST(Lc5SearchTest, StickyEndgamesAvoidsRefutedHighPriorSelfMate) {
+  // White has two moves pre-inserted at root: high-prior Kh1 (walks into Rd1#)
+  // and low-prior Kf1 (safe). With StickyEndgames, once Kh1 -> Rd1# is proven a
+  // loss, zero-U stops dumping visits into Kh1 and bestmove switches to Kf1.
+  const auto root = Origin("6k1/8/8/8/8/8/3r2PP/6K1 w - - 0 1");
+  const Move blunder =
+      Move::White(Square(kFileG, kRank1), Square(kFileH, kRank1));
+  const Move safe = Move::White(Square(kFileG, kRank1), Square(kFileF, kRank1));
+  VisitOrigin blunder_child = root;
+  blunder_child.history.Append(blunder);
+  blunder_child.key = MakeNodeKey(blunder_child.history, 7);
+
+  auto engine = MakeTestEngine("puct", /*sticky_endgames=*/true);
+  ASSERT_TRUE(engine->InsertNode(
+      root.key, {.moves = {blunder, safe}, .priors = {0.99f, 0.01f}}));
+  ControlledBackend backend;
+  RecordingResponder responder;
+  SearchSession session(engine.get(), &backend, &responder, TestSettings(2, 8),
+                        TestTimeManagement(), root, GoParams{.nodes = 200},
+                        std::chrono::steady_clock::now(), 0, nullptr);
+  session.Start();
+  session.Wait();
+  ExpectIdleFinalOutput(responder, 201);
+  ASSERT_EQ(responder.bestmoves.size(), 1u);
+  EXPECT_EQ(responder.bestmoves[0].bestmove, safe);
+  // Once Rd1# is discovered, `blunder_child` is proven winning for Black and
+  // receives almost none of the 200 visits despite 0.99 root prior.
+  EXPECT_LT(engine->GetNodeSummary(blunder_child.key).visits, 50u);
+  ExpectNoLeakedReservations(*engine);
+}
+
 }  // namespace
 }  // namespace lczero::lc5
 

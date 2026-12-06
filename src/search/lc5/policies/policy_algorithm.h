@@ -33,8 +33,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -113,6 +115,7 @@ class PolicyAlgorithm final : public SearchAlgorithm {
     graph_.Clear();
     reuse_history_.Reset();
     last_root_key_.reset();
+    remaining_playouts_.store(kUnlimitedPlayouts, std::memory_order_relaxed);
   }
 
   RunResult RunVisit(Visit& visit, Metrics& metrics,
@@ -123,12 +126,18 @@ class PolicyAlgorithm final : public SearchAlgorithm {
   void FillThinkingInfo(const VisitOrigin& root,
                         ThinkingInfo& info) const override;
   NodeSummary GetNodeSummary(NodeKey key) const override;
+  void SetRemainingPlayouts(
+      std::optional<uint64_t> remaining_playouts) override {
+    remaining_playouts_.store(remaining_playouts.value_or(kUnlimitedPlayouts),
+                              std::memory_order_relaxed);
+  }
 
   size_t GetGraphSize() const override { return graph_.Size(); }
   bool ContainsNode(NodeKey key) const override {
     return graph_.ContainsNode(key);
   }
   void PrepareRoot(NodeKey root) override {
+    remaining_playouts_.store(kUnlimitedPlayouts, std::memory_order_relaxed);
     graph_.EraseDrawByRuleNode(root);
     if (last_root_key_ && *last_root_key_ != root) {
       reuse_history_.Advance(graph_.GetNodeVisits(*last_root_key_),
@@ -155,6 +164,8 @@ class PolicyAlgorithm final : public SearchAlgorithm {
  private:
   using SelectResult = typename GameGraph<P>::SelectResult;
   static constexpr size_t kMaxPvLength = 256;
+  static constexpr uint64_t kUnlimitedPlayouts =
+      std::numeric_limits<uint64_t>::max();
 
   size_t FinishEvict(NodeStore* store,
                      typename GameGraph<P>::EvictScanResult scan,
@@ -169,6 +180,7 @@ class PolicyAlgorithm final : public SearchAlgorithm {
   int history_key_length_ = 7;  // Preceding positions hashed into a NodeKey.
   ReuseHistory reuse_history_;
   std::optional<NodeKey> last_root_key_;
+  std::atomic<uint64_t> remaining_playouts_{kUnlimitedPlayouts};
 };
 
 template <typename P>
@@ -183,10 +195,14 @@ SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(
   // At the origin there is no parent edge to reselect.
   if (reselect_at_parent && !visit.path.empty()) {
     const PathStep parent = visit.path.back();
+    const uint64_t root_remaining =
+        visit.path.size() == 1
+            ? remaining_playouts_.load(std::memory_order_relaxed)
+            : kUnlimitedPlayouts;
     // The leaf's owner has already backed up, so the parent edge holds its
     // value.
-    const Move reselected =
-        graph_.ReselectAndReserveEdge(parent.key, parent.move, params_);
+    const Move reselected = graph_.ReselectAndReserveEdge(
+        parent.key, parent.move, params_, root_remaining);
     if (reselected != parent.move) {
       metrics.visits_reselected.fetch_add(1);
       visit.tip_node_key = parent.key;
@@ -219,10 +235,13 @@ SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(
     }
     ++selection_steps;
     // Keep selecting at the origin even when proven so its PV still deepens.
+    const uint64_t root_remaining =
+        visit.path.empty() ? remaining_playouts_.load(std::memory_order_relaxed)
+                           : kUnlimitedPlayouts;
     const SelectResult selection = graph_.SelectAndReserveEdge(
         visit.tip_node_key, params_, /*stop_at_proven=*/!visit.path.empty(),
         reuse_history_.current_epoch(),
-        incoming_edge_stats ? &*incoming_edge_stats : nullptr);
+        incoming_edge_stats ? &*incoming_edge_stats : nullptr, root_remaining);
     switch (selection.status) {
       case SelectResult::kNodeMissing:
         return RunResult::kNeedsMaterialization;
@@ -295,24 +314,18 @@ template <typename P>
 NodeSummary PolicyAlgorithm<P>::GetNodeSummary(NodeKey key) const {
   const auto node = graph_.SnapshotNode(key);
   if (!node) return {};
-  NodeSummary summary{
+  const auto [best_edge_visits, second_edge_visits] =
+      P::GetTopEdgeVisits(*node, params_);
+  return {
       .materialized = true,
       .visits = node->stats.visits,
       .edges = node->edges.size(),
+      .best_edge_visits = best_edge_visits,
+      .second_edge_visits = second_edge_visits,
       .best_move =
           node->edges.empty() ? Move{} : P::GetBestMove(*node, params_),
       .decided = P::IsNodeDecided(*node, params_),
   };
-  for (const auto& tried : node->tried) {
-    const uint64_t visits = tried.stats.visits;
-    if (visits > summary.best_edge_visits) {
-      summary.second_edge_visits =
-          std::exchange(summary.best_edge_visits, visits);
-    } else {
-      summary.second_edge_visits = std::max(summary.second_edge_visits, visits);
-    }
-  }
-  return summary;
 }
 
 template <typename P>

@@ -81,6 +81,21 @@ struct ValueStats {
     d += (value.d - d) / n;
     m += (value.m - m) / n;
   }
+  // Retroactively shifts `count` prior visits by `delta` when a descendant
+  // becomes proven.
+  void Adjust(const VisitValue& delta, uint32_t count) {
+    if (count == 0 || visits == 0) return;
+    const double scale =
+        static_cast<double>(count) / static_cast<double>(visits);
+    q = std::clamp(q + static_cast<float>(scale * delta.q), -1.0f, 1.0f);
+    d = std::clamp(d + static_cast<float>(scale * delta.d), 0.0f, 1.0f);
+    m = std::max(0.0f, m + static_cast<float>(scale * delta.m));
+  }
+  void SetExact(const VisitValue& value) {
+    q = value.q;
+    d = value.d;
+    m = value.m;
+  }
 };
 
 }  // namespace lczero::lc5
