@@ -92,7 +92,7 @@ void Settings::Populate(OptionsParser* options) {
   options->Add<IntOption>(kMaxActiveVisits, 0, kMaxActiveVisitsLimit) = 0;
   options->Add<IntOption>(kHistoryKeyLength, 0, 7) = 7;
   options->Add<IntOption>(kMaxBatchDelay, 0, 100) = 20;
-  options->Add<FloatOption>(kActiveVisitsRatio, 0.0f, 100.0f) = 0.005f;
+  options->Add<FloatOption>(kActiveVisitsRatio, 0.0f, 100.0f) = 0.001f;
   options->Add<IntOption>(kGraphNodeLimit, 0, 2'000'000'000) = 10'000'000;
   options->Add<FloatOption>(kEvictionMinRecall, 0.5f, 1.0f) = 0.9999f;
   options->Add<ChoiceOption>(kNodeStore,

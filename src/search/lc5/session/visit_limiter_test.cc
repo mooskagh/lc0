@@ -109,15 +109,23 @@ TEST(Lc5VisitLimiterTest, WaiterLimitPausesCollisionsWithoutStarvingLeaves) {
   limiter.ReleaseWaiters(1);
   EXPECT_EQ(limiter.TakeWorkersToWake(), (std::vector<size_t>{0, 1}));
 
-  // Once the tree grows to 428 visits, waiter_limit = 1 + (428 - 28) * 0.01 =
-  // 5, so 4 active waiters still allow admission while the 5th pauses it.
-  metrics.visits_completed.store(428);
-  limiter.AddWaiters(4);
+  // Once the tree grows to 228 visits, waiter_limit = 1 + (228 - 28) * 0.01 =
+  // 3, so 2 active waiters still allow admission while the 3rd pauses it.
+  metrics.visits_completed.store(228);
+  limiter.AddWaiters(2);
   EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 1u);
   limiter.AddWaiters(1);
   EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 0u);
-  limiter.ReleaseWaiters(5);
-  limiter.ReleaseVisits(11);
+  limiter.ReleaseWaiters(3);
+
+  // Even on large trees, waiter_limit is capped at 4.
+  metrics.visits_completed.store(10000);
+  limiter.AddWaiters(3);
+  EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 1u);
+  limiter.AddWaiters(1);
+  EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 0u);
+  limiter.ReleaseWaiters(4);
+  limiter.ReleaseVisits(12);
 }
 
 }  // namespace
