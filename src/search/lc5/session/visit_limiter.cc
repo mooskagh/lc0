@@ -53,7 +53,7 @@ void VisitLimiter::Stop() {
 
 size_t VisitLimiter::GetWaiterLimit() const {
   if (config_.active_visits_ratio <= 0.0f) return config_.max_active_visits;
-  constexpr size_t kMaxWaiters = 4;
+  constexpr size_t kMaxWaiters = 8;
   const uint64_t tree_visits =
       config_.root_visits_at_start + metrics_.visits_completed.load();
   if (tree_visits <= kWaiterScalingStartVisits) return 1;
