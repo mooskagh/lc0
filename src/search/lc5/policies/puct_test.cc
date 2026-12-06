@@ -694,6 +694,233 @@ TEST(Lc5PuctTest, ReuseHistoryStaleAgeCutoff) {
   EXPECT_EQ(reuse.StaleAgeCutoff(/*current_root_visits=*/100, 0.9999f), 1u);
 }
 
+TEST(Lc5PuctTest, RootAdvanceRevertsStaleTwoFoldDrawsForBothPolicies) {
+  // 4-ply knight cycle from startpos: 1. Nf3 Nf6 2. Ng1 Ng8 repeats startpos.
+  // White is winning (+0.8), so during Search 1 from startpos Black at ply 3
+  // strongly prefers 2...Ng8 (0.00 in-search two-fold draw) over 2...Na6
+  // (-0.9 for Black). Once the root advances 2 plies to `v2` (after 1. Nf3
+  // Nf6), 2...Ng8 is only a 1-time repetition (search_plies == 2 < 4) where
+  // White can deviate, so PrepareRoot(v2) must revert all stale two-fold draw
+  // visits from `v2` and `v3`.
+  const Move w_nf3 = Move::White({kFileG, kRank1}, {kFileF, kRank3});
+  const Move b_nf6 = Move::White({kFileG, kRank1}, {kFileF, kRank3});
+  const Move w_ng1 = Move::White({kFileF, kRank3}, {kFileG, kRank1});
+  const Move w_nc3 = Move::White({kFileB, kRank1}, {kFileC, kRank3});
+  const Move b_ng8 = Move::White({kFileF, kRank3}, {kFileG, kRank1});
+  const Move b_na6 = Move::White({kFileB, kRank1}, {kFileA, kRank3});
+
+  for (const std::string_view policy : {"puct", "puct-dag"}) {
+    for (const int hkl : {7, 0}) {
+      SCOPED_TRACE(policy);
+      SCOPED_TRACE(hkl);
+      OptionsParser parser;
+      Settings::Populate(&parser);
+      PopulatePolicyOptions(&parser);
+      parser.SetUciOption("CPuct", "1");
+      parser.SetUciOption("CPuctBase", "100");
+      parser.SetUciOption("CPuctFactor", "0");
+      parser.SetUciOption("FpuStrategy", "absolute");
+      parser.SetUciOption("FpuValue", "0");
+      parser.SetUciOption("HistoryKeyLength", std::to_string(hkl));
+      auto engine = MakeSearchAlgorithm(policy);
+      engine->Configure(parser.GetOptionsDict(),
+                        {.has_mlh = true,
+                         .has_wdl = true,
+                         .runs_on_cpu = true,
+                         .suggested_num_search_threads = 1,
+                         .recommended_batch_size = 4,
+                         .maximum_batch_size = 4});
+
+      PositionHistory h0;
+      h0.Reset(Position::FromFen(ChessBoard::kStartposFen));
+      const VisitOrigin v0{.key = MakeNodeKey(h0, hkl), .history = h0};
+      PositionHistory h1 = h0;
+      h1.Append(w_nf3);
+      const VisitOrigin v1{.key = MakeNodeKey(h1, hkl), .history = h1};
+      PositionHistory h2 = h1;
+      h2.Append(b_nf6);
+      const VisitOrigin v2{.key = MakeNodeKey(h2, hkl), .history = h2};
+      PositionHistory h3 = h2;
+      h3.Append(w_ng1);
+      const VisitOrigin v3{.key = MakeNodeKey(h3, hkl), .history = h3};
+      PositionHistory h3_alt = h2;
+      h3_alt.Append(w_nc3);
+      const VisitOrigin v3_nc3{.key = MakeNodeKey(h3_alt, hkl),
+                               .history = h3_alt};
+      PositionHistory h4_alt = h3;
+      h4_alt.Append(b_na6);
+      const VisitOrigin v4_na6{.key = MakeNodeKey(h4_alt, hkl),
+                               .history = h4_alt};
+
+      engine->PrepareRoot(v0);
+      ASSERT_TRUE(engine->InsertNode(
+          v0.key, {.leaf = {.q = 0.8f, .d = 0.05f, .m = 20.0f},
+                   .moves = {w_nf3},
+                   .priors = {1.0f}}));
+      ASSERT_TRUE(engine->InsertNode(
+          v1.key, {.leaf = {.q = -0.8f, .d = 0.05f, .m = 19.0f},
+                   .moves = {b_nf6},
+                   .priors = {1.0f}}));
+      ASSERT_TRUE(engine->InsertNode(
+          v2.key, {.leaf = {.q = 0.8f, .d = 0.05f, .m = 18.0f},
+                   .moves = {w_ng1, w_nc3},
+                   .priors = {0.9f, 0.1f}}));
+      ASSERT_TRUE(engine->InsertNode(
+          v3.key, {.leaf = {.q = -0.8f, .d = 0.05f, .m = 17.0f},
+                   .moves = {b_ng8, b_na6},
+                   .priors = {0.6f, 0.4f}}));
+
+      Metrics metrics;
+      size_t non_two_fold_at_v2 = 0;
+      size_t na6_visits = 0;
+      for (int i = 0; i < 30; ++i) {
+        Visit visit = MakeVisit(v0);
+        const auto res = engine->RunVisit(visit, metrics, false);
+        if (res == SearchAlgorithm::RunResult::kCompleted) continue;
+        ++non_two_fold_at_v2;
+        if (visit.tip_node_key == v4_na6.key) {
+          ++na6_visits;
+          // 2...Na6 is +0.9 for White (-0.9 for Black). Keep it unmaterialized
+          // after backing up so visits don't have to build a deeper tree.
+          engine->BackupVisit(visit, {.q = 0.9f, .d = 0.05f, .m = 16.0f},
+                              metrics, TerminalKind::kNonTerminal);
+        } else {
+          ASSERT_EQ(visit.tip_node_key, v3_nc3.key);
+          // 2.Nc3 is +0.5 for White (-0.5 for Black).
+          engine->BackupVisit(visit, {.q = -0.5f, .d = 0.1f, .m = 17.0f},
+                              metrics, TerminalKind::kNonTerminal);
+        }
+      }
+
+      const uint64_t two_fold_count = metrics.two_fold_visits.load();
+      ASSERT_GE(two_fold_count, 8u);
+
+      // Re-preparing the same root preserves all valid in-search two-fold
+      // visits.
+      engine->PrepareRoot(v0);
+      EXPECT_EQ(engine->GetNodeSummary(v2.key).visits,
+                1u + non_two_fold_at_v2 + two_fold_count);
+      EXPECT_EQ(engine->GetNodeSummary(v3.key).visits,
+                1u + na6_visits + two_fold_count);
+
+      // Advancing root 2 plies to `v2` invalidates the cycle (first occurrence
+      // was at ply 0 < ply 2) and reverts all two-fold visits eagerly.
+      engine->PrepareRoot(v2);
+      const NodeSummary v2_after = engine->GetNodeSummary(v2.key);
+      const NodeSummary v3_after = engine->GetNodeSummary(v3.key);
+      EXPECT_EQ(v2_after.visits, 1u + non_two_fold_at_v2);
+      EXPECT_EQ(v3_after.visits, 1u + na6_visits);
+      EXPECT_EQ(v3_after.best_edge_visits, na6_visits);
+
+      ThinkingInfo v2_info;
+      engine->FillThinkingInfo(v2, v2_info);
+      ASSERT_TRUE(v2_info.score.has_value());
+      EXPECT_GT(*v2_info.score, CentipawnsFromQ(0.45f));
+
+      ThinkingInfo v3_info;
+      engine->FillThinkingInfo(v3, v3_info);
+      ASSERT_TRUE(v3_info.score.has_value());
+      EXPECT_LT(*v3_info.score, CentipawnsFromQ(-0.75f));
+
+      // From `v2`, descending through `2.Ng1 Ng8` reaches `v4` at search_plies
+      // == 2 < 4, so it now requests materialization instead of scoring a draw.
+      Visit probe = MakeVisit(v2);
+      EXPECT_EQ(engine->RunVisit(probe, metrics, false),
+                SearchAlgorithm::RunResult::kNeedsMaterialization);
+      EXPECT_EQ(metrics.two_fold_visits.load(), two_fold_count);
+      engine->CancelVisit(probe);
+    }
+  }
+}
+
+TEST(Lc5PuctTest, DeeperTwoFoldCyclePreservedUntilRootPassesFirstOccurrence) {
+  // 1. e4 e5 2. Nf3 Nf6 3. Ng1 Ng8: `v6` (ply 6) repeats `v2` (ply 2).
+  const Move w_e4 = Move::White({kFileE, kRank2}, {kFileE, kRank4});
+  const Move b_e5 = Move::White({kFileE, kRank2}, {kFileE, kRank4});
+  const Move b_c5 = Move::White({kFileC, kRank2}, {kFileC, kRank4});
+  const Move w_nf3 = Move::White({kFileG, kRank1}, {kFileF, kRank3});
+  const Move b_nf6 = Move::White({kFileG, kRank1}, {kFileF, kRank3});
+  const Move w_ng1 = Move::White({kFileF, kRank3}, {kFileG, kRank1});
+  const Move b_ng8 = Move::White({kFileF, kRank3}, {kFileG, kRank1});
+
+  for (const std::string_view policy : {"puct", "puct-dag"}) {
+    SCOPED_TRACE(policy);
+    auto engine = MakeConfiguredEngine(policy);
+    PositionHistory h;
+    h.Reset(Position::FromFen(ChessBoard::kStartposFen));
+    const VisitOrigin v0{.key = MakeNodeKey(h, 7), .history = h};
+    const std::array<Move, 6> line{w_e4, b_e5, w_nf3, b_nf6, w_ng1, b_ng8};
+    std::vector<VisitOrigin> origins{v0};
+    for (size_t i = 0; i < line.size(); ++i) {
+      const float sign = i % 2 == 0 ? 1.0f : -1.0f;
+      ASSERT_TRUE(engine->InsertNode(
+          origins.back().key,
+          {.leaf = {.q = 0.75f * sign, .d = 0.1f, .m = 20.0f},
+           .moves = {line[i]},
+           .priors = {1.0f}}));
+      h.Append(line[i]);
+      origins.push_back({.key = MakeNodeKey(h, 7), .history = h});
+    }
+
+    engine->PrepareRoot(v0);
+    Metrics metrics;
+    for (int i = 0; i < 10; ++i) {
+      Visit visit = MakeVisit(v0);
+      ASSERT_EQ(engine->RunVisit(visit, metrics, false),
+                SearchAlgorithm::RunResult::kCompleted);
+    }
+    ASSERT_EQ(metrics.two_fold_visits.load(), 10u);
+    ASSERT_EQ(engine->GetNodeSummary(origins[2].key).visits, 11u);
+    ASSERT_EQ(engine->GetNodeSummary(origins[4].key).visits, 11u);
+
+    // Advancing root to `v2` (ply 2 == first_occurrence_ply): cycle is still a
+    // 4-ply in-search repetition below `v2`, so all 10 visits stay intact.
+    engine->PrepareRoot(origins[2]);
+    EXPECT_EQ(engine->GetNodeSummary(origins[2].key).visits, 11u);
+    EXPECT_EQ(engine->GetNodeSummary(origins[4].key).visits, 11u);
+
+    // Advancing root further to `v4` (ply 4 > first_occurrence_ply == 2): cycle
+    // is now stale and all 10 two-fold visits are reverted.
+    engine->PrepareRoot(origins[4]);
+    EXPECT_EQ(engine->GetNodeSummary(origins[4].key).visits, 1u);
+    EXPECT_EQ(engine->GetNodeSummary(origins[5].key).visits, 1u);
+    ThinkingInfo v4_info;
+    engine->FillThinkingInfo(origins[4], v4_info);
+    ASSERT_TRUE(v4_info.score.has_value());
+    EXPECT_EQ(*v4_info.score, CentipawnsFromQ(0.75f));
+  }
+
+  // Branching to an unrelated move at ply 2 (`1. e4 c5`) also reverts the
+  // recorded cycle immediately.
+  auto engine = MakeConfiguredEngine("puct");
+  PositionHistory h;
+  h.Reset(Position::FromFen(ChessBoard::kStartposFen));
+  const VisitOrigin v0{.key = MakeNodeKey(h, 7), .history = h};
+  const std::array<Move, 6> line{w_e4, b_e5, w_nf3, b_nf6, w_ng1, b_ng8};
+  VisitOrigin cur = v0;
+  VisitOrigin v2{};
+  for (size_t i = 0; i < line.size(); ++i) {
+    ASSERT_TRUE(engine->InsertNode(
+        cur.key, {.leaf = {.q = 0.6f}, .moves = {line[i]}, .priors = {1.0f}}));
+    cur.history.Append(line[i]);
+    cur.key = MakeNodeKey(cur.history, 7);
+    if (i == 1) v2 = cur;
+  }
+  engine->PrepareRoot(v0);
+  Metrics metrics;
+  Visit visit = MakeVisit(v0);
+  ASSERT_EQ(engine->RunVisit(visit, metrics, false),
+            SearchAlgorithm::RunResult::kCompleted);
+  ASSERT_EQ(engine->GetNodeSummary(v2.key).visits, 2u);
+
+  PositionHistory deviated;
+  deviated.Reset(Position::FromFen(ChessBoard::kStartposFen));
+  deviated.Append(w_e4);
+  deviated.Append(b_c5);
+  engine->PrepareRoot({.key = MakeNodeKey(deviated, 7), .history = deviated});
+  EXPECT_EQ(engine->GetNodeSummary(v2.key).visits, 1u);
+}
+
 }  // namespace
 }  // namespace lczero::lc5
 

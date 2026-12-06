@@ -50,12 +50,17 @@ namespace {
 // share a node and its value.
 struct PuctDag : PuctPolicy<PuctDag> {
   static constexpr std::string_view kName = "puct-dag";
+  static constexpr bool kNeedsChildValueOnRevert = true;
 
   // Sent to the parent during backprop: the node's current mean and bounds.
   static BackupValue MakeCurrentBackup(const Node<PuctDag>& node) {
     const ValueStats& stats = node.stats;
     return {VisitValue{.q = stats.Q(), .d = stats.D(), .m = stats.M()}.Parent(),
             stats.bounds.Parent()};
+  }
+
+  static VisitValue MakeChildValueForParent(const Node<PuctDag>& child) {
+    return MakeCurrentBackup(child).value;
   }
 
   static BackupValue BackupLeaf(Node<PuctDag>& node,
@@ -87,6 +92,52 @@ struct PuctDag : PuctPolicy<PuctDag> {
     edge_stats.m = value.m;
     UpdateEdgeBounds(node, edge, backup.bounds);
     return MakeCurrentBackup(node);
+  }
+
+  static void RevertThroughEdge(Node<PuctDag>& node, TriedEdge<PuctDag>& edge,
+                                uint32_t count,
+                                const VisitValue& /*removed_mean*/,
+                                std::optional<VisitValue> updated_child_value) {
+    if (count == 0) return;
+    ValueStats& stats = node.stats;
+    ValueStats& edge_stats = edge.stats;
+    const uint32_t removed_edge = std::min(count, edge_stats.visits);
+    const double old_edge_n = static_cast<double>(edge_stats.visits);
+    const uint32_t new_edge_visits = edge_stats.visits - removed_edge;
+    const double new_edge_n = static_cast<double>(new_edge_visits);
+    const VisitValue new_edge_value =
+        new_edge_visits == 0
+            ? VisitValue{}
+            : updated_child_value.value_or(VisitValue{
+                  .q = edge_stats.q, .d = edge_stats.d, .m = edge_stats.m});
+    if (removed_edge >= stats.visits) {
+      stats.visits = 0;
+      stats.q = 0.0f;
+      stats.d = 0.0f;
+      stats.m = 0.0f;
+    } else {
+      const double old_total = static_cast<double>(stats.visits);
+      const double new_total = static_cast<double>(stats.visits - removed_edge);
+      stats.q = static_cast<float>(
+          std::clamp((old_total * stats.q - old_edge_n * edge_stats.q +
+                      new_edge_n * new_edge_value.q) /
+                         new_total,
+                     -1.0, 1.0));
+      stats.d = static_cast<float>(
+          std::clamp((old_total * stats.d - old_edge_n * edge_stats.d +
+                      new_edge_n * new_edge_value.d) /
+                         new_total,
+                     0.0, 1.0));
+      stats.m = static_cast<float>(
+          std::max(0.0, (old_total * stats.m - old_edge_n * edge_stats.m +
+                         new_edge_n * new_edge_value.m) /
+                            new_total));
+      stats.visits -= removed_edge;
+    }
+    edge_stats.visits = new_edge_visits;
+    edge_stats.q = new_edge_value.q;
+    edge_stats.d = new_edge_value.d;
+    edge_stats.m = new_edge_value.m;
   }
 };
 static_assert(sizeof(TriedEdge<PuctDag>) <= 24);

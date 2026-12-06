@@ -48,6 +48,8 @@ Move M(File from, File to) {
 }
 
 struct TestPolicy : PuctPolicy<TestPolicy> {
+  static constexpr bool kNeedsChildValueOnRevert = false;
+
   static BackupValue BackupLeaf(Node<TestPolicy>& node,
                                 const BackupValue& backup) {
     BackupLeafNode(node, backup);
@@ -61,6 +63,14 @@ struct TestPolicy : PuctPolicy<TestPolicy> {
     edge.stats.Add(backup.value);
     UpdateEdgeBounds(node, edge, backup.bounds);
     return {backup.value.Parent(), node.stats.bounds.Parent()};
+  }
+
+  static void RevertThroughEdge(
+      Node<TestPolicy>& node, TriedEdge<TestPolicy>& edge, uint32_t count,
+      const VisitValue& removed_mean,
+      std::optional<VisitValue> /*updated_child_value*/) {
+    node.stats.Revert(removed_mean, count);
+    edge.stats.Revert(removed_mean, count);
   }
 };
 
@@ -868,6 +878,91 @@ TEST(Lc5GraphTest, EvictNodesDrainsEntireGraphAcrossBatches) {
     }
   }
   EXPECT_EQ(erased, kTotal);
+}
+
+TEST(Lc5ValueTest, RevertRestoresMeansAndClampsBounds) {
+  ValueStats stats;
+  stats.Add({.q = 0.9f, .d = 0.05f, .m = 30.0f});
+  stats.Add({.q = 0.7f, .d = 0.15f, .m = 20.0f});
+  for (int i = 0; i < 5000; ++i) {
+    stats.Add({.q = 0.0f, .d = 1.0f, .m = 2.0f});
+  }
+  ASSERT_EQ(stats.visits, 5002u);
+
+  stats.Revert({.q = 0.0f, .d = 1.0f, .m = 2.0f}, 5000);
+  EXPECT_EQ(stats.visits, 2u);
+  EXPECT_NEAR(stats.Q(), 0.8f, 1e-5f);
+  EXPECT_GE(stats.D(), 0.0f);
+  EXPECT_LE(stats.D(), 1.0f);
+  EXPECT_NEAR(stats.M(), 25.0f, 0.2f);
+
+  // Reverting all remaining visits resets the stats cleanly.
+  stats.Revert({.q = 0.8f, .d = 0.1f, .m = 25.0f}, 2);
+  EXPECT_EQ(stats.visits, 0u);
+  EXPECT_EQ(stats.Q(), 0.0f);
+  EXPECT_EQ(stats.D(), 0.0f);
+  EXPECT_EQ(stats.M(), 0.0f);
+}
+
+TEST(Lc5GraphTest, RevertEdgeVisitsRestoresNodeAndTrimsTrailingTriedEdges) {
+  Graph graph;
+  const NodeKey key{4242};
+  const Move move_a = M(kFileA, kFileA);
+  const Move move_b = M(kFileB, kFileB);
+  ASSERT_TRUE(graph.InsertNode(key, {.leaf = {.q = 0.8f, .d = 0.1f, .m = 20.0f},
+                                     .moves = {move_a, move_b},
+                                     .priors = {0.6f, 0.4f}}));
+
+  // Add 1 normal visit on move_a.
+  ASSERT_EQ(graph.SelectAndReserveEdge(key, TestParams(), false).move, move_a);
+  graph.BackupThroughEdge(
+      key, move_a,
+      TestPolicy::BackupValue{.value = {.q = 0.8f, .d = 0.1f, .m = 20.0f}});
+
+  // Force 10 two-fold draw visits onto move_b by temporarily holding move_a
+  // reservations in flight until selection picks move_b.
+  for (int i = 0; i < 10; ++i) {
+    while (graph.SelectAndReserveEdge(key, TestParams(), false).move !=
+           move_b) {
+    }
+    auto snap = graph.SnapshotNode(key);
+    ASSERT_TRUE(snap.has_value());
+    while (snap->tried[0].in_flight > 0) {
+      graph.ReleaseEdge(key, move_a);
+      snap = graph.SnapshotNode(key);
+    }
+    graph.BackupThroughEdge(
+        key, move_b,
+        TestPolicy::BackupValue{.value = {.q = 0.0f, .d = 1.0f, .m = 2.0f}});
+  }
+
+  auto polluted = graph.SnapshotNode(key);
+  ASSERT_TRUE(polluted.has_value());
+  ASSERT_EQ(polluted->stats.visits, 12u);
+  ASSERT_EQ(polluted->tried.size(), 2u);
+  ASSERT_EQ(polluted->tried[1].stats.visits, 10u);
+  const uint32_t version_before = polluted->version;
+
+  // Reverting while a reservation is active is rejected.
+  ASSERT_EQ(graph.SelectAndReserveEdge(key, TestParams(), false).status,
+            SelectResult::kEdgeSelected);
+  EXPECT_FALSE(graph.RevertEdgeVisits(key, move_b, 10,
+                                      {.q = 0.0f, .d = 1.0f, .m = 2.0f}));
+  auto reserved_snap = graph.SnapshotNode(key);
+  graph.ReleaseEdge(key,
+                    reserved_snap->tried[0].in_flight > 0 ? move_a : move_b);
+
+  EXPECT_TRUE(graph.RevertEdgeVisits(key, move_b, 10,
+                                     {.q = 0.0f, .d = 1.0f, .m = 2.0f}));
+  const auto restored = graph.SnapshotNode(key);
+  ASSERT_TRUE(restored.has_value());
+  EXPECT_GT(restored->version, version_before);
+  EXPECT_EQ(restored->stats.visits, 2u);
+  EXPECT_NEAR(restored->stats.Q(), 0.8f, 1e-5f);
+  EXPECT_NEAR(restored->stats.D(), 0.1f, 1e-5f);
+  EXPECT_NEAR(restored->stats.M(), 20.0f, 1e-4f);
+  EXPECT_EQ(restored->tried.size(), 1u);
+  EXPECT_EQ(restored->tried[0].stats.visits, 1u);
 }
 
 }  // namespace

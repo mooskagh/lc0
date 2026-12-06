@@ -126,6 +126,12 @@ class GameGraph {
   // Releases an edge reservation (in_flight -= 1) without committing a visit.
   void ReleaseEdge(NodeKey key, Move move);
 
+  // Subtracts `count` previously backed-up visits with mean `removed_mean` from
+  // `key` and its outgoing `move` edge when present with no active
+  // reservations; returns true if reverted.
+  bool RevertEdgeVisits(NodeKey key, Move move, uint32_t count,
+                        const VisitValue& removed_mean, NodeKey child_key = {});
+
   // Selects up to `max` unreserved nodes (in_flight == 0, key != keep) from
   // rolling shard windows (`fraction` of each), evicting oldest epoch first and
   // then fewest visits. Victims are erased in place when
@@ -370,6 +376,40 @@ void GameGraph<P>::ReleaseEdge(NodeKey key, Move move) {
   absl::MutexLock lock(shard.mutex);
   Node& node = FindOrAssert(shard.nodes, key);
   ReleaseEdgeLocked(shard, node, GetEdgeIndex(node, move));
+}
+
+template <typename P>
+bool GameGraph<P>::RevertEdgeVisits(NodeKey key, Move move, uint32_t count,
+                                    const VisitValue& removed_mean,
+                                    [[maybe_unused]] NodeKey child_key) {
+  if (count == 0) return false;
+  std::optional<VisitValue> updated_child_value;
+  if constexpr (P::kNeedsChildValueOnRevert) {
+    const auto& child_shard = ShardFor(child_key);
+    absl::MutexLock child_lock(child_shard.mutex);
+    if (const Node* child = FindOrNull(child_shard.nodes, child_key)) {
+      updated_child_value = P::MakeChildValueForParent(*child);
+    }
+  }
+  auto& shard = ShardFor(key);
+  absl::MutexLock lock(shard.mutex);
+  Node* node = FindOrNull(shard.nodes, key);
+  if (!node || node->in_flight > 0) return false;
+  const size_t index = GetEdgeIndex(*node, move);
+  if (index >= node->tried.size()) return false;
+  P::RevertThroughEdge(*node, node->tried[index], count, removed_mean,
+                       updated_child_value);
+  size_t trimmed_size = node->tried.size();
+  while (trimmed_size > 0 && node->tried[trimmed_size - 1].stats.visits == 0 &&
+         node->tried[trimmed_size - 1].in_flight == 0 &&
+         node->tried[trimmed_size - 1].stats.bounds == GameResultBounds{}) {
+    --trimmed_size;
+  }
+  if (trimmed_size < node->tried.size()) {
+    node->tried.resize(trimmed_size);
+  }
+  node->version = ++shard.version;
+  return true;
 }
 
 template <typename P>

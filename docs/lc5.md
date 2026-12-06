@@ -60,7 +60,8 @@ Code: `session/search_session.cc`, `policies/policy_engine.h`, `policies/puct.cc
      root: back up its exact value without descending.
    - The position is a **two-fold repetition** whose cycle lies within this
      search (at least 4 plies from the root): back up a draw. This depends on
-     the root, so the graph node itself is not marked terminal.
+     the root, so the graph node itself is not marked terminal, and these
+     visits are reverted once the root advances past the first occurrence.
    - The node **doesn't exist yet**: create it in a "materializing" state,
      become its owner and queue the position for the network.
    - The node is **already materializing**: become a waiter on it.

@@ -427,9 +427,8 @@ class BlockingStore final : public NodeStore {
 // Runs one synthetic visit from `origin` and backs up `child_value` so that
 // `origin` reaches at least 2 visits (eligible for cold-store persistence).
 void GiveExtraVisit(SearchAlgorithm& engine, const VisitOrigin& origin,
-                    VisitValue child_value = {.q = -0.5f,
-                                              .d = 0.0f,
-                                              .m = 0.0f}) {
+                    VisitValue child_value = {
+                        .q = -0.5f, .d = 0.0f, .m = 0.0f}) {
   Visit visit{
       .id = {}, .tip_node_history = origin.history, .tip_node_key = origin.key};
   Metrics ignored;
@@ -1987,8 +1986,8 @@ TEST(Lc5SearchTest, SingleVisitEvictionsBypassNodeStore) {
   // Give only children[0] a second visit; children[1..3] stay at visits == 1.
   for (const auto& child : children) {
     const auto legal = child.history.Last().GetBoard().GenerateLegalMoves();
-    ASSERT_TRUE(engine->InsertNode(
-        child.key, {.moves = {legal[0]}, .priors = {1.0f}}));
+    ASSERT_TRUE(
+        engine->InsertNode(child.key, {.moves = {legal[0]}, .priors = {1.0f}}));
   }
   GiveExtraVisit(*engine, children[0]);
   ASSERT_EQ(engine->GetNodeSummary(children[0].key).visits, 2u);
@@ -2341,6 +2340,128 @@ TEST(Lc5SearchTest, WaiterLimitFlushesForcedLineAndFillsBroadBatch) {
     ASSERT_FALSE(backend.batch_sizes.empty());
     EXPECT_EQ(backend.batch_sizes.front(), 1u);
     ExpectNoLeakedReservations(*engine);
+  }
+}
+
+TEST(Lc5SearchTest, StaleTwoFoldDrawsAreRevertedOnRootAdvanceAcrossSessions) {
+  // White is winning (+0.85 for White, -0.85 for Black), and priors favor the
+  // 4-ply cycle `1. Nf3 Nf6 2. Ng1 Ng8` so Move 1 from startpos pours most of
+  // its visits into in-search two-fold draws (Black choosing 0.00 over -0.85).
+  // When the root advances 2 plies to `1. Nf3 Nf6`, those phantom 0.00 visits
+  // must be reverted before Move 2 starts—both in RAM and across NodeStore
+  // eviction/restoration.
+  class WinningWhiteCycleBackend final : public Backend {
+   public:
+    BackendAttributes GetAttributes() const override {
+      return {.has_mlh = true,
+              .has_wdl = true,
+              .runs_on_cpu = true,
+              .suggested_num_search_threads = 1,
+              .recommended_batch_size = 4,
+              .maximum_batch_size = 4};
+    }
+    std::unique_ptr<BackendComputation> CreateComputation() override {
+      return std::make_unique<Comp>();
+    }
+
+   private:
+    class Comp final : public BackendComputation {
+     public:
+      size_t UsedBatchSize() const override { return batch_.size(); }
+      AddInputResult AddInput(const EvalPosition& pos,
+                              EvalResultPtr out) override {
+        const Position& last = pos.pos.back();
+        const bool black = last.IsBlackToMove();
+        *out.q = black ? -0.85f : 0.85f;
+        *out.d = 0.05f;
+        *out.m = 20.0f;
+        const Move nf3 = Move::White({kFileG, kRank1}, {kFileF, kRank3});
+        const Move ng1 = Move::White({kFileF, kRank3}, {kFileG, kRank1});
+        const Move e4 = Move::White({kFileE, kRank2}, {kFileE, kRank4});
+        // Prefer the 4-ply cycle `1. Nf3 Nf6 2. Ng1 Ng8` during plies 0..3;
+        // once the cycle returns to startpos at ply 4+, White deviates with
+        // `e4` instead of repeating.
+        const bool in_initial_cycle = last.GetGamePly() < 4;
+        float sum = 0.0f;
+        for (size_t i = 0; i < pos.legal_moves.size(); ++i) {
+          const Move m = pos.legal_moves[i];
+          const bool preferred =
+              in_initial_cycle ? (m == nf3 || m == ng1) : (m == e4);
+          const float weight = preferred ? 50.0f : 1.0f;
+          out.p[i] = weight;
+          sum += weight;
+        }
+        for (float& p : out.p) p /= sum;
+        batch_.push_back(out);
+        return ENQUEUED_FOR_EVAL;
+      }
+      void ComputeBlocking() override {}
+
+     private:
+      std::vector<EvalResultPtr> batch_;
+    };
+  };
+
+  const Move w_nf3 = Move::White({kFileG, kRank1}, {kFileF, kRank3});
+  const Move b_nf6 = Move::White({kFileG, kRank1}, {kFileF, kRank3});
+  PositionHistory h0;
+  h0.Reset(Position::FromFen(ChessBoard::kStartposFen));
+  const VisitOrigin root0{.key = MakeNodeKey(h0, 7), .history = h0};
+  PositionHistory h2 = h0;
+  h2.Append(w_nf3);
+  h2.Append(b_nf6);
+  const VisitOrigin root2{.key = MakeNodeKey(h2, 7), .history = h2};
+
+  for (const bool with_store : {false, true}) {
+    for (const int threads : {1, 2}) {
+      SCOPED_TRACE(with_store);
+      SCOPED_TRACE(threads);
+      auto engine = MakeTestEngine();
+      WinningWhiteCycleBackend backend;
+      MemoryNodeStore memory_store;
+      NodeStore* store = with_store ? &memory_store : nullptr;
+      auto settings = TestSettings(threads, /*capacity=*/8);
+      if (with_store) {
+        settings.node_store = NodeStoreKind::kMemory;
+        settings.graph_node_limit = 6;
+      }
+
+      // Move 1 at startpos: accumulates many in-search two-fold draw visits.
+      RecordingResponder responder1;
+      {
+        SearchSession session1(engine.get(), &backend, &responder1, settings,
+                               TestTimeManagement(), root0,
+                               GoParams{.nodes = 150},
+                               std::chrono::steady_clock::now(), 0, store);
+        session1.Start();
+        session1.Wait();
+      }
+      ExpectIdleFinalOutput(responder1, 150);
+      const uint64_t move1_twofold =
+          CommentMetric(responder1.thinking.back(), "twofold");
+      EXPECT_GT(move1_twofold, 20u);
+
+      // Move 2's PrepareRoot must strip all `move1_twofold` phantom visits
+      // before counting reused root visits or scoring `root2`.
+      RecordingResponder responder2;
+      {
+        SearchSession session2(engine.get(), &backend, &responder2, settings,
+                               TestTimeManagement(), root2,
+                               GoParams{.nodes = 40},
+                               std::chrono::steady_clock::now(), 0, store);
+        session2.Start();
+        session2.Wait();
+      }
+      ASSERT_EQ(responder2.bestmove_count.load(), 1u);
+      ASSERT_FALSE(responder2.thinking.empty());
+      const ThinkingInfo& final2 = responder2.thinking.back();
+      EXPECT_LE(final2.nodes, 150u - move1_twofold + 40u);
+      ASSERT_TRUE(final2.score.has_value());
+      EXPECT_GT(*final2.score, CentipawnsFromQ(0.65f));
+      ASSERT_TRUE(final2.wdl.has_value());
+      EXPECT_LT(final2.wdl->d, 200);
+      ExpectNoLeakedReservations(*engine);
+    }
   }
 }
 

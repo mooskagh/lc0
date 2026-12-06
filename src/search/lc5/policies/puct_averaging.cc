@@ -39,6 +39,7 @@ namespace {
 // went through it, and a node those of all visits to it.
 struct PuctAveraging : PuctPolicy<PuctAveraging> {
   static constexpr std::string_view kName = "puct";
+  static constexpr bool kNeedsChildValueOnRevert = false;
 
   static BackupValue BackupLeaf(Node<PuctAveraging>& node,
                                 const BackupValue& backup) {
@@ -55,6 +56,14 @@ struct PuctAveraging : PuctPolicy<PuctAveraging> {
     edge.stats.Add(backup.value);
     UpdateEdgeBounds(node, edge, backup.bounds);
     return {backup.value.Parent(), node.stats.bounds.Parent()};
+  }
+
+  static void RevertThroughEdge(
+      Node<PuctAveraging>& node, TriedEdge<PuctAveraging>& edge, uint32_t count,
+      const VisitValue& removed_mean,
+      std::optional<VisitValue> /*updated_child_value*/) {
+    node.stats.Revert(removed_mean, count);
+    edge.stats.Revert(removed_mean, count);
   }
 };
 static_assert(sizeof(TriedEdge<PuctAveraging>) <= 24);

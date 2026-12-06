@@ -28,6 +28,7 @@
 #pragma once
 
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include "chess/position.h"
@@ -43,6 +44,12 @@ struct VisitId {
 struct PathStep {
   NodeKey key;
   Move move;  // Reserved outgoing edge from `key`.
+  bool operator==(const PathStep&) const = default;
+
+  template <typename H>
+  friend H AbslHashValue(H state, const PathStep& step) {
+    return H::combine(std::move(state), step.key, step.move.raw_data());
+  }
 };
 
 // Where a visit starts selecting.

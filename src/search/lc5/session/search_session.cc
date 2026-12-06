@@ -62,13 +62,14 @@ uint64_t GetNodeLimit(const GoParams& go_params, const NodeSummary& root) {
 VisitLimiter::Config MakeLimiterConfig(const Settings::Resolved& settings,
                                        const GoParams& go_params,
                                        SearchAlgorithm& algorithm,
-                                       NodeKey root_key) {
-  algorithm.PrepareRoot(root_key);
-  const NodeSummary root = algorithm.GetNodeSummary(root_key);
+                                       const VisitOrigin& root,
+                                       NodeStore* store) {
+  algorithm.PrepareRoot(root, store);
+  const NodeSummary root_summary = algorithm.GetNodeSummary(root.key);
   return {.workers = static_cast<size_t>(settings.threads),
           .max_active_visits = static_cast<size_t>(settings.max_active_visits),
-          .node_limit = GetNodeLimit(go_params, root),
-          .root_visits_at_start = root.visits,
+          .node_limit = GetNodeLimit(go_params, root_summary),
+          .root_visits_at_start = root_summary.visits,
           .active_visits_ratio = settings.active_visits_ratio};
 }
 
@@ -102,8 +103,9 @@ SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
                     saved_ms),
       may_stop_early_(!go_params.infinite && !go_params.ponder),
       visit_pool_(settings_.max_active_visits),
-      limiter_(MakeLimiterConfig(settings_, go_params, *algorithm_, root_.key),
-               metrics_),
+      limiter_(
+          MakeLimiterConfig(settings_, go_params, *algorithm_, root_, store_),
+          metrics_),
       visit_worker_inboxes_(settings_.threads),
       eval_workers_({.backend = *backend_,
                      .settings = settings_,

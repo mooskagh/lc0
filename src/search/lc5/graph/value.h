@@ -81,6 +81,26 @@ struct ValueStats {
     d += (value.d - d) / n;
     m += (value.m - m) / n;
   }
+  void Revert(const VisitValue& value, uint32_t count) {
+    if (count == 0) return;
+    if (count >= visits) {
+      visits = 0;
+      q = 0.0f;
+      d = 0.0f;
+      m = 0.0f;
+      return;
+    }
+    const double total = static_cast<double>(visits);
+    const double removed = static_cast<double>(count);
+    const double remaining = static_cast<double>(visits - count);
+    q = static_cast<float>(
+        std::clamp((total * q - removed * value.q) / remaining, -1.0, 1.0));
+    d = static_cast<float>(
+        std::clamp((total * d - removed * value.d) / remaining, 0.0, 1.0));
+    m = static_cast<float>(
+        std::max(0.0, (total * m - removed * value.m) / remaining));
+    visits -= count;
+  }
 };
 
 }  // namespace lczero::lc5

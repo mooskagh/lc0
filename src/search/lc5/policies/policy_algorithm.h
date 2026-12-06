@@ -41,6 +41,7 @@
 
 #include "search/lc5/graph/graph.h"
 #include "search/lc5/policies/node_serialization.h"
+#include "search/lc5/policies/two_fold_tracker.h"
 #include "search/lc5/search_algorithm.h"
 #include "search/lc5/settings.h"
 
@@ -111,6 +112,7 @@ class PolicyAlgorithm final : public SearchAlgorithm {
   }
   void Clear() override {
     graph_.Clear();
+    two_fold_tracker_.Clear();
     reuse_history_.Reset();
     last_root_key_.reset();
   }
@@ -128,14 +130,16 @@ class PolicyAlgorithm final : public SearchAlgorithm {
   bool ContainsNode(NodeKey key) const override {
     return graph_.ContainsNode(key);
   }
-  void PrepareRoot(NodeKey root) override {
-    graph_.EraseDrawByRuleNode(root);
-    if (last_root_key_ && *last_root_key_ != root) {
+  void PrepareRoot(const VisitOrigin& root,
+                   NodeStore* store = nullptr) override {
+    graph_.EraseDrawByRuleNode(root.key);
+    RevertStaleTwoFoldVisits(root, store);
+    if (last_root_key_ && *last_root_key_ != root.key) {
       reuse_history_.Advance(graph_.GetNodeVisits(*last_root_key_),
-                     graph_.GetNodeVisits(root));
+                             graph_.GetNodeVisits(root.key));
     }
-    last_root_key_ = root;
-    graph_.TouchNode(root, reuse_history_.current_epoch());
+    last_root_key_ = root.key;
+    graph_.TouchNode(root.key, reuse_history_.current_epoch());
   }
   bool InsertNode(NodeKey key, const NodeEval& eval) override {
     return graph_.InsertNode(key, eval, reuse_history_.current_epoch());
@@ -144,7 +148,8 @@ class PolicyAlgorithm final : public SearchAlgorithm {
                    bool is_root) override {
     Node<P> node = DeserializeNode<P>(record);
     if (is_root && IsDrawByRule(node.terminal)) return false;
-    return graph_.InsertNode(key, std::move(node), reuse_history_.current_epoch());
+    return graph_.InsertNode(key, std::move(node),
+                             reuse_history_.current_epoch());
   }
   size_t Evict(NodeStore* store, size_t max, NodeKey keep,
                Metrics* metrics) override;
@@ -155,6 +160,10 @@ class PolicyAlgorithm final : public SearchAlgorithm {
  private:
   static constexpr size_t kMaxPvLength = 256;
 
+  static void StoreNodes(
+      NodeStore& store,
+      absl::Span<const std::pair<NodeKey, Node<P>>> nodes_to_store);
+  void RevertStaleTwoFoldVisits(const VisitOrigin& root, NodeStore* store);
   size_t FinishEvict(NodeStore* store,
                      typename GameGraph<P>::EvictScanResult scan,
                      Metrics* metrics);
@@ -162,6 +171,7 @@ class PolicyAlgorithm final : public SearchAlgorithm {
               bool update_leaf, Metrics& metrics);
 
   GameGraph<P> graph_;
+  TwoFoldTracker two_fold_tracker_;
   typename P::Params params_{};
   int history_key_length_ = 7;  // Preceding positions hashed into a NodeKey.
   ReuseHistory reuse_history_;
@@ -209,6 +219,9 @@ SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(
         search_plies >= pos.GetPliesSincePrevRepetition()) {
       metrics.terminal_visits.fetch_add(1);
       metrics.two_fold_visits.fetch_add(1);
+      two_fold_tracker_.RecordTwoFoldVisit(
+          visit, pos.GetGamePly() - search_plies,
+          pos.GetGamePly() - pos.GetPliesSincePrevRepetition());
       Backup(visit, TerminalValue(TerminalKind::kRepetition), /*exact=*/false,
              /*update_leaf=*/false, metrics);
       return RunResult::kCompleted;
@@ -334,6 +347,80 @@ size_t PolicyAlgorithm<P>::EvictStale(NodeStore* store, size_t max,
 }
 
 template <typename P>
+void PolicyAlgorithm<P>::StoreNodes(
+    NodeStore& store,
+    absl::Span<const std::pair<NodeKey, Node<P>>> nodes_to_store) {
+  if (nodes_to_store.empty()) return;
+  size_t total_bytes = 0;
+  for (const auto& [key, node] : nodes_to_store) {
+    total_bytes += SerializedNodeSize(node);
+  }
+  std::vector<uint8_t> buffer(total_bytes);
+  std::vector<StoredNode> records;
+  records.reserve(nodes_to_store.size());
+  size_t offset = 0;
+  for (const auto& [key, node] : nodes_to_store) {
+    const size_t record_size = SerializedNodeSize(node);
+    const absl::Span<uint8_t> record =
+        absl::MakeSpan(buffer).subspan(offset, record_size);
+    SerializeNode(node, record);
+    records.push_back({.key = key, .record = record});
+    offset += record_size;
+  }
+  store.StoreBatch(records);
+}
+
+template <typename P>
+void PolicyAlgorithm<P>::RevertStaleTwoFoldVisits(const VisitOrigin& root,
+                                                  NodeStore* store) {
+  const std::vector<TwoFoldTracker::EdgeRevert> reverts =
+      two_fold_tracker_.TakeStaleEdgeReverts(root);
+  if (reverts.empty()) return;
+
+  absl::flat_hash_set<NodeKey> touched_parent_keys;
+  if (store != nullptr) {
+    absl::flat_hash_set<NodeKey> candidate_keys;
+    candidate_keys.reserve(reverts.size() * 2);
+    for (const auto& revert : reverts) {
+      touched_parent_keys.insert(revert.parent_key);
+      candidate_keys.insert(revert.parent_key);
+      if constexpr (P::kNeedsChildValueOnRevert) {
+        candidate_keys.insert(revert.child_key);
+      }
+    }
+    std::vector<NodeKey> missing_keys;
+    for (const NodeKey key : candidate_keys) {
+      if (!graph_.ContainsNode(key)) missing_keys.push_back(key);
+    }
+    if (!missing_keys.empty()) {
+      const auto loaded = store->LoadBatch(missing_keys);
+      for (size_t i = 0; i < loaded.size(); ++i) {
+        if (loaded[i]) {
+          RestoreNode(missing_keys[i], *loaded[i],
+                      /*is_root=*/missing_keys[i] == root.key);
+        }
+      }
+    }
+  }
+
+  for (const auto& revert : reverts) {
+    graph_.RevertEdgeVisits(revert.parent_key, revert.move, revert.count,
+                            revert.removed_mean, revert.child_key);
+  }
+
+  if (store != nullptr && !touched_parent_keys.empty()) {
+    std::vector<std::pair<NodeKey, Node<P>>> updated_nodes;
+    updated_nodes.reserve(touched_parent_keys.size());
+    for (const NodeKey key : touched_parent_keys) {
+      if (auto snapshot = graph_.SnapshotNode(key)) {
+        updated_nodes.emplace_back(key, std::move(*snapshot));
+      }
+    }
+    StoreNodes(*store, updated_nodes);
+  }
+}
+
+template <typename P>
 size_t PolicyAlgorithm<P>::FinishEvict(
     NodeStore* store, typename GameGraph<P>::EvictScanResult scan,
     Metrics* metrics) {
@@ -344,23 +431,7 @@ size_t PolicyAlgorithm<P>::FinishEvict(
   }
 
   // Store before erasing so a concurrent miss always finds the record.
-  size_t total_bytes = 0;
-  for (const auto& [key, node] : scan.nodes_to_store) {
-    total_bytes += SerializedNodeSize(node);
-  }
-  std::vector<uint8_t> buffer(total_bytes);
-  std::vector<StoredNode> records;
-  records.reserve(scan.nodes_to_store.size());
-  size_t offset = 0;
-  for (const auto& [key, node] : scan.nodes_to_store) {
-    const size_t record_size = SerializedNodeSize(node);
-    const absl::Span<uint8_t> record =
-        absl::MakeSpan(buffer).subspan(offset, record_size);
-    SerializeNode(node, record);
-    records.push_back({.key = key, .record = record});
-    offset += record_size;
-  }
-  store->StoreBatch(records);
+  StoreNodes(*store, scan.nodes_to_store);
 
   // Modified nodes stay in the graph; stale store records are harmless
   // because the graph is checked first.
@@ -373,7 +444,7 @@ size_t PolicyAlgorithm<P>::FinishEvict(
 
   if (metrics) {
     metrics->node_store_evict_batches.fetch_add(1);
-    metrics->nodes_stored.fetch_add(records.size());
+    metrics->nodes_stored.fetch_add(scan.nodes_to_store.size());
     if (erased > 0) metrics->nodes_evicted.fetch_add(erased);
     if (skipped > 0) metrics->evictions_skipped.fetch_add(skipped);
   }

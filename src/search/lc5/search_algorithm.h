@@ -91,8 +91,11 @@ class SearchAlgorithm {
   // Graph node lifecycle and cold-tier serialization.
   virtual size_t GetGraphSize() const = 0;
   virtual bool ContainsNode(NodeKey key) const = 0;
-  // Drops `root` if it is an unexpanded draw-by-rule stub; called while idle.
-  virtual void PrepareRoot(NodeKey root) = 0;
+  // Drops `root` if it is an unexpanded draw-by-rule stub and reverts any
+  // in-search two-fold draw visits invalidated by the new root; called while
+  // idle.
+  virtual void PrepareRoot(const VisitOrigin& root,
+                           NodeStore* store = nullptr) = 0;
   // Inserts a node from `eval` (counting `eval.leaf` as its first visit).
   // Returns false if already present.
   virtual bool InsertNode(NodeKey key, const NodeEval& eval) = 0;
