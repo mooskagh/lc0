@@ -170,13 +170,17 @@ to continue a search is the planned next step.
 
 ## Time management
 
-Under a clock, a move gets
-`(time left − MoveOverheadMs) × 3% + increment × 97%`, plus any time saved
-earlier (below). `movetime` minus `MoveOverheadMs` is used, as in classic;
-`infinite` and `ponder` have no deadline. `AlphaZeroTimePct` sets the 3%.
+Under a clock, `TimeManager` estimates remaining moves from the current ply
+with classic's log-logistic curve (`midpoint = 51.5`, `steepness = 7.0`),
+divides the unbanked clock plus future increments over that horizon, adds the
+empty-graph first-move/book-ply bonus on the first search of a game, and adds
+back any time saved from earlier moves (clamped to usable clock minus
+`MoveOverheadMs`). `movetime` minus `MoveOverheadMs` is used, as in classic;
+`infinite` and `ponder` have no deadline.
 
 **Early stop.** Classic-style smart pruning, checked every 10 ms against the
-session's visit rate (`SmartPruningFactor`, 1.33), for clock budgets only. A root
+session's visit rate since the first completed visit (`SmartPruningFactor`,
+1.33, after a warm-up of `min(200 ms, budget / 5)`), for clock budgets only. A root
 with a single legal move, or with `StickyEndgames` a proven root, also stops
 the search (checked every 10 ms, also under `go nodes` and `movetime`, but not
 in `infinite` or `ponder`). Whatever stops a clock-budget search, the rest of
@@ -262,7 +266,6 @@ Things that look odd but are deliberate:
 | `HistoryKeyLength` | 7 | Earlier positions included in node keys. |
 | `MaxBatchDelayMs` | 20 | Max wait before sending a partial batch; 0 disables. |
 | `MoveOverheadMs` | 200 | As classic. |
-| `AlphaZeroTimePct` | 3 | Share of the clock spent per move. |
 | `SmartPruningFactor` | 1.33 | Early stop aggressiveness; 0 disables. |
 | `Lc5Policy` | puct | Search policy: `puct` or `puct-dag` (see "Policies"). |
 | `Lc5GraphNodeLimit` | 0 | Graph nodes kept in RAM; extra nodes are evicted to the node store with their statistics. 0 means unlimited. |

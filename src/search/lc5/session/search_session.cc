@@ -98,8 +98,9 @@ SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
       root_(std::move(root)),
       start_time_(start_time),
       time_manager_(time_management, go_params,
-                    root_.history.Last().IsBlackToMove(), start_time_,
-                    saved_ms),
+                    root_.history.Last().IsBlackToMove(),
+                    root_.history.Last().GetGamePly(),
+                    algorithm_->GetGraphSize() == 0, start_time_, saved_ms),
       may_stop_early_(!go_params.infinite && !go_params.ponder),
       visit_pool_(settings_.max_active_visits),
       limiter_(MakeLimiterConfig(settings_, go_params, *algorithm_, root_.key),
@@ -192,6 +193,9 @@ void SearchSession::RunControllerWorkerBlocking() {
     // changes the generation and prevents sleeping.
     const uint64_t generation = controller_signal_.generation();
     const auto now = steady_clock::now();
+    if (!first_visit_time_ && metrics_.visits_completed.load() > 0) {
+      first_visit_time_ = now;
+    }
 
     if (!IsStopping() &&
         (stop_requested_.load() || time_manager_.ShouldStop(now))) {
@@ -259,9 +263,10 @@ bool SearchSession::ShouldStop(steady_clock::time_point now) const {
     return true;
   }
   // The runner-up can't catch up within the remaining budget.
-  return !time_manager_.CanAffordVisits(
-      root.best_edge_visits - root.second_edge_visits,
-      metrics_.visits_completed.load(), now);
+  return first_visit_time_.has_value() &&
+         !time_manager_.CanAffordVisits(
+             root.best_edge_visits - root.second_edge_visits,
+             metrics_.visits_completed.load(), *first_visit_time_, now);
 }
 
 steady_clock::time_point SearchSession::NextWakeup(
