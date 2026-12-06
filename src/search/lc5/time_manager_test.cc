@@ -245,14 +245,28 @@ TEST(Lc5TimeManagerTest, SuppliedStartTimeChargesPreparation) {
 }
 
 TEST(Lc5TimeManagerTest, SavedTimeExtendsOnlyClockBudgets) {
-  // 3% of 10000 + 400 saved.
+  // 3% of (10000 - 400) + 400 saved = 688.
   ExpectDeadline(GoParams{.wtime = 10200}, false, 300);
   const TimeManager manager(kConfig, GoParams{.wtime = 10200}, false, kStart,
                             400);
-  EXPECT_EQ(manager.deadline(), kStart + milliseconds(700));
+  EXPECT_EQ(manager.deadline(), kStart + milliseconds(688));
   const TimeManager movetime(kConfig, GoParams{.movetime = 700}, false, kStart,
                              400);
   EXPECT_EQ(movetime.deadline(), kStart + milliseconds(500));
+}
+
+TEST(Lc5TimeManagerTest, SavedTimeIsNotDoubleCounted) {
+  // Banked time is excluded from the percentage share so it doesn't earn
+  // interest on itself.
+  const TimeManager manager(kConfig, GoParams{.wtime = 10200, .winc = 100},
+                            false, kStart, 2000);
+  // (10000 - 2000) * 0.03 + 100 * 0.97 + 2000 = 240 + 97 + 2000 = 2337.
+  EXPECT_EQ(manager.deadline(), kStart + milliseconds(2337));
+
+  // Saved time exceeding usable clock is clamped to usable.
+  const TimeManager clamped(kConfig, GoParams{.wtime = 1200, .winc = 100},
+                            false, kStart, 5000);
+  EXPECT_EQ(clamped.deadline(), kStart + milliseconds(1000));
 }
 
 TEST(Lc5TimeManagerTest, SavedTimeIsKeptWithoutClockBudget) {
@@ -267,12 +281,12 @@ TEST(Lc5TimeManagerTest, SavedTimeIsKeptWithoutClockBudget) {
 }
 
 TEST(Lc5TimeManagerTest, UnusedTimeIsRestOfClockBudget) {
-  // Budget 300 + 400 saved.
+  // Budget 288 + 400 saved = 688.
   const TimeManager manager(kConfig, GoParams{.wtime = 10200}, false, kStart,
                             400);
-  EXPECT_EQ(manager.UnusedMs(kStart), 700);
-  EXPECT_EQ(manager.UnusedMs(kStart + milliseconds(650)), 50);
-  EXPECT_EQ(manager.UnusedMs(kStart + milliseconds(700)), 0);
+  EXPECT_EQ(manager.UnusedMs(kStart), 688);
+  EXPECT_EQ(manager.UnusedMs(kStart + milliseconds(650)), 38);
+  EXPECT_EQ(manager.UnusedMs(kStart + milliseconds(688)), 0);
   EXPECT_EQ(manager.UnusedMs(kStart + milliseconds(800)), 0);
 }
 
@@ -283,29 +297,69 @@ TEST(Lc5TimeManagerTest, AnyVisitsAffordableWithoutEstimate) {
         GoParams{.wtime = 10200, .infinite = true},
         GoParams{.wtime = 10200, .movetime = 700}, GoParams{}}) {
     const TimeManager manager(kConfig, params, false, kStart, 0);
-    EXPECT_TRUE(manager.CanAffordVisits(1'000'000, 1000, now));
+    EXPECT_TRUE(manager.CanAffordVisits(1'000'000, 1000, kStart, now));
   }
   TimeManager::Config disabled = kConfig;
   disabled.smart_pruning_factor = 0.0f;
   const TimeManager manager(disabled, GoParams{.wtime = 10200}, false, kStart,
                             0);
-  EXPECT_TRUE(manager.CanAffordVisits(1'000'000, 1000, now));
+  EXPECT_TRUE(manager.CanAffordVisits(1'000'000, 1000, kStart, now));
 }
 
 TEST(Lc5TimeManagerTest, AffordableVisitsFollowRateAndFactor) {
   TimeManager::Config config = kConfig;
   config.smart_pruning_factor = 2.0f;
-  // Budget 300 ms; at 100 ms, 1000 visits leave 2000 more, 1000 after the
-  // factor.
+  // Budget 300 ms (warmup = 60 ms); at 100 ms, 1000 visits leave 2000 more,
+  // 1000 after the factor.
   const TimeManager manager(config, GoParams{.wtime = 10200}, false, kStart, 0);
   const auto now = kStart + milliseconds(100);
-  EXPECT_TRUE(manager.CanAffordVisits(1000, 1000, now));
-  EXPECT_FALSE(manager.CanAffordVisits(1001, 1000, now));
-  // The rate isn't trusted before 100 visits, nor with no time elapsed.
-  EXPECT_TRUE(manager.CanAffordVisits(1'000'000, 99, now));
+  EXPECT_TRUE(manager.CanAffordVisits(1000, 1000, kStart, now));
+  EXPECT_FALSE(manager.CanAffordVisits(1001, 1000, kStart, now));
+  // The rate isn't trusted before 100 visits, before warmup, or with no time
+  // elapsed.
+  EXPECT_TRUE(manager.CanAffordVisits(1'000'000, 99, kStart, now));
+  EXPECT_TRUE(
+      manager.CanAffordVisits(1'000'000, 100, kStart, kStart + milliseconds(59)));
   EXPECT_FALSE(
-      manager.CanAffordVisits(1'000'000, 100, kStart + milliseconds(1)));
-  EXPECT_TRUE(manager.CanAffordVisits(1'000'000, 1000, kStart));
+      manager.CanAffordVisits(1'000'000, 100, kStart, kStart + milliseconds(60)));
+  EXPECT_TRUE(manager.CanAffordVisits(1'000'000, 1000, kStart, kStart));
+}
+
+TEST(Lc5TimeManagerTest, SmartPruningWarmupScalesWithBudget) {
+  // STC-like 150 ms budget -> 30 ms warmup (budget / 5).
+  const TimeManager stc_manager(kConfig, GoParams{.wtime = 5200}, false, kStart,
+                                0);
+  ASSERT_EQ(stc_manager.deadline(), kStart + milliseconds(150));
+  EXPECT_TRUE(stc_manager.CanAffordVisits(1'000'000, 1000, kStart,
+                                          kStart + milliseconds(29)));
+  EXPECT_FALSE(stc_manager.CanAffordVisits(1'000'000, 1000, kStart,
+                                           kStart + milliseconds(30)));
+
+  // LTC-like 1200 ms budget -> warmup capped at 200 ms.
+  const TimeManager ltc_manager(kConfig, GoParams{.wtime = 40200}, false,
+                                kStart, 0);
+  ASSERT_EQ(ltc_manager.deadline(), kStart + milliseconds(1200));
+  EXPECT_TRUE(ltc_manager.CanAffordVisits(1'000'000, 1000, kStart,
+                                          kStart + milliseconds(199)));
+  EXPECT_FALSE(ltc_manager.CanAffordVisits(1'000'000, 1000, kStart,
+                                           kStart + milliseconds(200)));
+}
+
+TEST(Lc5TimeManagerTest, SmartPruningMeasuresElapsedFromFirstVisitTime) {
+  TimeManager::Config config = kConfig;
+  config.smart_pruning_factor = 2.0f;
+  // Budget 300 ms (warmup = 60 ms). First visit finishes 50 ms after start.
+  const TimeManager manager(config, GoParams{.wtime = 10200}, false, kStart, 0);
+  const auto first_visit = kStart + milliseconds(50);
+  // 59 ms after first visit (109 ms after start): still in warmup.
+  EXPECT_TRUE(manager.CanAffordVisits(1'000'000, 1000, first_visit,
+                                      first_visit + milliseconds(59)));
+  // 100 ms after first visit (150 ms after start, 150 ms remaining):
+  // rate is 1000 visits / 100 ms = 10/ms -> 1500 visits left -> 750 after
+  // factor 2.0.
+  const auto now = first_visit + milliseconds(100);
+  EXPECT_TRUE(manager.CanAffordVisits(750, 1000, first_visit, now));
+  EXPECT_FALSE(manager.CanAffordVisits(751, 1000, first_visit, now));
 }
 
 }  // namespace

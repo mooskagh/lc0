@@ -58,8 +58,10 @@ class TimeManager {
     return deadline_ && now >= *deadline_;
   }
   // Whether `visits` more visits likely fit before the deadline, at the rate of
-  // `visits_done` so far over the pruning factor. True if there's no estimate.
+  // `visits_done` completed since `first_visit_time` over the pruning factor.
+  // True if there's no estimate yet.
   bool CanAffordVisits(uint64_t visits, uint64_t visits_done,
+                       Clock::time_point first_visit_time,
                        Clock::time_point now) const;
   // Time to save for the next move if the search ends at `stop_time`: the
   // rest of a clock budget, or `saved_ms` untouched if there's none.

@@ -36,6 +36,10 @@ namespace {
 
 // Visits to complete before the visit rate is trusted for early stopping.
 constexpr uint64_t kSmartPruningMinVisits = 100;
+// Maximum warm-up time after the first completed visit before smart pruning
+// may stop the search; scaled down to 1/5 of the move budget for fast games.
+constexpr auto kMaxSmartPruningWarmup = std::chrono::milliseconds(200);
+constexpr int kSmartPruningWarmupBudgetDivisor = 5;
 
 }  // namespace
 
@@ -64,26 +68,34 @@ TimeManager::TimeManager(Config config, const GoParams& params,
   }
 
   const int64_t usable = *remaining - config.move_overhead_ms;
+  const int64_t banked = std::min(saved_ms_, usable);
+  const int64_t remaining_for_future = usable - banked;
   const int64_t increment = std::max<int64_t>(
       0, (black_to_move ? params.binc : params.winc).value_or(0));
   long double fraction = config.alphazero_time_pct / 100.0L;
   if (params.movestogo && *params.movestogo > 0) {
     fraction = std::max(fraction, 1.0L / *params.movestogo);
   }
-  // Divide the clock and future increments over the implied move horizon.
+  // Divide the unbanked clock and future increments over the implied move
+  // horizon, then add back the banked time saved from earlier moves.
   // The current move's increment is only received after we finish searching.
   const long double budget =
-      usable * fraction + increment * (1 - fraction) + saved_ms_;
+      remaining_for_future * fraction + increment * (1 - fraction) + banked;
   const auto clamped = static_cast<int64_t>(
       std::clamp(budget, 1.0L, static_cast<long double>(usable)));
   deadline_ = start_time + std::chrono::milliseconds(clamped);
 }
 
 bool TimeManager::CanAffordVisits(uint64_t visits, uint64_t visits_done,
+                                  Clock::time_point first_visit_time,
                                   Clock::time_point now) const {
   if (!clock_budget_ || smart_pruning_factor_ <= 0.0f) return true;
-  const auto elapsed = now - start_time_;
-  if (visits_done < kSmartPruningMinVisits || elapsed.count() <= 0) {
+  const auto elapsed = now - first_visit_time;
+  const auto warmup = std::min<Clock::duration>(
+      kMaxSmartPruningWarmup,
+      (*deadline_ - start_time_) / kSmartPruningWarmupBudgetDivisor);
+  if (visits_done < kSmartPruningMinVisits || elapsed.count() <= 0 ||
+      elapsed < warmup) {
     return true;
   }
   const double remaining = static_cast<double>(visits_done) *
