@@ -71,9 +71,6 @@ const OptionId kNodeStore{
     "Cold-tier node store for multi-visit nodes evicted from the Lc5 graph."};
 const OptionId kMoveOverhead{"move-overhead", "MoveOverheadMs",
                              "Time reserved for communication overhead."};
-const OptionId kAlphazeroTimePct{
-    "alphazero-time-pct", "AlphaZeroTimePct",
-    "Percentage of the remaining clock allocated to each Lc5 move."};
 const OptionId kSmartPruningFactor{
     "smart-pruning-factor", "SmartPruningFactor",
     "Stop early once the best root move cannot be overtaken by the remaining "
@@ -102,7 +99,6 @@ void Settings::Populate(OptionsParser* options) {
                              std::vector<std::string>{"none", "memory"}) =
       "none";
   options->Add<IntOption>(kMoveOverhead, 0, 100000000) = 200;
-  options->Add<FloatOption>(kAlphazeroTimePct, 0.0f, 100.0f) = 3.0f;
   options->Add<FloatOption>(kSmartPruningFactor, 0.0f, 10.0f) = 1.33f;
 }
 
@@ -122,7 +118,6 @@ Settings::Settings(const OptionsDict& options)
       history_key_length_(options.Get<int>(kHistoryKeyLength)),
       time_management_{
           .move_overhead_ms = options.Get<int>(kMoveOverhead),
-          .alphazero_time_pct = options.Get<float>(kAlphazeroTimePct),
           .smart_pruning_factor = options.Get<float>(kSmartPruningFactor)} {}
 
 Settings::Resolved Settings::Resolve(const BackendAttributes& backend) const {

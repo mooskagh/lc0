@@ -30,6 +30,7 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -110,6 +111,7 @@ class SearchSession {
   std::atomic<bool> aborted_{false};
   std::atomic<int64_t> unused_time_ms_{0};
   ControllerSignal controller_signal_;
+  std::optional<std::chrono::steady_clock::time_point> first_visit_time_;
   int last_depth_ = 0;
   int last_seldepth_ = 0;
   Move last_best_move_{};
