@@ -283,12 +283,14 @@ TEST(Lc5TimeManagerTest, AnyVisitsAffordableWithoutEstimate) {
         GoParams{.wtime = 10200, .infinite = true},
         GoParams{.wtime = 10200, .movetime = 700}, GoParams{}}) {
     const TimeManager manager(kConfig, params, false, kStart, 0);
+    EXPECT_EQ(manager.EstimateRemainingVisits(1000, now), std::nullopt);
     EXPECT_TRUE(manager.CanAffordVisits(1'000'000, 1000, now));
   }
   TimeManager::Config disabled = kConfig;
   disabled.smart_pruning_factor = 0.0f;
   const TimeManager manager(disabled, GoParams{.wtime = 10200}, false, kStart,
                             0);
+  EXPECT_EQ(manager.EstimateRemainingVisits(1000, now), std::nullopt);
   EXPECT_TRUE(manager.CanAffordVisits(1'000'000, 1000, now));
 }
 
@@ -299,12 +301,19 @@ TEST(Lc5TimeManagerTest, AffordableVisitsFollowRateAndFactor) {
   // factor.
   const TimeManager manager(config, GoParams{.wtime = 10200}, false, kStart, 0);
   const auto now = kStart + milliseconds(100);
+  EXPECT_EQ(manager.EstimateRemainingVisits(1000, now), 1000u);
   EXPECT_TRUE(manager.CanAffordVisits(1000, 1000, now));
   EXPECT_FALSE(manager.CanAffordVisits(1001, 1000, now));
+  EXPECT_EQ(manager.EstimateRemainingVisits(1000, kStart + milliseconds(300)),
+            0u);
+  EXPECT_EQ(manager.EstimateRemainingVisits(1000, kStart + milliseconds(400)),
+            0u);
   // The rate isn't trusted before 100 visits, nor with no time elapsed.
+  EXPECT_EQ(manager.EstimateRemainingVisits(99, now), std::nullopt);
   EXPECT_TRUE(manager.CanAffordVisits(1'000'000, 99, now));
   EXPECT_FALSE(
       manager.CanAffordVisits(1'000'000, 100, kStart + milliseconds(1)));
+  EXPECT_EQ(manager.EstimateRemainingVisits(1000, kStart), std::nullopt);
   EXPECT_TRUE(manager.CanAffordVisits(1'000'000, 1000, kStart));
 }
 

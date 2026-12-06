@@ -28,6 +28,7 @@
 #include "search/lc5/time_manager.h"
 
 #include <algorithm>
+#include <limits>
 
 #include "chess/uciloop.h"
 
@@ -79,17 +80,31 @@ TimeManager::TimeManager(Config config, const GoParams& params,
   deadline_ = start_time + std::chrono::milliseconds(clamped);
 }
 
-bool TimeManager::CanAffordVisits(uint64_t visits, uint64_t visits_done,
-                                  Clock::time_point now) const {
-  if (!clock_budget_ || smart_pruning_factor_ <= 0.0f) return true;
+std::optional<uint64_t> TimeManager::EstimateRemainingVisits(
+    uint64_t visits_done, Clock::time_point now) const {
+  if (!clock_budget_ || smart_pruning_factor_ <= 0.0f) return std::nullopt;
   const auto elapsed = now - start_time_;
   if (visits_done < kSmartPruningMinVisits || elapsed.count() <= 0) {
-    return true;
+    return std::nullopt;
   }
+  if (now >= *deadline_) return uint64_t{0};
   const double remaining = static_cast<double>(visits_done) *
                            (*deadline_ - now).count() / elapsed.count() /
                            smart_pruning_factor_;
-  return visits <= remaining;
+  constexpr double kMaxEstimate =
+      static_cast<double>(std::numeric_limits<uint64_t>::max() / 2);
+  if (remaining >= kMaxEstimate) {
+    return std::numeric_limits<uint64_t>::max() / 2;
+  }
+  return static_cast<uint64_t>(remaining);
+}
+
+bool TimeManager::CanAffordVisits(uint64_t visits, uint64_t visits_done,
+                                  Clock::time_point now) const {
+  const auto remaining = EstimateRemainingVisits(visits_done, now);
+  if (!remaining) return true;
+  if (now > *deadline_) return false;
+  return visits <= *remaining;
 }
 
 int64_t TimeManager::UnusedMs(Clock::time_point stop_time) const {

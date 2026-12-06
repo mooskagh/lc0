@@ -73,7 +73,10 @@ struct PuctDag : PuctPolicy<PuctDag> {
                                        const BackupValue& backup) {
     ValueStats& stats = node.stats;
     ValueStats& edge_stats = edge.stats;
-    const VisitValue& value = backup.value;
+    UpdateEdgeBounds(node, edge, backup.bounds);
+    const VisitValue value = edge_stats.bounds.Proven()
+                                 ? ProvenValue(edge_stats.bounds)
+                                 : backup.value;
     const float n = static_cast<float>(edge_stats.visits++);
     const float total = static_cast<float>(++stats.visits);
     stats.q += ((n + 1.0f) * value.q - n * edge_stats.q - stats.q) / total;
@@ -82,10 +85,10 @@ struct PuctDag : PuctPolicy<PuctDag> {
     // Against float drift.
     stats.q = std::clamp(stats.q, -1.0f, 1.0f);
     stats.d = std::clamp(stats.d, 0.0f, 1.0f);
-    edge_stats.q = value.q;
-    edge_stats.d = value.d;
-    edge_stats.m = value.m;
-    UpdateEdgeBounds(node, edge, backup.bounds);
+    edge_stats.SetExact(value);
+    if (stats.bounds.Proven()) {
+      stats.SetExact(ProvenValue(stats.bounds));
+    }
     return MakeCurrentBackup(node);
   }
 };
