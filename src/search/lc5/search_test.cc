@@ -93,9 +93,7 @@ std::unique_ptr<SearchAlgorithm> MakeTestEngine(
 }
 
 TimeManager::Config TestTimeManagement() {
-  return {.move_overhead_ms = 200,
-          .alphazero_time_pct = 3.0f,
-          .smart_pruning_factor = 1.33f};
+  return {.move_overhead_ms = 200, .smart_pruning_factor = 1.33f};
 }
 
 VisitOrigin Origin(std::string_view fen = ChessBoard::kStartposFen) {

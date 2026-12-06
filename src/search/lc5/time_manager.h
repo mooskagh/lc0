@@ -41,36 +41,44 @@ class TimeManager {
  public:
   struct Config {
     int64_t move_overhead_ms;
-    float alphazero_time_pct;
     // Remaining visits are divided by this when deciding whether the best
     // root move can still be overtaken; 0 disables early stopping.
     float smart_pruning_factor;
   };
   using Clock = std::chrono::steady_clock;
 
-  // `saved_ms`: unused time from earlier moves, added to a clock budget.
-  TimeManager(Config config, const GoParams& params, bool black_to_move,
-              Clock::time_point start_time, int64_t saved_ms);
+  // `game_ply`: 0-based ply of the root position.
+  // `is_first_move_of_game`: true when starting with an empty search graph,
+  // adding a first-move and opening-book bonus to build an initial tree.
+  // `saved_time_ms`: unused time from earlier moves, added to a clock budget.
+  TimeManager(Config config, const GoParams& params, bool is_black_to_move,
+              int game_ply, bool is_first_move_of_game,
+              Clock::time_point start_time, int64_t saved_time_ms);
 
   // When the search must stop; nullopt if only an external stop ends it.
-  const std::optional<Clock::time_point>& deadline() const { return deadline_; }
-  bool ShouldStop(Clock::time_point now) const {
-    return deadline_ && now >= *deadline_;
+  const std::optional<Clock::time_point>& deadline() const {
+    return search_deadline_;
   }
-  // Whether `visits` more visits likely fit before the deadline, at the rate of
-  // `visits_done` so far over the pruning factor. True if there's no estimate.
-  bool CanAffordVisits(uint64_t visits, uint64_t visits_done,
+  bool ShouldStop(Clock::time_point now) const {
+    return search_deadline_ && now >= *search_deadline_;
+  }
+  // Whether `visits_needed` more visits likely fit before the deadline, at the
+  // rate of `visits_completed` since `first_visit_time` divided by the pruning
+  // factor. True if there is no reliable estimate yet.
+  bool CanAffordVisits(uint64_t visits_needed, uint64_t visits_completed,
+                       Clock::time_point first_visit_time,
                        Clock::time_point now) const;
   // Time to save for the next move if the search ends at `stop_time`: the
-  // rest of a clock budget, or `saved_ms` untouched if there's none.
+  // rest of a clock budget, or `saved_time_ms` untouched if there's none.
   int64_t UnusedMs(Clock::time_point stop_time) const;
 
  private:
   const Clock::time_point start_time_;
-  const int64_t saved_ms_;
-  std::optional<Clock::time_point> deadline_;
-  // The budget was allocated from the clock (not movetime, ponder, infinite).
-  bool clock_budget_ = false;
+  const int64_t saved_time_ms_;
+  std::optional<Clock::time_point> search_deadline_;
+  // True when the budget was allocated from the clock (not movetime, ponder,
+  // or infinite).
+  bool has_clock_budget_ = false;
   float smart_pruning_factor_ = 0.0f;
 };
 
