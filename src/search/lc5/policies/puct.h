@@ -107,6 +107,9 @@ struct PuctPolicy {
   struct BackupValue {
     VisitValue value;
     GameResultBounds bounds = {};
+    // Visits of the materialized child node that produced `value`, or 0 for a
+    // single-visit sample (repetition, newly installed leaf, or stale leaf).
+    uint32_t child_visits = 0;
   };
 
   // Seeds a newly materialized node's statistics and bounds from `eval`.
@@ -141,6 +144,13 @@ struct PuctPolicy {
   // descending; nullopt if the node is not proven or StickyEndgames is off.
   static std::optional<VisitValue> GetProvenNodeValue(const Node<Self>& node,
                                                       const Params& params);
+  // Optional DAG short-circuit: returns a parent-frame backup if `node` can
+  // refresh `incoming_edge_stats` without descending further.
+  static std::optional<BackupValue> GetDivergentChildBackup(
+      const Node<Self>& /*node*/, const EdgeStats& /*incoming_edge_stats*/,
+      const Params& /*params*/) {
+    return std::nullopt;
+  }
   // Whether the node's result is proven and StickyEndgames is on.
   static bool IsNodeDecided(const Node<Self>& node, const Params& params) {
     return params.sticky_endgames && node.stats.bounds.Proven();

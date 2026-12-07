@@ -26,6 +26,8 @@
 */
 
 #include <algorithm>
+#include <cmath>
+#include <optional>
 #include <string_view>
 
 #include "search/lc5/graph/graph.h"
@@ -44,18 +46,54 @@ namespace {
 // current value to its parent, so a parent sees everything its child learned,
 // also through other parents.
 //
-// A cached value refreshes only when a visit goes through that edge. A
-// two-fold draw is cached by the edge that reached it and reaches ancestors
-// only through the nodes' values. With a short HistoryKeyLength, more positions
-// share a node and its value.
+// When an edge enters an already-evaluated or diverged transposed child,
+// GetDivergentChildBackup refreshes the parent edge in place without an NN
+// evaluation. Single-visit path-dependent or re-materialized samples
+// (child_visits <= edge.visits, unproven) average a single sample into the edge
+// and node so in-search 2-fold repetitions and child evictions never wipe out
+// prior visits.
 struct PuctDag : PuctPolicy<PuctDag> {
   static constexpr std::string_view kName = "puct-dag";
 
-  // Sent to the parent during backprop: the node's current mean and bounds.
+  // Sent to the parent during backprop: the node's current mean, bounds, and
+  // visit count.
   static BackupValue MakeCurrentBackup(const Node<PuctDag>& node) {
     const ValueStats& stats = node.stats;
-    return {VisitValue{.q = stats.Q(), .d = stats.D(), .m = stats.M()}.Parent(),
-            stats.bounds.Parent()};
+    return {
+        .value =
+            VisitValue{.q = stats.Q(), .d = stats.D(), .m = stats.M()}.Parent(),
+        .bounds = stats.bounds.Parent(),
+        .child_visits = stats.visits};
+  }
+
+  // Short-circuits descent at a transposed child whose stats or bounds have
+  // diverged from the parent's cached `incoming_edge_stats` (matching
+  // dag_classic's ShouldStopPickingHere), refreshing the parent edge without
+  // descending to a leaf or paying an NN evaluation.
+  static std::optional<BackupValue> GetDivergentChildBackup(
+      const Node<PuctDag>& node, const EdgeStats& incoming_edge_stats,
+      const Params& /*params*/) {
+    constexpr float kQDiffLimit = 0.01f;
+    constexpr float kDDiffLimit = 0.01f;
+    constexpr float kMDiffLimit = 2.0f;
+
+    const ValueStats& stats = node.stats;
+    if (stats.visits == 0) return std::nullopt;
+    if (incoming_edge_stats.visits == 0) return MakeCurrentBackup(node);
+    if ((stats.bounds.Proven() || stats.visits > incoming_edge_stats.visits) &&
+        stats.bounds.Parent() != incoming_edge_stats.bounds) {
+      return MakeCurrentBackup(node);
+    }
+    if (stats.visits <= incoming_edge_stats.visits) return std::nullopt;
+
+    const float q_diff = std::abs(stats.Q() + incoming_edge_stats.Q());
+    const float d_diff = std::abs(stats.D() - incoming_edge_stats.D());
+    const float m_diff = std::abs((stats.M() + 1.0f) - incoming_edge_stats.M());
+    if (q_diff >= kQDiffLimit || d_diff >= kDDiffLimit ||
+        m_diff >= kMDiffLimit) {
+      return MakeCurrentBackup(node);
+    }
+    return std::nullopt;
   }
 
   static BackupValue BackupLeaf(Node<PuctDag>& node,
@@ -65,23 +103,47 @@ struct PuctDag : PuctPolicy<PuctDag> {
   }
 
   // Folds `backup` into the node and the edge the visit took, and returns the
-  // node's current value and bounds. The node's mean swaps the edge's old
-  // contribution (n visits at its cached value) for the new one (n + 1 visits
-  // at the child's value).
+  // node's current value, bounds, and visit count. Normally, the node's mean
+  // swaps the edge's old contribution (n visits at its cached value) for the
+  // new one (n + 1 visits at the child's value). When `backup` carries a
+  // single-visit sample (2-fold repetition, newly installed leaf, stale leaf)
+  // or a re-materialized child with no more visits than the edge, averages in
+  // one sample instead of overwriting prior visits.
   static BackupValue BackupThroughEdge(Node<PuctDag>& node,
                                        TriedEdge<PuctDag>& edge,
                                        const BackupValue& backup) {
     ValueStats& stats = node.stats;
     ValueStats& edge_stats = edge.stats;
     const VisitValue& value = backup.value;
-    const float n = static_cast<float>(edge_stats.visits++);
-    const float total = static_cast<float>(++stats.visits);
-    stats.q += ((n + 1.0f) * value.q - n * edge_stats.q - stats.q) / total;
-    stats.d += ((n + 1.0f) * value.d - n * edge_stats.d - stats.d) / total;
-    stats.m += ((n + 1.0f) * value.m - n * edge_stats.m - stats.m) / total;
-    // Against float drift.
-    stats.q = std::clamp(stats.q, -1.0f, 1.0f);
-    stats.d = std::clamp(stats.d, 0.0f, 1.0f);
+    if (backup.child_visits <= edge_stats.visits && !backup.bounds.Proven()) {
+      stats.Add(value);
+      edge_stats.Add(value);
+      if (!edge_stats.bounds.Proven() &&
+          (backup.bounds.lower > edge_stats.bounds.lower ||
+           backup.bounds.upper < edge_stats.bounds.upper)) {
+        UpdateEdgeBounds(
+            node, edge,
+            {.lower = std::max(edge_stats.bounds.lower, backup.bounds.lower),
+             .upper = std::min(edge_stats.bounds.upper, backup.bounds.upper)});
+      }
+      return MakeCurrentBackup(node);
+    }
+    const double n = static_cast<double>(edge_stats.visits++);
+    const double total = static_cast<double>(++stats.visits);
+    stats.q = std::clamp(
+        static_cast<float>(stats.q +
+                           ((n + 1.0) * value.q - n * edge_stats.q - stats.q) /
+                               total),
+        -1.0f, 1.0f);
+    stats.d = std::clamp(
+        static_cast<float>(stats.d +
+                           ((n + 1.0) * value.d - n * edge_stats.d - stats.d) /
+                               total),
+        0.0f, 1.0f);
+    stats.m = std::max(
+        0.0f, static_cast<float>(
+                  stats.m +
+                  ((n + 1.0) * value.m - n * edge_stats.m - stats.m) / total));
     edge_stats.q = value.q;
     edge_stats.d = value.d;
     edge_stats.m = value.m;
