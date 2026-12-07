@@ -34,6 +34,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <tuple>
@@ -147,8 +148,11 @@ struct PuctPolicy {
   }
 
   // The edge index to visit next; `node` is materialized, non-terminal, with
-  // edges.
-  static size_t PickEdgeToVisit(const Node<Self>& node, const Params& params);
+  // edges. When `remaining_playouts` is finite (at the root), edges that cannot
+  // catch the current best move's visit count are skipped.
+  static size_t PickEdgeToVisit(
+      const Node<Self>& node, const Params& params,
+      uint64_t remaining_playouts = std::numeric_limits<uint64_t>::max());
   // The exact value of a proven node, which a visit backs up instead of
   // descending; nullopt if the node is not proven or StickyEndgames is off.
   static std::optional<VisitValue> GetProvenNodeValue(const Node<Self>& node,
@@ -164,10 +168,14 @@ struct PuctPolicy {
   static bool IsNodeDecided(const Node<Self>& node, const Params& params) {
     return params.sticky_endgames && node.stats.bounds.Proven();
   }
+  // The index of the best move in `node.edges`.
+  static size_t GetBestMoveIndex(const Node<Self>& node, const Params& params);
   // The PV and bestmove move (`node` has edges): most visits, then best Q,
   // then PreferOnTie. With StickyEndgames, a proven win comes first (shortest
   // first) and a proven loss last (longest first).
-  static Move GetBestMove(const Node<Self>& node, const Params& params);
+  static Move GetBestMove(const Node<Self>& node, const Params& params) {
+    return node.edges[GetBestMoveIndex(node, params)].move;
+  }
   // Fills the score and WDL of `info` if the node has visits; with
   // StickyEndgames, a proven win or loss as a mate score instead.
   static void FillThinkingInfo(const Node<Self>& node, const Params& params,
@@ -201,7 +209,8 @@ struct PuctPolicy {
 
 template <typename Self>
 size_t PuctPolicy<Self>::PickEdgeToVisit(const Node<Self>& node,
-                                         const Params& params) {
+                                         const Params& params,
+                                         uint64_t remaining_playouts) {
   assert(!node.edges.empty());
   const NodeStats& stats = node.stats;
 
@@ -254,21 +263,45 @@ size_t PuctPolicy<Self>::PickEdgeToVisit(const Node<Self>& node,
     return utility(tried) + puct_mult * prior / (1.0f + tried.VisitsStarted());
   };
 
+  // Per-edge root smart pruning: skip edges that cannot catch the current best
+  // move within `remaining_playouts` (matching classic). Always keep the
+  // current best move so at least one edge is selectable.
+  const bool prune_unwinnable =
+      remaining_playouts < std::numeric_limits<uint64_t>::max() &&
+      !node.tried.empty();
+  const size_t current_best_index =
+      prune_unwinnable ? GetBestMoveIndex(node, params) : 0;
+  const uint64_t current_best_visits =
+      prune_unwinnable && current_best_index < node.tried.size()
+          ? node.tried[current_best_index].stats.visits
+          : 0;
+  const auto is_pruned = [&](size_t i) {
+    if (!prune_unwinnable || i == current_best_index) return false;
+    const uint64_t edge_visits =
+        i < node.tried.size() ? node.tried[i].stats.visits : 0;
+    return current_best_visits > edge_visits &&
+           remaining_playouts < current_best_visits - edge_visits;
+  };
+
   const auto pick_best = [&](size_t count) {
-    size_t best = 0;
-    float best_score = score(0);
-    for (size_t i = 1; i < count; ++i) {
+    size_t best = node.edges.size();
+    float best_score = -std::numeric_limits<float>::infinity();
+    for (size_t i = 0; i < count; ++i) {
+      if (is_pruned(i)) continue;
       // Ties keep the lower index, which PreferOnTie prefers.
-      if (const float s = score(i); s > best_score) {
+      if (const float s = score(i);
+          best == node.edges.size() || s > best_score) {
         best = i;
         best_score = s;
       }
     }
+    assert(best < node.edges.size());
     return best;
   };
 
-  // Untried edges share the FPU and are sorted by PreferOnTie, so the first
-  // one beats or ties all later ones and wins the tie.
+  // Untried edges share the FPU (and 0 visits for pruning) and are sorted by
+  // PreferOnTie, so the first one beats or ties all later ones and wins the
+  // tie.
   const size_t best =
       pick_best(std::min(node.tried.size() + 1, node.edges.size()));
   assert(pick_best(node.edges.size()) == best);
@@ -286,11 +319,11 @@ std::optional<VisitValue> PuctPolicy<Self>::GetProvenNodeValue(
 }
 
 template <typename Self>
-Move PuctPolicy<Self>::GetBestMove(const Node<Self>& node,
-                                   const Params& params) {
+size_t PuctPolicy<Self>::GetBestMoveIndex(const Node<Self>& node,
+                                          const Params& params) {
   assert(!node.edges.empty());
   const auto rank = [&](const LegalEdge& edge) {
-    const size_t i = &edge - node.edges.data();
+    const size_t i = static_cast<size_t>(&edge - node.edges.data());
     const EdgeStats s = i < node.tried.size() && node.tried[i].stats.visits > 0
                             ? node.tried[i].stats
                             : EdgeStats{};
@@ -302,11 +335,12 @@ Move PuctPolicy<Self>::GetBestMove(const Node<Self>& node,
   // one ties all later ones and wins the tie.
   const std::span candidates(
       node.edges.data(), std::min(node.tried.size() + 1, node.edges.size()));
-  return absl::c_max_element(candidates,
-                             [&](const LegalEdge& a, const LegalEdge& b) {
-                               return rank(a) < rank(b);
-                             })
-      ->move;
+  return static_cast<size_t>(
+      absl::c_max_element(candidates,
+                          [&](const LegalEdge& a, const LegalEdge& b) {
+                            return rank(a) < rank(b);
+                          }) -
+      candidates.begin());
 }
 
 template <typename Self>

@@ -871,6 +871,48 @@ TEST(Lc5GraphTest, EvictNodesDrainsEntireGraphAcrossBatches) {
   EXPECT_EQ(erased, kTotal);
 }
 
+TEST(Lc5GraphTest, NonPrefixEdgeReservationExpandsTriedCleanly) {
+  struct NonPrefixPolicy : PuctPolicy<NonPrefixPolicy> {
+    static size_t PickEdgeToVisit(const Node<NonPrefixPolicy>& /*node*/,
+                                  const Params& /*params*/,
+                                  uint64_t /*remaining_playouts*/) {
+      return 2;
+    }
+    static BackupValue BackupThroughEdge(Node<NonPrefixPolicy>& node,
+                                         TriedEdge<NonPrefixPolicy>& edge,
+                                         const BackupValue& backup) {
+      node.stats.Add(backup.value);
+      edge.stats.Add(backup.value);
+      return {backup.value.Parent(), node.stats.bounds.Parent()};
+    }
+  };
+  GameGraph<NonPrefixPolicy> graph;
+  const NodeKey key{42};
+  const Move m0 = M(kFileA, kFileA);
+  const Move m1 = M(kFileB, kFileB);
+  const Move m2 = M(kFileC, kFileC);
+  ASSERT_TRUE(graph.InsertNode(
+      key, {.moves = {m0, m1, m2}, .priors = {0.5f, 0.3f, 0.2f}}));
+  const auto sel =
+      graph.SelectAndReserveEdge(key, TestParams(), /*stop_at_proven=*/false);
+  ASSERT_EQ(sel.status,
+            GameGraph<NonPrefixPolicy>::SelectResult::kEdgeSelected);
+  EXPECT_EQ(sel.move, m2);
+  auto snapshot = graph.SnapshotNode(key);
+  ASSERT_TRUE(snapshot);
+  ASSERT_EQ(snapshot->tried.size(), 3u);
+  EXPECT_EQ(snapshot->tried[0].in_flight, 0u);
+  EXPECT_EQ(snapshot->tried[1].in_flight, 0u);
+  EXPECT_EQ(snapshot->tried[2].in_flight, 1u);
+  EXPECT_EQ(snapshot->in_flight, 1u);
+  graph.BackupThroughEdge(key, m2, {.value = {.q = 0.5f}});
+  snapshot = graph.SnapshotNode(key);
+  ASSERT_TRUE(snapshot);
+  EXPECT_EQ(snapshot->in_flight, 0u);
+  EXPECT_EQ(snapshot->tried[2].in_flight, 0u);
+  EXPECT_EQ(snapshot->tried[2].stats.visits, 1u);
+}
+
 }  // namespace
 }  // namespace lczero::lc5
 
