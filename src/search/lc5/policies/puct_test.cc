@@ -83,7 +83,8 @@ PuctParams TestParams() {
           .cpuct_base = 100.0f,
           .cpuct_factor = 0.0f,
           .fpu_strategy = FpuStrategy::kAbsolute,
-          .fpu_value = 0.0f};
+          .fpu_value = 0.0f,
+          .sticky_endgames = false};
 }
 
 std::unique_ptr<SearchAlgorithm> MakeConfiguredEngine(
@@ -138,7 +139,8 @@ TEST(Lc5PuctTest, OptionDefaultsMatchParams) {
   EXPECT_EQ(params.moves_left.scaled_factor, defaults.moves_left.scaled_factor);
   EXPECT_EQ(params.moves_left.quadratic_factor,
             defaults.moves_left.quadratic_factor);
-  EXPECT_FALSE(params.sticky_endgames);
+  EXPECT_TRUE(defaults.sticky_endgames);
+  EXPECT_TRUE(params.sticky_endgames);
 }
 
 TEST(Lc5PuctTest, OptionsReachParams) {
@@ -148,13 +150,16 @@ TEST(Lc5PuctTest, OptionsReachParams) {
   parser.SetUciOption("FpuStrategy", "absolute");
   parser.SetUciOption("MovesLeft", "true");
   parser.SetUciOption("MovesLeftSlope", "0.01");
-  parser.SetUciOption("StickyEndgames", "true");
+  parser.SetUciOption("StickyEndgames", "false");
   const auto params = PuctParams::FromOptions(parser.GetOptionsDict(), kMlh);
   EXPECT_EQ(params.cpuct, 3.0f);
   EXPECT_EQ(params.fpu_strategy, FpuStrategy::kAbsolute);
   EXPECT_TRUE(params.moves_left.enabled);
   EXPECT_EQ(params.moves_left.slope, 0.01f);
-  EXPECT_TRUE(params.sticky_endgames);
+  EXPECT_FALSE(params.sticky_endgames);
+  parser.SetUciOption("StickyEndgames", "true");
+  EXPECT_TRUE(
+      PuctParams::FromOptions(parser.GetOptionsDict(), kMlh).sticky_endgames);
   // Without a moves-left head the option has no effect.
   EXPECT_FALSE(
       PuctParams::FromOptions(parser.GetOptionsDict(), MakeAttributes(false))
@@ -1065,10 +1070,10 @@ TEST(Lc5PuctTest, PuctDagEvictedChildDoesNotWipeOutParentEdgeOrProvenBounds) {
                         TerminalKind::kNonTerminal);
     EXPECT_TRUE(engine->GetNodeSummary(root.key).decided);
 
-    // Push `child.visits` above `edge.visits` via another path: `root`
-    // refreshes Q once without losing its proven bound, and on the next visit
-    // (where Q/D/M match and `child.visits == 6 > edge.visits == 4`, with
-    // looser `child` bounds than `edge`) descends without spinning.
+    // Push `child.visits` above `edge.visits` via another path: because `edge`
+    // is already proven and pinned to `ProvenValue(edge.bounds)`, visits from
+    // `root` do not short-circuit or spin against the looser unproven `child`
+    // and instead descend cleanly while keeping `root` decided.
     for (int i = 0; i < 4; ++i) {
       Visit other = MakeVisit(child);
       ASSERT_EQ(engine->RunVisit(other, metrics, false),
@@ -1076,19 +1081,15 @@ TEST(Lc5PuctTest, PuctDagEvictedChildDoesNotWipeOutParentEdgeOrProvenBounds) {
       engine->BackupVisit(other, {.q = 0.0f}, metrics,
                           TerminalKind::kNonTerminal);
     }
-    Visit q_sync = MakeVisit(root);
-    EXPECT_EQ(engine->RunVisit(q_sync, metrics, false),
-              SearchAlgorithm::RunResult::kCompleted);
-    EXPECT_EQ(q_sync.path.size(), 1u);
-    EXPECT_TRUE(engine->GetNodeSummary(root.key).decided);
-
-    Visit descend = MakeVisit(root);
-    EXPECT_EQ(engine->RunVisit(descend, metrics, false),
-              SearchAlgorithm::RunResult::kNeedsMaterialization);
-    EXPECT_EQ(descend.path.size(), 2u);
-    engine->BackupVisit(descend, {.q = 0.5f}, metrics,
-                        TerminalKind::kNonTerminal);
-    EXPECT_TRUE(engine->GetNodeSummary(root.key).decided);
+    for (int i = 0; i < 2; ++i) {
+      Visit descend = MakeVisit(root);
+      EXPECT_EQ(engine->RunVisit(descend, metrics, false),
+                SearchAlgorithm::RunResult::kNeedsMaterialization);
+      EXPECT_EQ(descend.path.size(), 2u);
+      engine->BackupVisit(descend, {.q = 0.5f}, metrics,
+                          TerminalKind::kNonTerminal);
+      EXPECT_TRUE(engine->GetNodeSummary(root.key).decided);
+    }
   }
 }
 
@@ -1230,6 +1231,179 @@ TEST(Lc5PuctTest, PuctDagTtAndDivergenceShortCircuitAndConcurrentInFlight) {
   EXPECT_EQ(in_flight_2.path.size(), 2u);
   engine->CancelVisit(in_flight_2);
   engine->CancelVisit(in_flight_1);
+}
+
+TEST(Lc5PuctTest, ProvenLossGetsZeroExplorationAndDoesNotBeatLowFpu) {
+  auto params = TestParams();
+  params.cpuct = 10.0f;
+  params.sticky_endgames = true;
+  // Edge A has huge prior (0.99) but is a proven loss; edge B has tiny prior
+  // (0.01) and Q = -0.5. Without zeroing U on proven losses, A's exploration
+  // bonus (+7.0) would overwhelm its -1 utility and waste visits.
+  Node node = MakeBoundedNode(2, {kLoss, GameResultBounds{}});
+  node.edges[0].prior = 0.99f;
+  node.edges[1].prior = 0.01f;
+  node.tried[0].stats.q = -1.0f;
+  node.tried[1].stats.q = -0.5f;
+  EXPECT_EQ(TestPolicy::PickEdgeToVisit(node, params), 1u);
+
+  // Even when reduction FPU drops below -1.0 (e.g. losing root Q = -0.95 with
+  // an in-flight sibling), non-losing tried or untried edges still beat a
+  // proven loss.
+  params.cpuct = 1.0f;
+  params.fpu_strategy = FpuStrategy::kReduction;
+  params.fpu_value = 0.33f;
+  Node losing_fpu{
+      .stats = {.visits = 20, .q = -0.95f},
+      .edges = {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.49f),
+                MakeEdge(kFileC, 0.01f)},
+      .tried = {{.stats = {.visits = 10, .q = -1.0f, .bounds = kLoss}},
+                {.in_flight = 6}}};
+  // Edge B has fpu < -1.0 and small U (total < -1.0), yet beats proven-loss A.
+  EXPECT_EQ(TestPolicy::PickEdgeToVisit(losing_fpu, params), 1u);
+}
+
+TEST(Lc5PuctTest, GetTopEdgeVisitsAndBestMoveHandleProvenBoundsSafely) {
+  auto params = TestParams();
+  params.sticky_endgames = true;
+  Node node = MakeBoundedNode(
+      3, {WithPlies(kLoss, 2), GameResultBounds{}, GameResultBounds{}});
+  node.tried[0].stats.visits = 100;
+  node.tried[1].stats.visits = 10;
+  node.tried[2].stats.visits = 8;
+  EXPECT_EQ(TestPolicy::GetTopEdgeVisits(node, params),
+            (std::pair<uint64_t, uint64_t>{10u, 8u}));
+
+  // Without sticky_endgames, raw visit counts are used.
+  params.sticky_endgames = false;
+  EXPECT_EQ(TestPolicy::GetTopEdgeVisits(node, params),
+            (std::pair<uint64_t, uint64_t>{100u, 10u}));
+
+  // When a node is a proven draw ({0, 0}), GetBestMove picks the proven-draw
+  // edge ({0, 0}) over a more-visited semi-proven {-1, 0} edge that could lose,
+  // and GetTopEdgeVisits reports {best_visits, 0}.
+  params.sticky_endgames = true;
+  Node proven_draw = MakeBoundedNode(
+      2, {GameResultBounds{.lower = -1, .upper = 0}, WithPlies(kDraw, 2)});
+  proven_draw.stats.bounds = kDraw;
+  proven_draw.tried[0].stats.visits = 100;
+  proven_draw.tried[0].stats.q = 0.3f;
+  proven_draw.tried[1].stats.visits = 5;
+  proven_draw.tried[1].stats.q = 0.0f;
+  EXPECT_EQ(TestPolicy::GetBestMove(proven_draw, params),
+            proven_draw.edges[1].move);
+  EXPECT_EQ(TestPolicy::GetTopEdgeVisits(proven_draw, params),
+            (std::pair<uint64_t, uint64_t>{5u, 0u}));
+}
+
+TEST(Lc5PuctTest, AdjustForTerminalRemovesPreProofDilutionAndResistsLagging) {
+  const VisitOrigin root = StartOrigin();
+  const Move move_a = M(kFileA, kFileA);
+  const Move move_b = M(kFileB, kFileB);
+  VisitOrigin mid = root;
+  mid.history.Append(move_a);
+  mid.key = MakeNodeKey(mid.history, 7);
+  auto mid_legal = mid.history.Last().GetBoard().GenerateLegalMoves();
+  absl::c_sort(mid_legal,
+               [](Move a, Move b) { return a.raw_data() < b.raw_data(); });
+  const Move mid_m0 = mid_legal[0];
+  const Move mid_m1 = mid_legal[1];
+  VisitOrigin mate_leaf = mid;
+  mate_leaf.history.Append(mid_m1);
+  mate_leaf.key = MakeNodeKey(mate_leaf.history, 7);
+  Metrics metrics;
+
+  for (const std::string_view name : {"puct", "puct-dag"}) {
+    SCOPED_TRACE(name);
+    auto engine = MakeConfiguredEngine(name, /*sticky_endgames=*/true);
+    // Root has two moves; move_a leads to `mid`, move_b is unexplored.
+    ASSERT_TRUE(engine->InsertNode(root.key, {.leaf = {.q = 0.0f},
+                                              .moves = {move_a, move_b},
+                                              .priors = {0.9f, 0.1f}}));
+    // `mid` has mid_m0 (high prior, non-terminal) and mid_m1 (mate in 1).
+    ASSERT_TRUE(engine->InsertNode(mid.key, {.leaf = {.q = 0.0f},
+                                             .moves = {mid_m0, mid_m1},
+                                             .priors = {0.8f, 0.2f}}));
+    ASSERT_TRUE(engine->InsertNode(
+        mate_leaf.key, {.terminal = TerminalKind::kCheckmate,
+                        .leaf = TerminalValue(TerminalKind::kCheckmate),
+                        .moves = {},
+                        .priors = {}}));
+
+    // In `puct-dag`, the first visit on untried `root -> mid` short-circuits to
+    // sync `mid`'s existing leaf value (1 extra visit on `root -> move_a`).
+    const int base_edge_visits = name == "puct-dag" ? 3 : 2;
+    if (name == "puct-dag") {
+      Visit sync = MakeVisit(root);
+      ASSERT_EQ(engine->RunVisit(sync, metrics, false),
+                SearchAlgorithm::RunResult::kCompleted);
+      ASSERT_EQ(sync.path.size(), 1u);
+    }
+
+    // Start both `v1` and a concurrent `lagging` visit along root -> mid ->
+    // mid_m0 (0.8, then 0.8 * sqrt(1) / 2 = 0.4 > 0.2) BEFORE mid is proven.
+    Visit v1 = MakeVisit(root);
+    ASSERT_EQ(engine->RunVisit(v1, metrics, false),
+              SearchAlgorithm::RunResult::kNeedsMaterialization);
+    ASSERT_EQ(v1.path.size(), 2u);
+    ASSERT_EQ(v1.path[1].move, mid_m0);
+
+    Visit lagging = MakeVisit(root);
+    ASSERT_EQ(engine->RunVisit(lagging, metrics, false),
+              SearchAlgorithm::RunResult::kNeedsMaterialization);
+    ASSERT_EQ(lagging.path.size(), 2u);
+    ASSERT_EQ(lagging.path[0].move, move_a);
+    ASSERT_EQ(lagging.path[1].move, mid_m0);
+
+    // `v1` finishes first with a bad value for mid (-0.5 -> +0.5 at root),
+    // diluting mid and root->mid before the mate is found.
+    engine->BackupVisit(v1, {.q = 0.5f}, metrics, TerminalKind::kNonTerminal);
+
+    // Visit 2 goes root -> mid -> mid_m1 -> mate_leaf (proves mid = +1 win,
+    // root->mid = -1 loss) while `lagging` is still in flight.
+    Visit v2 = MakeVisit(root);
+    ASSERT_EQ(engine->RunVisit(v2, metrics, false),
+              SearchAlgorithm::RunResult::kCompleted);
+    ASSERT_EQ(v2.path.size(), 2u);
+    ASSERT_EQ(v2.path[1].move, mid_m1);
+
+    // `mid` is now proven win (+1, mate in 1); its ThinkingInfo shows mate 1.
+    ThinkingInfo mid_info;
+    engine->FillThinkingInfo(mid, mid_info);
+    EXPECT_EQ(mid_info.mate, 1);
+
+    // `root->move_a` is now proven loss, so `root`'s best move is move_b
+    // (untried) and `GetNodeSummary` excludes proven-loss move_a's visits.
+    NodeSummary root_summary = engine->GetNodeSummary(root.key);
+    EXPECT_FALSE(root_summary.decided);
+    EXPECT_EQ(root_summary.best_move, move_b);
+    EXPECT_EQ(root_summary.best_edge_visits, 0u);
+    EXPECT_EQ(root_summary.second_edge_visits, 0u);
+
+    // Because `root`'s pre-proof visits through move_a were adjusted to -1.0,
+    // root's own stats reflect exact loss on move_a:
+    // (0 + base_edge_visits * -1) / (base_edge_visits + 1).
+    ThinkingInfo root_info;
+    engine->FillThinkingInfo(root, root_info);
+    ASSERT_TRUE(root_info.score);
+    EXPECT_EQ(*root_info.score,
+              CentipawnsFromQ(-static_cast<float>(base_edge_visits) /
+                              static_cast<float>(base_edge_visits + 1)));
+
+    // Now finish the lagging visit with an unproven optimistic leaf: monotonic
+    // bounds and exact proven values keep `mid` proven and add another exact
+    // -1.0 visit to root without corrupting or double-adjusting.
+    engine->BackupVisit(lagging, {.q = 0.8f}, metrics,
+                        TerminalKind::kNonTerminal);
+    root_summary = engine->GetNodeSummary(root.key);
+    EXPECT_EQ(root_summary.best_move, move_b);
+    ThinkingInfo after_lagging;
+    engine->FillThinkingInfo(root, after_lagging);
+    ASSERT_TRUE(after_lagging.score);
+    EXPECT_EQ(*after_lagging.score,
+              CentipawnsFromQ(-static_cast<float>(base_edge_visits + 1) /
+                              static_cast<float>(base_edge_visits + 2)));
+  }
 }
 
 }  // namespace

@@ -295,24 +295,18 @@ template <typename P>
 NodeSummary PolicyAlgorithm<P>::GetNodeSummary(NodeKey key) const {
   const auto node = graph_.SnapshotNode(key);
   if (!node) return {};
-  NodeSummary summary{
+  const auto [best_edge_visits, second_edge_visits] =
+      P::GetTopEdgeVisits(*node, params_);
+  return {
       .materialized = true,
       .visits = node->stats.visits,
       .edges = node->edges.size(),
+      .best_edge_visits = best_edge_visits,
+      .second_edge_visits = second_edge_visits,
       .best_move =
           node->edges.empty() ? Move{} : P::GetBestMove(*node, params_),
       .decided = P::IsNodeDecided(*node, params_),
   };
-  for (const auto& tried : node->tried) {
-    const uint64_t visits = tried.stats.visits;
-    if (visits > summary.best_edge_visits) {
-      summary.second_edge_visits =
-          std::exchange(summary.best_edge_visits, visits);
-    } else {
-      summary.second_edge_visits = std::max(summary.second_edge_visits, visits);
-    }
-  }
-  return summary;
 }
 
 template <typename P>

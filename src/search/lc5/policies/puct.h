@@ -34,9 +34,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <tuple>
+#include <utility>
 
 #include "chess/callbacks.h"
 #include "neural/backend.h"
@@ -79,7 +81,7 @@ struct PuctParams {
   MovesLeft moves_left = {};
   // Use proven bounds in selection, the move choice, early stopping and
   // mate scores. Bounds are tracked either way.
-  bool sticky_endgames = false;
+  bool sticky_endgames = true;
 
   static void Populate(OptionsParser* options);
   // Moves-left stays off if the backend has no moves-left head.
@@ -104,9 +106,17 @@ struct PuctPolicy {
   // parent's.
   using NodeStats = ValueStats;
   using EdgeStats = ValueStats;
+  struct TerminalAdjustment {
+    VisitValue delta{};
+    uint32_t visits = 0;
+    TerminalAdjustment Parent() const {
+      return {{-delta.q, delta.d, delta.m}, visits};
+    }
+  };
   struct BackupValue {
     VisitValue value;
     GameResultBounds bounds = {};
+    TerminalAdjustment adjustment = {};
     // Single-visit leaf sample in the same frame as `value`, used when a DAG
     // edge averages one new sample instead of replacing its cached child mean.
     VisitValue sample = {};
@@ -114,6 +124,14 @@ struct PuctPolicy {
     // single-visit sample (repetition, newly installed leaf, or stale leaf).
     uint32_t child_visits = 0;
   };
+
+  // Exact value corresponding to proven `bounds`.
+  static VisitValue ProvenValue(const GameResultBounds& bounds) {
+    assert(bounds.Proven());
+    return {.q = static_cast<float>(bounds.lower),
+            .d = bounds.lower == 0 ? 1.0f : 0.0f,
+            .m = static_cast<float>(bounds.plies)};
+  }
 
   // Seeds a newly materialized node's statistics and bounds from `eval`.
   static void InitNodeStats(Node<Self>& node, const NodeEval& eval) {
@@ -136,6 +154,7 @@ struct PuctPolicy {
   static BackupValue MakeSkipBackup(const BackupValue& backup) {
     return {.value = backup.value.Parent(),
             .bounds = backup.bounds.Parent(),
+            .adjustment = backup.adjustment.Parent(),
             .sample = backup.sample.Parent()};
   }
   // Sent to the parent during backprop when a node is missing from the graph
@@ -164,10 +183,18 @@ struct PuctPolicy {
   static bool IsNodeDecided(const Node<Self>& node, const Params& params) {
     return params.sticky_endgames && node.stats.bounds.Proven();
   }
+  // The index of the best move in `node.edges`.
+  static size_t GetBestMoveIndex(const Node<Self>& node, const Params& params);
   // The PV and bestmove move (`node` has edges): most visits, then best Q,
   // then PreferOnTie. With StickyEndgames, a proven win comes first (shortest
   // first) and a proven loss last (longest first).
-  static Move GetBestMove(const Node<Self>& node, const Params& params);
+  static Move GetBestMove(const Node<Self>& node, const Params& params) {
+    return node.edges[GetBestMoveIndex(node, params)].move;
+  }
+  // Top two contending edge visit counts for smart pruning; excludes proven
+  // losses when StickyEndgames is enabled and the node is not decided.
+  static std::pair<uint64_t, uint64_t> GetTopEdgeVisits(const Node<Self>& node,
+                                                        const Params& params);
   // Fills the score and WDL of `info` if the node has visits; with
   // StickyEndgames, a proven win or loss as a mate score instead.
   static void FillThinkingInfo(const Node<Self>& node, const Params& params,
@@ -176,21 +203,47 @@ struct PuctPolicy {
  protected:
   // Adds a leaf visit directly to `node` (no outgoing edge). A terminal node
   // takes the leaf's bounds; a non-terminal node keeps the bounds from its
-  // edges.
+  // edges. Proven nodes keep their exact proven value.
   static void BackupLeafNode(Node<Self>& node, const BackupValue& backup) {
-    node.stats.Add(backup.value);
-    if (node.edges.empty()) node.stats.bounds = backup.bounds;
+    if (node.edges.empty()) TightenBounds(node.stats.bounds, backup.bounds);
+    if (node.stats.bounds.Proven()) {
+      ++node.stats.visits;
+      node.stats.SetExact(ProvenValue(node.stats.bounds));
+    } else {
+      node.stats.Add(backup.value);
+    }
   }
 
-  // Updates `edge`'s bounds and, if they changed, recomputes `node`'s bounds
-  // from its edges.
+  // Tightens `edge`'s bounds monotonically and, if they changed, recomputes
+  // `node`'s bounds from its edges.
   static void UpdateEdgeBounds(Node<Self>& node, TriedEdge<Self>& edge,
                                const GameResultBounds& bounds) {
     assert(!node.edges.empty());
-    if (edge.stats.bounds != bounds) {
-      edge.stats.bounds = bounds;
+    if (TightenBounds(edge.stats.bounds, bounds)) {
       node.stats.bounds = ComputeBoundsFromEdges(node);
     }
+  }
+
+  static bool TightenBounds(GameResultBounds& current,
+                            const GameResultBounds& incoming) {
+    const int8_t lower = std::max(current.lower, incoming.lower);
+    const int8_t upper = std::min(current.upper, incoming.upper);
+    if (lower > upper) return false;
+    uint8_t plies = 0;
+    if (lower == upper) {
+      if (current.Proven() && incoming.Proven()) {
+        plies = std::min(current.plies, incoming.plies);
+      } else if (current.Proven()) {
+        plies = current.plies;
+      } else if (incoming.Proven()) {
+        plies = incoming.plies;
+      }
+    }
+    const GameResultBounds tightened{
+        .lower = lower, .upper = upper, .plies = plies};
+    if (current == tightened) return false;
+    current = tightened;
+    return true;
   }
 
  private:
@@ -205,15 +258,23 @@ size_t PuctPolicy<Self>::PickEdgeToVisit(const Node<Self>& node,
   assert(!node.edges.empty());
   const NodeStats& stats = node.stats;
 
+  const auto is_proven_loss = [&](const TriedEdge<Self>& tried) {
+    return params.sticky_endgames && tried.stats.bounds.Proven() &&
+           tried.stats.bounds.lower == -1;
+  };
+
   // Started visits (completed plus in flight) count in the parent's totals,
   // sqrt(N) and the FPU visited policy, as well as in the edge's own U.
-  // Only tried edges have been started, so the sums only need that prefix.
+  // Proven losses contribute zero policy so they neither depress FPU nor
+  // receive exploration visits (matching classic's SetP(0)).
   uint64_t children_visits_started = 0;
   float visited_policy = 0.0f;
   for (size_t i = 0; i < node.tried.size(); ++i) {
     const uint32_t n = node.tried[i].VisitsStarted();
     children_visits_started += n;
-    if (n > 0) visited_policy += node.edges[i].prior;
+    if (n > 0 && !is_proven_loss(node.tried[i])) {
+      visited_policy += node.edges[i].prior;
+    }
   }
 
   const float cpuct =
@@ -251,19 +312,32 @@ size_t PuctPolicy<Self>::PickEdgeToVisit(const Node<Self>& node,
     const float prior = node.edges[i].prior;
     if (i >= node.tried.size()) return fpu + puct_mult * prior;
     const auto& tried = node.tried[i];
-    return utility(tried) + puct_mult * prior / (1.0f + tried.VisitsStarted());
+    const float exploration =
+        is_proven_loss(tried)
+            ? 0.0f
+            : puct_mult * prior / (1.0f + tried.VisitsStarted());
+    return utility(tried) + exploration;
   };
 
   const auto pick_best = [&](size_t count) {
-    size_t best = 0;
-    float best_score = score(0);
-    for (size_t i = 1; i < count; ++i) {
-      // Ties keep the lower index, which PreferOnTie prefers.
-      if (const float s = score(i); s > best_score) {
+    size_t best = node.edges.size();
+    bool best_is_non_loss = false;
+    float best_score = -std::numeric_limits<float>::infinity();
+    for (size_t i = 0; i < count; ++i) {
+      const bool non_loss =
+          i >= node.tried.size() || !is_proven_loss(node.tried[i]);
+      if (best_is_non_loss && !non_loss) continue;
+      const float s = score(i);
+      // Non-losing edges strictly outrank proven losses even when reduction FPU
+      // dips below -1; ties within a tier keep the lower index (PreferOnTie).
+      if (best == node.edges.size() || (non_loss && !best_is_non_loss) ||
+          s > best_score) {
         best = i;
+        best_is_non_loss = non_loss;
         best_score = s;
       }
     }
+    assert(best < node.edges.size());
     return best;
   };
 
@@ -280,33 +354,77 @@ std::optional<VisitValue> PuctPolicy<Self>::GetProvenNodeValue(
     const Node<Self>& node, const Params& params) {
   const GameResultBounds& bounds = node.stats.bounds;
   if (!params.sticky_endgames || !bounds.Proven()) return std::nullopt;
-  return VisitValue{.q = static_cast<float>(bounds.lower),
-                    .d = bounds.lower == 0 ? 1.0f : 0.0f,
-                    .m = static_cast<float>(bounds.plies)};
+  return ProvenValue(bounds);
 }
 
 template <typename Self>
-Move PuctPolicy<Self>::GetBestMove(const Node<Self>& node,
-                                   const Params& params) {
+size_t PuctPolicy<Self>::GetBestMoveIndex(const Node<Self>& node,
+                                          const Params& params) {
   assert(!node.edges.empty());
+  const bool node_cannot_win =
+      params.sticky_endgames && node.stats.bounds.upper <= 0;
   const auto rank = [&](const LegalEdge& edge) {
-    const size_t i = &edge - node.edges.data();
+    const size_t i = static_cast<size_t>(&edge - node.edges.data());
     const EdgeStats s = i < node.tried.size() && node.tried[i].stats.visits > 0
                             ? node.tried[i].stats
                             : EdgeStats{};
-    const int outcome =
-        params.sticky_endgames && s.bounds.Proven() ? s.bounds.lower : 0;
-    return std::tuple(outcome, -outcome * s.bounds.plies, s.visits, s.Q());
+    int outcome = 0;
+    int plies_rank = 0;
+    if (params.sticky_endgames && s.bounds.Proven()) {
+      if (s.bounds.lower == 1) {
+        outcome = 2;
+        plies_rank = -static_cast<int>(s.bounds.plies);
+      } else if (s.bounds.lower == -1) {
+        outcome = -1;
+        plies_rank = static_cast<int>(s.bounds.plies);
+      } else if (node_cannot_win) {
+        outcome = 1;
+      }
+    }
+    const float q =
+        params.sticky_endgames
+            ? std::clamp<float>(s.Q(), s.bounds.lower, s.bounds.upper)
+            : s.Q();
+    return std::tuple(outcome, plies_rank, s.visits, q);
   };
   // Untried edges share empty stats and are sorted by PreferOnTie, so the first
   // one ties all later ones and wins the tie.
   const std::span candidates(
       node.edges.data(), std::min(node.tried.size() + 1, node.edges.size()));
-  return absl::c_max_element(candidates,
-                             [&](const LegalEdge& a, const LegalEdge& b) {
-                               return rank(a) < rank(b);
-                             })
-      ->move;
+  return static_cast<size_t>(
+      absl::c_max_element(candidates,
+                          [&](const LegalEdge& a, const LegalEdge& b) {
+                            return rank(a) < rank(b);
+                          }) -
+      candidates.begin());
+}
+
+template <typename Self>
+std::pair<uint64_t, uint64_t> PuctPolicy<Self>::GetTopEdgeVisits(
+    const Node<Self>& node, const Params& params) {
+  if (node.tried.empty()) return {0, 0};
+  if (params.sticky_endgames && node.stats.bounds.Proven()) {
+    const size_t best_index = GetBestMoveIndex(node, params);
+    const uint64_t best_visits = best_index < node.tried.size()
+                                     ? node.tried[best_index].stats.visits
+                                     : 0;
+    return {best_visits, 0};
+  }
+  uint64_t best_visits = 0;
+  uint64_t second_visits = 0;
+  for (const auto& tried : node.tried) {
+    if (params.sticky_endgames && tried.stats.bounds.Proven() &&
+        tried.stats.bounds.lower == -1) {
+      continue;
+    }
+    const uint64_t visits = tried.stats.visits;
+    if (visits > best_visits) {
+      second_visits = std::exchange(best_visits, visits);
+    } else {
+      second_visits = std::max(second_visits, visits);
+    }
+  }
+  return {best_visits, second_visits};
 }
 
 template <typename Self>

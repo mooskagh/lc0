@@ -55,29 +55,11 @@ namespace {
 struct PuctDag : PuctPolicy<PuctDag> {
   static constexpr std::string_view kName = "puct-dag";
 
-  // Merges `incoming` into `current` monotonically; returns `current` unchanged
-  // if `incoming` is looser or inconsistent with a prior proven bound.
-  static GameResultBounds MergeBounds(const GameResultBounds& current,
-                                      const GameResultBounds& incoming) {
-    const int8_t lower = std::max(current.lower, incoming.lower);
-    const int8_t upper = std::min(current.upper, incoming.upper);
-    if (lower > upper) return current;
-    uint8_t plies = 0;
-    if (lower == upper) {
-      if (current.Proven() && incoming.Proven()) {
-        plies = std::min(current.plies, incoming.plies);
-      } else if (current.Proven()) {
-        plies = current.plies;
-      } else if (incoming.Proven()) {
-        plies = incoming.plies;
-      }
-    }
-    return {.lower = lower, .upper = upper, .plies = plies};
-  }
-
-  static bool HasTighterBounds(const GameResultBounds& candidate,
-                               const GameResultBounds& cached) {
-    return MergeBounds(cached, candidate) != cached;
+  static VisitValue CurrentNodeValue(const Node<PuctDag>& node) {
+    const ValueStats& stats = node.stats;
+    return stats.bounds.Proven()
+               ? ProvenValue(stats.bounds)
+               : VisitValue{.q = stats.Q(), .d = stats.D(), .m = stats.M()};
   }
 
   // Sent to the parent during backprop: the node's current mean, bounds, and
@@ -85,22 +67,14 @@ struct PuctDag : PuctPolicy<PuctDag> {
   static BackupValue MakeCurrentBackup(const Node<PuctDag>& node,
                                        const VisitValue& sample) {
     const ValueStats& stats = node.stats;
-    return {
-        .value =
-            VisitValue{.q = stats.Q(), .d = stats.D(), .m = stats.M()}.Parent(),
-        .bounds = stats.bounds.Parent(),
-        .sample = sample,
-        .child_visits = stats.visits};
+    return {.value = CurrentNodeValue(node).Parent(),
+            .bounds = stats.bounds.Parent(),
+            .sample = sample,
+            .child_visits = stats.visits};
   }
 
   static BackupValue MakeCurrentBackup(const Node<PuctDag>& node) {
-    const ValueStats& stats = node.stats;
-    const VisitValue parent_value =
-        VisitValue{.q = stats.Q(), .d = stats.D(), .m = stats.M()}.Parent();
-    return {.value = parent_value,
-            .bounds = stats.bounds.Parent(),
-            .sample = parent_value,
-            .child_visits = stats.visits};
+    return MakeCurrentBackup(node, CurrentNodeValue(node).Parent());
   }
 
   // Short-circuits descent at a transposed child whose stats or bounds have
@@ -120,11 +94,15 @@ struct PuctDag : PuctPolicy<PuctDag> {
     const ValueStats& stats = node.stats;
     if (stats.visits == 0) return std::nullopt;
     if (incoming_edge_stats.visits == 0) return MakeCurrentBackup(node);
+    GameResultBounds tightened = incoming_edge_stats.bounds;
     if ((stats.bounds.Proven() || stats.visits > incoming_edge_stats.visits) &&
-        HasTighterBounds(stats.bounds.Parent(), incoming_edge_stats.bounds)) {
+        TightenBounds(tightened, stats.bounds.Parent())) {
       return MakeCurrentBackup(node);
     }
-    if (stats.visits <= incoming_edge_stats.visits) return std::nullopt;
+    if (incoming_edge_stats.bounds.Proven() ||
+        stats.visits <= incoming_edge_stats.visits) {
+      return std::nullopt;
+    }
 
     const float q_diff = std::abs(stats.Q() + incoming_edge_stats.Q());
     const float d_diff = std::abs(stats.D() - incoming_edge_stats.D());
@@ -156,14 +134,19 @@ struct PuctDag : PuctPolicy<PuctDag> {
                                        const BackupValue& backup) {
     ValueStats& stats = node.stats;
     ValueStats& edge_stats = edge.stats;
-    if (backup.child_visits <= edge_stats.visits && !backup.bounds.Proven()) {
+    UpdateEdgeBounds(node, edge, backup.bounds);
+    if (backup.child_visits <= edge_stats.visits && !backup.bounds.Proven() &&
+        !edge_stats.bounds.Proven()) {
       stats.Add(backup.sample);
       edge_stats.Add(backup.sample);
-      UpdateEdgeBounds(node, edge,
-                       MergeBounds(edge_stats.bounds, backup.bounds));
+      if (stats.bounds.Proven()) {
+        stats.SetExact(ProvenValue(stats.bounds));
+      }
       return MakeCurrentBackup(node, backup.sample.Parent());
     }
-    const VisitValue& value = backup.value;
+    const VisitValue value = edge_stats.bounds.Proven()
+                                 ? ProvenValue(edge_stats.bounds)
+                                 : backup.value;
     const double n = static_cast<double>(edge_stats.visits++);
     const double total = static_cast<double>(++stats.visits);
     stats.q = std::clamp(
@@ -180,10 +163,10 @@ struct PuctDag : PuctPolicy<PuctDag> {
         0.0f, static_cast<float>(
                   stats.m +
                   ((n + 1.0) * value.m - n * edge_stats.m - stats.m) / total));
-    edge_stats.q = value.q;
-    edge_stats.d = value.d;
-    edge_stats.m = value.m;
-    UpdateEdgeBounds(node, edge, MergeBounds(edge_stats.bounds, backup.bounds));
+    edge_stats.SetExact(value);
+    if (stats.bounds.Proven()) {
+      stats.SetExact(ProvenValue(stats.bounds));
+    }
     return MakeCurrentBackup(node, backup.sample.Parent());
   }
 };
