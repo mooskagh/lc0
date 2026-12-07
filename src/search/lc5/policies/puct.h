@@ -107,6 +107,12 @@ struct PuctPolicy {
   struct BackupValue {
     VisitValue value;
     GameResultBounds bounds = {};
+    // Single-visit leaf sample in the same frame as `value`, used when a DAG
+    // edge averages one new sample instead of replacing its cached child mean.
+    VisitValue sample = {};
+    // Visits of the materialized child node that produced `value`, or 0 for a
+    // single-visit sample (repetition, newly installed leaf, or stale leaf).
+    uint32_t child_visits = 0;
   };
 
   // Seeds a newly materialized node's statistics and bounds from `eval`.
@@ -120,18 +126,24 @@ struct PuctPolicy {
   // Starts backprop from a leaf; `exact` (non-repetition terminals, proven
   // nodes) sets proven bounds.
   static BackupValue MakeLeafBackup(const VisitValue& value, bool exact) {
-    return {value, exact ? GameResultBounds::Exact(value.q, value.m)
-                         : GameResultBounds{}};
+    return {.value = value,
+            .bounds = exact ? GameResultBounds::Exact(value.q, value.m)
+                            : GameResultBounds{},
+            .sample = value};
   }
   // Sent to the parent during backprop when skipping a node update (an
   // in-search repetition leaf, or a leaf already counted at install).
   static BackupValue MakeSkipBackup(const BackupValue& backup) {
-    return {backup.value.Parent(), backup.bounds.Parent()};
+    return {.value = backup.value.Parent(),
+            .bounds = backup.bounds.Parent(),
+            .sample = backup.sample.Parent()};
   }
   // Sent to the parent during backprop when a node is missing from the graph
   // (evicted before backup): forwards the flipped value without bounds.
   static BackupValue MakeStaleBackup(const BackupValue& backup) {
-    return {backup.value.Parent(), GameResultBounds{}};
+    return {.value = backup.value.Parent(),
+            .bounds = GameResultBounds{},
+            .sample = backup.sample.Parent()};
   }
 
   // The edge index to visit next; `node` is materialized, non-terminal, with
