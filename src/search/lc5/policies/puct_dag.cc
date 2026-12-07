@@ -26,6 +26,8 @@
 */
 
 #include <algorithm>
+#include <cmath>
+#include <optional>
 #include <string_view>
 
 #include "search/lc5/graph/graph.h"
@@ -44,12 +46,12 @@ namespace {
 // current value to its parent, so a parent sees everything its child learned,
 // also through other parents.
 //
-// A cached value refreshes only when a visit goes through that edge.
-// Single-visit path-dependent or re-materialized samples
+// When an edge enters an already-evaluated or diverged transposed child,
+// GetDivergentChildBackup refreshes the parent edge in place without an NN
+// evaluation. Single-visit path-dependent or re-materialized samples
 // (child_visits <= edge.visits, unproven) average a single sample into the edge
 // and node so in-search 2-fold repetitions and child evictions never wipe out
-// prior visits. With a short HistoryKeyLength, more positions share a node and
-// its value.
+// prior visits.
 struct PuctDag : PuctPolicy<PuctDag> {
   static constexpr std::string_view kName = "puct-dag";
 
@@ -73,6 +75,11 @@ struct PuctDag : PuctPolicy<PuctDag> {
     return {.lower = lower, .upper = upper, .plies = plies};
   }
 
+  static bool HasTighterBounds(const GameResultBounds& candidate,
+                               const GameResultBounds& cached) {
+    return MergeBounds(cached, candidate) != cached;
+  }
+
   // Sent to the parent during backprop: the node's current mean, bounds, and
   // visit count, paired with the single-visit `sample` in the parent's frame.
   static BackupValue MakeCurrentBackup(const Node<PuctDag>& node,
@@ -84,6 +91,49 @@ struct PuctDag : PuctPolicy<PuctDag> {
         .bounds = stats.bounds.Parent(),
         .sample = sample,
         .child_visits = stats.visits};
+  }
+
+  static BackupValue MakeCurrentBackup(const Node<PuctDag>& node) {
+    const ValueStats& stats = node.stats;
+    const VisitValue parent_value =
+        VisitValue{.q = stats.Q(), .d = stats.D(), .m = stats.M()}.Parent();
+    return {.value = parent_value,
+            .bounds = stats.bounds.Parent(),
+            .sample = parent_value,
+            .child_visits = stats.visits};
+  }
+
+  // Short-circuits descent at a transposed child whose stats or bounds have
+  // diverged from the parent's cached `incoming_edge_stats` (matching
+  // dag_classic's ShouldStopPickingHere), refreshing the parent edge without
+  // descending to a leaf or paying an NN evaluation. Bounds divergence triggers
+  // only when the child carries strictly tighter bounds than the edge (so an
+  // evicted and re-materialized child with looser bounds never short-circuits
+  // or spins).
+  static std::optional<BackupValue> GetDivergentChildBackup(
+      const Node<PuctDag>& node, const EdgeStats& incoming_edge_stats,
+      const Params& /*params*/) {
+    constexpr float kQDiffLimit = 0.01f;
+    constexpr float kDDiffLimit = 0.01f;
+    constexpr float kMDiffLimit = 2.0f;
+
+    const ValueStats& stats = node.stats;
+    if (stats.visits == 0) return std::nullopt;
+    if (incoming_edge_stats.visits == 0) return MakeCurrentBackup(node);
+    if ((stats.bounds.Proven() || stats.visits > incoming_edge_stats.visits) &&
+        HasTighterBounds(stats.bounds.Parent(), incoming_edge_stats.bounds)) {
+      return MakeCurrentBackup(node);
+    }
+    if (stats.visits <= incoming_edge_stats.visits) return std::nullopt;
+
+    const float q_diff = std::abs(stats.Q() + incoming_edge_stats.Q());
+    const float d_diff = std::abs(stats.D() - incoming_edge_stats.D());
+    const float m_diff = std::abs((stats.M() + 1.0f) - incoming_edge_stats.M());
+    if (q_diff >= kQDiffLimit || d_diff >= kDDiffLimit ||
+        m_diff >= kMDiffLimit) {
+      return MakeCurrentBackup(node);
+    }
+    return std::nullopt;
   }
 
   static BackupValue BackupLeaf(Node<PuctDag>& node,
