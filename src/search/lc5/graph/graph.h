@@ -38,6 +38,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -119,12 +120,14 @@ class GameGraph {
   SelectResult SelectAndReserveEdge(
       NodeKey key, const typename P::Params& params, bool stop_at_proven,
       uint16_t epoch = 0,
-      const typename P::EdgeStats* incoming_edge_stats = nullptr);
+      const typename P::EdgeStats* incoming_edge_stats = nullptr,
+      uint64_t remaining_playouts = std::numeric_limits<uint64_t>::max());
 
   // Releases `move` (in_flight -= 1) and selects and reserves an edge
   // (in_flight += 1); returns the selected move.
-  Move ReselectAndReserveEdge(NodeKey key, Move move,
-                              const typename P::Params& params);
+  Move ReselectAndReserveEdge(
+      NodeKey key, Move move, const typename P::Params& params,
+      uint64_t remaining_playouts = std::numeric_limits<uint64_t>::max());
 
   // Updates a leaf node (no outgoing edge reservation); returns the backup
   // value for the parent, or nullopt if the node is absent.
@@ -198,7 +201,7 @@ class GameGraph {
   // Reserves the edge at `index` (in_flight += 1) and returns its move.
   static Move ReserveEdgeLocked(Shard& shard, Node& node, size_t index)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(shard.mutex) {
-    if (index == node.tried.size()) node.tried.emplace_back();
+    if (index >= node.tried.size()) node.tried.resize(index + 1);
     Tried& tried = node.tried[index];
     assert(tried.in_flight < kMaxActiveVisitsLimit);
     ++tried.in_flight;
@@ -324,7 +327,8 @@ void GameGraph<P>::TouchNode(NodeKey key, uint16_t epoch) {
 template <typename P>
 SelectResult<P> GameGraph<P>::SelectAndReserveEdge(
     NodeKey key, const typename P::Params& params, bool stop_at_proven,
-    uint16_t epoch, const typename P::EdgeStats* incoming_edge_stats) {
+    uint16_t epoch, const typename P::EdgeStats* incoming_edge_stats,
+    uint64_t remaining_playouts) {
   auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
   Node* node = FindOrNull(shard.nodes, key);
@@ -345,7 +349,7 @@ SelectResult<P> GameGraph<P>::SelectAndReserveEdge(
               .diverged_backup = *diverged_backup};
     }
   }
-  const size_t index = P::PickEdgeToVisit(*node, params);
+  const size_t index = P::PickEdgeToVisit(*node, params, remaining_playouts);
   const Move move = ReserveEdgeLocked(shard, *node, index);
   return {.status = SelectResult::kEdgeSelected,
           .move = move,
@@ -355,12 +359,14 @@ SelectResult<P> GameGraph<P>::SelectAndReserveEdge(
 
 template <typename P>
 Move GameGraph<P>::ReselectAndReserveEdge(NodeKey key, Move move,
-                                          const typename P::Params& params) {
+                                          const typename P::Params& params,
+                                          uint64_t remaining_playouts) {
   auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
   Node& node = FindOrAssert(shard.nodes, key);
   ReleaseEdgeLocked(shard, node, GetEdgeIndex(node, move));
-  return ReserveEdgeLocked(shard, node, P::PickEdgeToVisit(node, params));
+  return ReserveEdgeLocked(
+      shard, node, P::PickEdgeToVisit(node, params, remaining_playouts));
 }
 
 template <typename P>
