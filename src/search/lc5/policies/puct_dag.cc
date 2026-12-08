@@ -94,6 +94,7 @@ static_assert(sizeof(Node<PuctDag>) == 64);
 
 }  // namespace
 
-REGISTER_LC5_POLICY(PuctDag, 90)
+// The default policy.
+REGISTER_LC5_POLICY(PuctDag, 100)
 
 }  // namespace lczero::lc5

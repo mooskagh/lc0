@@ -87,7 +87,8 @@ PuctParams TestParams() {
 }
 
 std::unique_ptr<SearchAlgorithm> MakeConfiguredEngine(
-    std::string_view name, bool sticky_endgames = false) {
+    std::string_view name, bool sticky_endgames = false,
+    int history_key_length = 7) {
   OptionsParser parser;
   Settings::Populate(&parser);
   PopulatePolicyOptions(&parser);
@@ -98,6 +99,7 @@ std::unique_ptr<SearchAlgorithm> MakeConfiguredEngine(
   parser.SetUciOption("FpuValue", "0");
   parser.SetUciOption("MovesLeft", "false");
   parser.SetUciOption("StickyEndgames", sticky_endgames ? "true" : "false");
+  parser.SetUciOption("HistoryKeyLength", std::to_string(history_key_length));
   auto engine = MakeSearchAlgorithm(name);
   engine->Configure(parser.GetOptionsDict(), kMlh);
   return engine;
@@ -119,7 +121,7 @@ Visit MakeVisit(const VisitOrigin& origin) {
 TEST(Lc5PuctTest, OptionDefaultsMatchParams) {
   OptionsParser parser;
   PopulatePolicyOptions(&parser);
-  EXPECT_EQ(PolicyName(parser.GetOptionsDict()), "puct");
+  EXPECT_EQ(PolicyName(parser.GetOptionsDict()), "puct-dag");
   const auto params = PuctParams::FromOptions(parser.GetOptionsDict(), kMlh);
   const PuctParams defaults;
   EXPECT_EQ(params.cpuct, defaults.cpuct);
@@ -495,9 +497,9 @@ TEST(Lc5PuctTest, FillThinkingInfoShowsProvenMates) {
 TEST(Lc5PuctTest, PoliciesShareThePuctOptions) {
   OptionsParser parser;
   PopulatePolicyOptions(&parser);
-  parser.SetUciOption("Lc5Policy", "puct-dag");
+  parser.SetUciOption("Lc5Policy", "puct");
   parser.SetUciOption("CPuct", "3");
-  EXPECT_EQ(PolicyName(parser.GetOptionsDict()), "puct-dag");
+  EXPECT_EQ(PolicyName(parser.GetOptionsDict()), "puct");
   EXPECT_EQ(PuctParams::FromOptions(parser.GetOptionsDict(), kMlh).cpuct, 3.0f);
   EXPECT_NE(MakeSearchAlgorithm("puct"), nullptr);
   EXPECT_NE(MakeSearchAlgorithm("puct-dag"), nullptr);
