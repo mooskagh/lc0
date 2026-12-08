@@ -153,6 +153,7 @@ class PolicyAlgorithm final : public SearchAlgorithm {
                     const std::atomic<bool>& is_stopping) override;
 
  private:
+  using SelectResult = typename GameGraph<P>::SelectResult;
   static constexpr size_t kMaxPvLength = 256;
 
   size_t FinishEvict(NodeStore* store,
@@ -160,6 +161,8 @@ class PolicyAlgorithm final : public SearchAlgorithm {
                      Metrics* metrics);
   void Backup(const Visit& visit, const VisitValue& value, bool exact,
               bool update_leaf, Metrics& metrics);
+  void BackupPath(const Visit& visit, typename P::BackupValue backup,
+                  size_t leaf_steps, Metrics& metrics);
 
   GameGraph<P> graph_;
   typename P::Params params_{};
@@ -199,6 +202,7 @@ SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(
       metrics.selection_node_steps.fetch_add(selection_steps);
     }
   };
+  std::optional<typename P::EdgeStats> incoming_edge_stats;
   for (;;) {
     // Score an in-search two-fold repetition as a draw without touching its
     // graph node, since repetition depends on the search path rather than the
@@ -217,7 +221,7 @@ SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(
     // Keep selecting at the origin even when proven so its PV still deepens.
     const SelectResult selection = graph_.SelectAndReserveEdge(
         visit.tip_node_key, params_, /*stop_at_proven=*/!visit.path.empty(),
-        reuse_history_.current_epoch());
+        reuse_history_.current_epoch(), incoming_edge_stats);
     switch (selection.status) {
       case SelectResult::kNodeMissing:
         return RunResult::kNeedsMaterialization;
@@ -231,7 +235,12 @@ SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(
         Backup(visit, selection.value, /*exact=*/true, /*update_leaf=*/true,
                metrics);
         return RunResult::kCompleted;
+      case SelectResult::kNodeDiverged:
+        assert(!visit.path.empty());
+        BackupPath(visit, selection.diverged_backup, /*leaf_steps=*/0, metrics);
+        return RunResult::kCompleted;
       case SelectResult::kEdgeSelected:
+        incoming_edge_stats = selection.edge_stats;
         break;
     }
     step_edge(selection.move);
@@ -384,12 +393,19 @@ template <typename P>
 void PolicyAlgorithm<P>::Backup(const Visit& visit, const VisitValue& value,
                                 bool exact, bool update_leaf,
                                 Metrics& metrics) {
-  RaiseHighWater(metrics.max_depth, visit.path.size() + 1);
-  metrics.backup_node_steps.fetch_add(visit.path.size() + (update_leaf ? 1 : 0));
   const auto leaf = P::MakeLeafBackup(value, exact);
-  auto backup = update_leaf ? graph_.BackupLeaf(visit.tip_node_key, leaf)
-                                  .value_or(P::MakeStaleBackup(leaf))
-                            : P::MakeSkipBackup(leaf);
+  const auto backup = update_leaf ? graph_.BackupLeaf(visit.tip_node_key, leaf)
+                                        .value_or(P::MakeStaleBackup(leaf))
+                                  : P::MakeSkipBackup(leaf);
+  BackupPath(visit, backup, /*leaf_steps=*/update_leaf ? 1 : 0, metrics);
+}
+
+template <typename P>
+void PolicyAlgorithm<P>::BackupPath(const Visit& visit,
+                                    typename P::BackupValue backup,
+                                    size_t leaf_steps, Metrics& metrics) {
+  RaiseHighWater(metrics.max_depth, visit.path.size() + 1);
+  metrics.backup_node_steps.fetch_add(visit.path.size() + leaf_steps);
   for (auto it = visit.path.rbegin(); it != visit.path.rend(); ++it) {
     backup = graph_.BackupThroughEdge(it->key, it->move, backup);
   }

@@ -59,6 +59,20 @@ struct GameResultBounds {
     const int8_t result = q > 0.5f ? 1 : q < -0.5f ? -1 : 0;
     return {result, result, static_cast<uint8_t>(std::clamp(m, 0.0f, 255.0f))};
   }
+  // Monotonically intersects `*this` with `incoming`; returns `*this` unchanged
+  // if `incoming` is looser or inconsistent with a prior proven bound.
+  GameResultBounds Tighten(GameResultBounds incoming) const {
+    const int8_t lo = std::max(lower, incoming.lower);
+    const int8_t hi = std::min(upper, incoming.upper);
+    if (lo > hi) return *this;
+    uint8_t p = 0;
+    if (lo == hi) {
+      p = Proven() && incoming.Proven() ? std::min(plies, incoming.plies)
+          : Proven()                    ? plies
+                                        : incoming.plies;
+    }
+    return {lo, hi, p};
+  }
   bool operator==(const GameResultBounds&) const = default;
 };
 

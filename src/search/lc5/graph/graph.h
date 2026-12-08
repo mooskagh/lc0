@@ -48,23 +48,31 @@
 
 namespace lczero::lc5 {
 
+template <typename P>
 struct SelectResult {
   enum class Status {
     kEdgeSelected,
     kNodeMissing,
     kNodeTerminal,
     kNodeProven,
+    kNodeDiverged,
   };
   // `using enum Status;` triggers a GCC 11 ICE (tsubst_copy) in templates.
   static constexpr Status kEdgeSelected = Status::kEdgeSelected;
   static constexpr Status kNodeMissing = Status::kNodeMissing;
   static constexpr Status kNodeTerminal = Status::kNodeTerminal;
   static constexpr Status kNodeProven = Status::kNodeProven;
+  static constexpr Status kNodeDiverged = Status::kNodeDiverged;
 
   Status status = kNodeMissing;
   Move move{};
   TerminalKind terminal = TerminalKind::kNonTerminal;
   VisitValue value{};  // The proven value, for kNodeProven.
+  // Parent-frame backup when short-circuiting at a diverged DAG child.
+  typename P::BackupValue diverged_backup{};
+  // Selected edge stats before this visit, populated only when this visit is
+  // the sole in-flight reservation on the edge (avoiding redundant refreshes).
+  std::optional<typename P::EdgeStats> edge_stats{};
 };
 
 // Sharded map from NodeKey to materialized node search state and outgoing
@@ -77,9 +85,9 @@ class GameGraph {
   static_assert(kShardCount > 1 && std::has_single_bit(kShardCount));
 
  public:
-
   using Node = lc5::Node<P>;
   using BackupValue = typename P::BackupValue;
+  using SelectResult = lc5::SelectResult<P>;
 
   struct EvictScanResult {
     size_t erased_count = 0;
@@ -105,10 +113,13 @@ class GameGraph {
   void TouchNode(NodeKey key, uint16_t epoch);
 
   // Selects and reserves an edge (in_flight += 1), or reports why the node
-  // cannot be selected from (missing, terminal, or proven if `stop_at_proven`).
-  SelectResult SelectAndReserveEdge(NodeKey key,
-                                    const typename P::Params& params,
-                                    bool stop_at_proven, uint16_t epoch = 0);
+  // cannot be selected from (missing, terminal, proven if `stop_at_proven`, or
+  // diverged from `incoming_edge_stats`).
+  SelectResult SelectAndReserveEdge(
+      NodeKey key, const typename P::Params& params, bool stop_at_proven,
+      uint16_t epoch = 0,
+      const std::optional<typename P::EdgeStats>& incoming_edge_stats =
+          std::nullopt);
 
   // Releases `move` (in_flight -= 1) and selects and reserves an edge
   // (in_flight += 1); returns the selected move.
@@ -312,9 +323,10 @@ void GameGraph<P>::TouchNode(NodeKey key, uint16_t epoch) {
 }
 
 template <typename P>
-SelectResult GameGraph<P>::SelectAndReserveEdge(
+SelectResult<P> GameGraph<P>::SelectAndReserveEdge(
     NodeKey key, const typename P::Params& params, bool stop_at_proven,
-    uint16_t epoch) {
+    uint16_t epoch,
+    const std::optional<typename P::EdgeStats>& incoming_edge_stats) {
   auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
   Node* node = FindOrNull(shard.nodes, key);
@@ -328,9 +340,20 @@ SelectResult GameGraph<P>::SelectAndReserveEdge(
       return {.status = SelectResult::kNodeProven, .value = *value};
     }
   }
+  if (incoming_edge_stats) {
+    if (const auto diverged_backup =
+            P::GetDivergentChildBackup(*node, *incoming_edge_stats, params)) {
+      return {.status = SelectResult::kNodeDiverged,
+              .diverged_backup = *diverged_backup};
+    }
+  }
+  const size_t index = P::PickEdgeToVisit(*node, params);
+  const Move move = ReserveEdgeLocked(shard, *node, index);
   return {.status = SelectResult::kEdgeSelected,
-          .move = ReserveEdgeLocked(shard, *node,
-                                    P::PickEdgeToVisit(*node, params))};
+          .move = move,
+          .edge_stats = node->tried[index].in_flight == 1
+                            ? std::optional(node->tried[index].stats)
+                            : std::nullopt};
 }
 
 template <typename P>

@@ -26,6 +26,8 @@
 */
 
 #include <algorithm>
+#include <cmath>
+#include <optional>
 #include <string_view>
 
 #include "search/lc5/graph/graph.h"
@@ -44,10 +46,10 @@ namespace {
 // current value to its parent, so a parent sees everything its child learned,
 // also through other parents.
 //
-// A cached value refreshes only when a visit goes through that edge. A
-// two-fold draw is cached by the edge that reached it and reaches ancestors
-// only through the nodes' values. With a short HistoryKeyLength, more positions
-// share a node and its value.
+// When an edge enters an already-evaluated or diverged transposed child,
+// GetDivergentChildBackup refreshes the parent edge in place without an NN
+// evaluation. A two-fold draw is cached by the edge that reached it and reaches
+// ancestors only through the nodes' values.
 struct PuctDag : PuctPolicy<PuctDag> {
   static constexpr std::string_view kName = "puct-dag";
 
@@ -56,6 +58,38 @@ struct PuctDag : PuctPolicy<PuctDag> {
     const ValueStats& stats = node.stats;
     return {VisitValue{.q = stats.Q(), .d = stats.D(), .m = stats.M()}.Parent(),
             stats.bounds.Parent()};
+  }
+
+  // Short-circuits descent at a transposed child whose stats or bounds have
+  // diverged from the parent's cached `incoming_edge_stats` (matching
+  // dag_classic's ShouldStopPickingHere), refreshing the parent edge without
+  // descending to a leaf or paying an NN evaluation. Bounds divergence triggers
+  // only when the child carries strictly tighter bounds than the edge (so an
+  // evicted and re-materialized child with looser bounds never short-circuits
+  // or spins).
+  static std::optional<BackupValue> GetDivergentChildBackup(
+      const Node<PuctDag>& node, const EdgeStats& incoming_edge_stats,
+      const Params& /*params*/) {
+    constexpr float kQDiffLimit = 0.01f;
+    constexpr float kDDiffLimit = 0.01f;
+    constexpr float kMDiffLimit = 2.0f;
+
+    if (node.stats.visits == 0) return std::nullopt;
+    const BackupValue current = MakeCurrentBackup(node);
+    const bool more_visits = node.stats.visits > incoming_edge_stats.visits;
+    const bool tighter_bounds =
+        (node.stats.bounds.Proven() || more_visits) &&
+        incoming_edge_stats.bounds.Tighten(current.bounds) !=
+            incoming_edge_stats.bounds;
+    const bool diverged_value =
+        more_visits &&
+        (std::abs(current.value.q - incoming_edge_stats.Q()) >= kQDiffLimit ||
+         std::abs(current.value.d - incoming_edge_stats.D()) >= kDDiffLimit ||
+         std::abs(current.value.m - incoming_edge_stats.M()) >= kMDiffLimit);
+    if (incoming_edge_stats.visits == 0 || tighter_bounds || diverged_value) {
+      return current;
+    }
+    return std::nullopt;
   }
 
   static BackupValue BackupLeaf(Node<PuctDag>& node,
@@ -85,7 +119,7 @@ struct PuctDag : PuctPolicy<PuctDag> {
     edge_stats.q = value.q;
     edge_stats.d = value.d;
     edge_stats.m = value.m;
-    UpdateEdgeBounds(node, edge, backup.bounds);
+    UpdateEdgeBounds(node, edge, edge_stats.bounds.Tighten(backup.bounds));
     return MakeCurrentBackup(node);
   }
 };

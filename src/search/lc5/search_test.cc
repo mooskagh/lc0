@@ -771,9 +771,13 @@ TEST(Lc5SearchTest, PuctDagDrainsOverTranspositions) {
   PositionHistory parent = history;
   parent.Append(Move::White({kFileH, kRank1}, {kFileG, kRank1}));
   parent.Append(parent.Last().GetBoard().GenerateLegalMoves()[0]);
+  PositionHistory other_parent = history;
+  other_parent.Append(Move::White({kFileH, kRank1}, {kFileH, kRank2}));
+  other_parent.Append(other_parent.Last().GetBoard().GenerateLegalMoves()[0]);
   PositionHistory shared = parent;
   shared.Append(Move::White({kFileG, kRank1}, {kFileG, kRank2}));
   const NodeKey parent_key = MakeNodeKey(parent, 0);
+  const NodeKey other_parent_key = MakeNodeKey(other_parent, 0);
   const NodeKey shared_key = MakeNodeKey(shared, 0);
   const VisitOrigin root{.key = MakeNodeKey(history, 0),
                          .history = std::move(history)};
@@ -797,12 +801,16 @@ TEST(Lc5SearchTest, PuctDagDrainsOverTranspositions) {
     ASSERT_TRUE(stats.materialized);
     EXPECT_EQ(stats.visits, static_cast<uint64_t>(kNodes));
     const NodeSummary parent_stats = engine->GetNodeSummary(parent_key);
+    const NodeSummary other_parent_stats =
+        engine->GetNodeSummary(other_parent_key);
     const NodeSummary shared_stats = engine->GetNodeSummary(shared_key);
     ASSERT_TRUE(parent_stats.materialized);
+    ASSERT_TRUE(other_parent_stats.materialized);
     ASSERT_TRUE(shared_stats.materialized);
-    // In a tree a child has at most 1 + parent.best_edge_visits visits; here
-    // `shared` also receives visits via 1. Kh2 Kb8 2. Kg2.
-    EXPECT_GT(shared_stats.visits, 1 + parent_stats.best_edge_visits);
+    // Both transposing parents and their shared child are actively visited.
+    EXPECT_GT(parent_stats.visits, 100u);
+    EXPECT_GT(other_parent_stats.visits, 100u);
+    EXPECT_GT(shared_stats.visits, 100u);
     ExpectNoLeakedReservations(*engine);
   }
 }
