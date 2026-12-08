@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 #include "chess/uciloop.h"
 
@@ -37,6 +38,9 @@ namespace {
 
 // Visits to complete before the visit rate is trusted for early stopping.
 constexpr uint64_t kSmartPruningMinVisits = 100;
+// Visit cushion added when estimating the playout rate so brief early dips do
+// not prematurely prune root moves or stop the search (matching classic).
+constexpr uint64_t kSmartPruningToleranceVisits = 300;
 // Maximum warm-up time after the first completed visit before smart pruning
 // may stop the search; scaled down to 1/5 of the move budget for fast games.
 constexpr auto kMaxSmartPruningWarmup = std::chrono::milliseconds(200);
@@ -118,25 +122,29 @@ TimeManager::TimeManager(Config config, const GoParams& params,
   search_deadline_ = start_time + std::chrono::milliseconds(clamped_ms);
 }
 
-bool TimeManager::CanAffordVisits(uint64_t visits_needed,
-                                  uint64_t visits_completed,
-                                  Clock::time_point first_visit_time,
-                                  Clock::time_point now) const {
-  if (!has_clock_budget_ || smart_pruning_factor_ <= 0.0f) return true;
+std::optional<uint64_t> TimeManager::EstimateRemainingVisits(
+    uint64_t visits_completed, Clock::time_point first_visit_time,
+    Clock::time_point now) const {
+  if (!has_clock_budget_ || smart_pruning_factor_ <= 0.0f) return std::nullopt;
   const auto elapsed = now - first_visit_time;
   const auto warmup = std::min<Clock::duration>(
       kMaxSmartPruningWarmup,
       (*search_deadline_ - start_time_) / kSmartPruningWarmupBudgetDivisor);
   if (visits_completed < kSmartPruningMinVisits || elapsed.count() <= 0 ||
       elapsed < warmup) {
-    return true;
+    return std::nullopt;
   }
-  if (now >= *search_deadline_) return visits_needed == 0;
+  if (now >= *search_deadline_) return uint64_t{0};
   const double remaining_visits =
-      static_cast<double>(visits_completed) *
+      static_cast<double>(visits_completed + kSmartPruningToleranceVisits) *
       static_cast<double>((*search_deadline_ - now).count()) /
       static_cast<double>(elapsed.count()) / smart_pruning_factor_;
-  return visits_needed <= remaining_visits;
+  constexpr double kMaxEstimate =
+      static_cast<double>(std::numeric_limits<uint64_t>::max() / 2);
+  if (remaining_visits >= kMaxEstimate) {
+    return std::numeric_limits<uint64_t>::max() / 2;
+  }
+  return static_cast<uint64_t>(remaining_visits);
 }
 
 int64_t TimeManager::UnusedMs(Clock::time_point stop_time) const {

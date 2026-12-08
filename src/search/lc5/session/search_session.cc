@@ -201,8 +201,19 @@ void SearchSession::RunControllerWorkerBlocking() {
         (stop_requested_.load() || time_manager_.ShouldStop(now))) {
       limiter_.CapNodeLimit(1);
     }
-    if (!IsStopping() && ShouldStop(now)) limiter_.Stop();
-    if (!IsStopping()) MaybeOutputInfo(now, next_info);
+    if (!IsStopping()) {
+      const auto remaining_visits =
+          first_visit_time_
+              ? time_manager_.EstimateRemainingVisits(
+                    metrics_.visits_completed.load(), *first_visit_time_, now)
+              : std::nullopt;
+      if (ShouldStop(now, remaining_visits)) {
+        limiter_.Stop();
+      } else {
+        algorithm_->SetRemainingPlayouts(remaining_visits);
+        MaybeOutputInfo(now, next_info);
+      }
+    }
     if (IsStopping() && !responded) {
       RespondBestMove();
       responded = true;
@@ -245,7 +256,8 @@ void SearchSession::MaybeOutputInfo(steady_clock::time_point now,
   next_info = now + kInfoInterval;
 }
 
-bool SearchSession::ShouldStop(steady_clock::time_point now) const {
+bool SearchSession::ShouldStop(steady_clock::time_point now,
+                               std::optional<uint64_t> remaining_visits) const {
   const NodeSummary root = algorithm_->GetNodeSummary(root_.key);
   if (!root.materialized) return false;
   // For a fresh root, wait until the first root visit finishes backing up and
@@ -263,10 +275,8 @@ bool SearchSession::ShouldStop(steady_clock::time_point now) const {
     return true;
   }
   // The runner-up can't catch up within the remaining budget.
-  return first_visit_time_.has_value() &&
-         !time_manager_.CanAffordVisits(
-             root.best_edge_visits - root.second_edge_visits,
-             metrics_.visits_completed.load(), *first_visit_time_, now);
+  return remaining_visits &&
+         root.best_edge_visits - root.second_edge_visits > *remaining_visits;
 }
 
 steady_clock::time_point SearchSession::NextWakeup(

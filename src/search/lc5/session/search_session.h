@@ -79,7 +79,8 @@ class SearchSession {
 
   // Search: stop, output and shutdown.
   bool IsStopping() const { return limiter_.IsStopping(); }
-  bool ShouldStop(std::chrono::steady_clock::time_point now) const;
+  bool ShouldStop(std::chrono::steady_clock::time_point now,
+                  std::optional<uint64_t> remaining_visits) const;
   void MaybeOutputInfo(std::chrono::steady_clock::time_point now,
                        std::chrono::steady_clock::time_point& next_info);
   std::chrono::steady_clock::time_point NextWakeup(

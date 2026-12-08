@@ -978,6 +978,121 @@ TEST(Lc5PuctTest, PuctDagEvictedChildWithLooserBoundsDoesNotSpinOrClearProof) {
   EXPECT_TRUE(engine->GetNodeSummary(root.key).decided);
 }
 
+TEST(Lc5PuctTest, RootSmartPruningSkipsEdgesThatCannotCatchBestMove) {
+  auto params = TestParams();
+  params.cpuct = 2.0f;
+  // Edge A is current best with 20 visits (Q = 0.0). Edge B has 10 visits
+  // (higher PUCT due to fewer visits) and edge C has 2 visits.
+  Node node{
+      .stats = {.visits = 33},
+      .edges = {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.4f),
+                MakeEdge(kFileC, 0.1f)},
+      .tried = {MakeTried(20, 0.0f), MakeTried(10, 0.0f), MakeTried(2, 0.0f)}};
+  // Unlimited playouts: edge B has higher PUCT score than A.
+  EXPECT_EQ(TestPolicy::PickEdgeToVisit(node, params), 1u);
+  // With 10 remaining playouts: B (gap 10) can still catch A, C (gap 18) not.
+  EXPECT_EQ(
+      TestPolicy::PickEdgeToVisit(node, params, /*remaining_playouts=*/10), 1u);
+  // With 9 remaining playouts: neither B (gap 10) nor C (gap 18) can catch A.
+  EXPECT_EQ(TestPolicy::PickEdgeToVisit(node, params, /*remaining_playouts=*/9),
+            0u);
+
+  // Verify SearchAlgorithm::SetRemainingPlayouts prunes only at the root
+  // (during both initial selection and parent reselection) and resets on
+  // PrepareRoot.
+  const VisitOrigin root = StartOrigin();
+  const Move move_a = M(kFileA, kFileA);
+  const Move move_b = M(kFileB, kFileB);
+  VisitOrigin child_a = root;
+  child_a.history.Append(move_a);
+  child_a.key = MakeNodeKey(child_a.history, 7);
+  // Sort legal moves descending by prior (here ascending raw_data since priors
+  // strictly decrease) to satisfy InsertNode's PreferOnTie invariant.
+  auto child_legal = child_a.history.Last().GetBoard().GenerateLegalMoves();
+  absl::c_sort(child_legal,
+               [](Move a, Move b) { return a.raw_data() < b.raw_data(); });
+  const Move reply_0 = child_legal[0];
+  const Move reply_1 = child_legal[1];
+
+  for (const std::string_view name : {"puct", "puct-dag"}) {
+    SCOPED_TRACE(name);
+    auto engine = MakeConfiguredEngine(name);
+    Metrics metrics;
+    ASSERT_TRUE(engine->InsertNode(
+        root.key, {.moves = {move_a, move_b}, .priors = {0.8f, 0.2f}}));
+    // Give move_a 5 visits at Q = +0.9 so move_a leads untried move_b by 5
+    // visits at the root.
+    for (int i = 0; i < 5; ++i) {
+      Visit v = MakeVisit(root);
+      ASSERT_EQ(engine->RunVisit(v, metrics, false),
+                SearchAlgorithm::RunResult::kNeedsMaterialization);
+      ASSERT_EQ(v.path.size(), 1u);
+      ASSERT_EQ(v.path[0].move, move_a);
+      engine->BackupVisit(v, {.q = -0.9f}, metrics, TerminalKind::kNonTerminal);
+    }
+    // Materialize child_a and give reply_0 3 visits (the third bad, lowering
+    // its Q) so reply_0 leads untried reply_1 by 3 visits, yet PUCT at child_a
+    // prefers untried reply_1 unless remaining_playouts leaked below root.
+    ASSERT_TRUE(engine->InsertNode(child_a.key, {.leaf = {.q = -0.9f},
+                                                 .moves = {reply_0, reply_1},
+                                                 .priors = {0.8f, 0.2f}}));
+    for (const float grandchild_q : {0.0f, 0.0f, 0.9f}) {
+      Visit v = MakeVisit(root);
+      ASSERT_EQ(engine->RunVisit(v, metrics, false),
+                SearchAlgorithm::RunResult::kNeedsMaterialization);
+      ASSERT_EQ(v.path.size(), 2u);
+      ASSERT_EQ(v.path[1].move, reply_0);
+      engine->BackupVisit(v, {.q = grandchild_q}, metrics,
+                          TerminalKind::kNonTerminal);
+    }
+
+    // With remaining_playouts = 1, root prunes move_b (gap 8 > 1), while
+    // child_a is NOT at the root so child_a still explores untried reply_1
+    // (gap 3 > 1).
+    engine->SetRemainingPlayouts(1);
+    Visit pruned = MakeVisit(root);
+    ASSERT_EQ(engine->RunVisit(pruned, metrics, false),
+              SearchAlgorithm::RunResult::kNeedsMaterialization);
+    ASSERT_EQ(pruned.path.size(), 2u);
+    EXPECT_EQ(pruned.path[0].move, move_a);
+    EXPECT_EQ(pruned.path[1].move, reply_1);
+    engine->CancelVisit(pruned);
+
+    // Give move_a negative Q so unlimited PUCT at root prefers untried move_b.
+    for (int i = 0; i < 10; ++i) {
+      Visit v = MakeVisit(root);
+      ASSERT_EQ(engine->RunVisit(v, metrics, false),
+                SearchAlgorithm::RunResult::kNeedsMaterialization);
+      engine->BackupVisit(v, {.q = -0.9f}, metrics, TerminalKind::kNonTerminal);
+    }
+
+    // Parent reselection at root (visit.path.size() == 1) also prunes move_b:
+    // start a visit on move_b while unpruned, then set remaining_playouts = 1
+    // and reselect at parent.
+    engine->SetRemainingPlayouts(std::nullopt);
+    Visit waiter_on_b = MakeVisit(root);
+    ASSERT_EQ(engine->RunVisit(waiter_on_b, metrics, false),
+              SearchAlgorithm::RunResult::kNeedsMaterialization);
+    ASSERT_EQ(waiter_on_b.path.size(), 1u);
+    ASSERT_EQ(waiter_on_b.path[0].move, move_b);
+    engine->SetRemainingPlayouts(1);
+    ASSERT_EQ(
+        engine->RunVisit(waiter_on_b, metrics, /*reselect_at_parent=*/true),
+        SearchAlgorithm::RunResult::kNeedsMaterialization);
+    ASSERT_EQ(waiter_on_b.path.size(), 2u);
+    EXPECT_EQ(waiter_on_b.path[0].move, move_a);
+    engine->CancelVisit(waiter_on_b);
+
+    // PrepareRoot resets remaining_playouts to unlimited.
+    engine->PrepareRoot(root.key);
+    Visit unpruned = MakeVisit(root);
+    ASSERT_EQ(engine->RunVisit(unpruned, metrics, false),
+              SearchAlgorithm::RunResult::kNeedsMaterialization);
+    EXPECT_EQ(unpruned.path[0].move, move_b);
+    engine->CancelVisit(unpruned);
+  }
+}
+
 }  // namespace
 }  // namespace lczero::lc5
 
