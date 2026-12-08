@@ -12,19 +12,17 @@ organized. Code is in `src/search/lc5/`.
   needed, backs up and finishes. Visit workers advance visits; evaluator
   threads batch whatever positions are pending.
 - **A graph, not a tree.** Nodes live in a hash map keyed by the position
-  plus the 7 before it, so transpositions with the same recent history share
-  a node. Shorter keys
-  (`HistoryKeyLength`) merge more transpositions.
+  (plus `HistoryKeyLength` preceding ones, default 0), so transpositions share
+  a node.
 - **Kept for the whole game.** The graph survives from move to move. On a new
   `position` the root is simply looked up again; nothing is promoted or
   pruned. It is cleared on `ucinewgame`, a different start position, or a
   backend change. By default nothing is evicted, so memory grows over the
   game; `Lc5GraphNodeLimit` caps the graph (see "Node store").
-- **Statistics on edges.** Each edge records its own visits and value. When
-  two parents lead into the same node, each parent's edge keeps its own
-  numbers, so a transposition does not distort the other parent's view.
-  (With `Lc5Policy=puct-dag` an edge caches the child's value instead, so
-  every parent sees the shared node's full value; see "Policies".)
+- **Statistics on edges.** Each edge records its own visits and value. Under
+  the default `puct-dag` policy, an edge caches the child's current value so
+  every parent sees the shared node's full value; with `Lc5Policy=puct`, each
+  parent's edge keeps its own numbers (see "Policies").
   Every legal move keeps only its move and prior (stored as fp16, 4 bytes in
   all); statistics exist only for the edges that have been tried, which
   always form a prefix of the prior-sorted edges.
@@ -242,7 +240,7 @@ has the engine, configuration, and the seam between `session/` and `policies/`
 | `policies/policy_engine.h` | `PolicyEngine<P>` implements `VisitEngine` on a `GameGraph<P>` it owns: descent, two-fold check, backup, PV walk. |
 | `policies/puct.h/.cc` | `PuctPolicy<Self>`: PUCT selection, PV edge, bounds, score/WDL and the PUCT options (`PuctParams`), shared by the policies; `PuctAveraging` (`puct`) adds the averaging backup. |
 | `policies/puct_dag.h/.cc` | `PuctDag` (`puct-dag`): edges cache the child's value; see "Policies". |
-| `policies/registry.h/.cc` | `PolicyRegistry` and the `Lc5Policy` option. A policy registers itself with `REGISTER_LC5_POLICY(P, priority)` in its own .cc; the highest priority (`puct`) is the default. |
+| `policies/registry.h/.cc` | `PolicyRegistry` and the `Lc5Policy` option. A policy registers itself with `REGISTER_LC5_POLICY(P, priority)` in its own .cc; the highest priority (`puct-dag`) is the default. |
 
 Things that look odd but are deliberate:
 
@@ -263,11 +261,11 @@ Things that look odd but are deliberate:
 | `MinibatchSize` | backend | Target batch size. |
 | `MaxActiveVisits` | auto | Hard cap on live visits (at most 65535). |
 | `ActiveVisitsRatio` | 0.25 | Live visits ≤ 16 + ratio × root visits; 0 disables. |
-| `HistoryKeyLength` | 7 | Earlier positions included in node keys. |
+| `HistoryKeyLength` | 0 | Earlier positions included in node keys. |
 | `MaxBatchDelayMs` | 20 | Max wait before sending a partial batch; 0 disables. |
 | `MoveOverheadMs` | 200 | As classic. |
 | `SmartPruningFactor` | 1.33 | Early stop aggressiveness; 0 disables. |
-| `Lc5Policy` | puct | Search policy: `puct` or `puct-dag` (see "Policies"). |
+| `Lc5Policy` | puct-dag | Search policy: `puct-dag` or `puct` (see "Policies"). |
 | `Lc5GraphNodeLimit` | 0 | Graph nodes kept in RAM; extra nodes are evicted to the node store with their statistics. 0 means unlimited. |
 
 Options of the `puct` and `puct-dag` policies (they share them):

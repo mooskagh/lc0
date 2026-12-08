@@ -163,7 +163,7 @@ class PolicyAlgorithm final : public SearchAlgorithm {
 
   GameGraph<P> graph_;
   typename P::Params params_{};
-  int history_key_length_ = 7;  // Preceding positions hashed into a NodeKey.
+  int history_key_length_ = 0;  // Preceding positions hashed into a NodeKey.
   ReuseHistory reuse_history_;
   std::optional<NodeKey> last_root_key_;
 };
