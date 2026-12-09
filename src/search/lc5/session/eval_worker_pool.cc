@@ -72,6 +72,7 @@ void EvalWorkerPool::RunBlocking() {
 }
 
 std::optional<EvalWorkerPool::Batch> EvalWorkerPool::CollectBatch() {
+  absl::MutexLock lock(collection_mutex_);
   std::unique_ptr<AsyncJob> job;
   for (;;) {
     if (!queued_jobs_.Pop(&job)) return std::nullopt;

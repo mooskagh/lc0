@@ -127,8 +127,9 @@ Settings::Resolved Settings::Resolve(const BackendAttributes& backend) const {
     throw Exception("Lc5 MinibatchSize exceeds backend maximum batch size");
   }
   if (resolved.eval_threads == 0) {
+    const int min_eval_threads = backend.runs_on_cpu ? 1 : 2;
     resolved.eval_threads =
-        std::clamp(backend.suggested_num_search_threads, 1, 128);
+        std::clamp(backend.suggested_num_search_threads, min_eval_threads, 128);
   }
   if (resolved.minibatch_size == 0) {
     resolved.minibatch_size =

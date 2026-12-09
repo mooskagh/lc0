@@ -239,11 +239,9 @@ class ControlledBackend final : public Backend {
  public:
   enum class Cache { kNone, kAll, kAlternating };
   explicit ControlledBackend(Cache cache = Cache::kNone, bool blocked = false,
-                             int maximum_batch_size = 4,
-                             size_t evaluator_count = 1)
+                             int maximum_batch_size = 4)
       : cache_(cache),
         maximum_batch_size_(maximum_batch_size),
-        evaluator_count_(evaluator_count),
         released_(!blocked) {}
 
   BackendAttributes GetAttributes() const override {
@@ -256,14 +254,8 @@ class ControlledBackend final : public Backend {
   }
   std::unique_ptr<BackendComputation> CreateComputation() override {
     {
-      // Each evaluator has already popped a job. Hold the initial cohort here
-      // so one fast evaluator cannot consume all work before its peers start.
-      std::unique_lock lock(mutex_);
+      std::lock_guard lock(mutex_);
       evaluator_ids.insert(std::this_thread::get_id());
-      cv_.notify_all();
-      cv_.wait(lock, [&] {
-        return evaluator_ids.size() >= evaluator_count_ || released_;
-      });
     }
     return std::make_unique<Computation>(*this);
   }
@@ -352,7 +344,6 @@ class ControlledBackend final : public Backend {
   };
   const Cache cache_;
   const int maximum_batch_size_;
-  const size_t evaluator_count_;
   std::mutex mutex_;
   std::condition_variable cv_;
   bool released_;
@@ -1343,14 +1334,15 @@ TEST(Lc5SearchTest, MultiworkerMixedCacheResultsRespectBatchAndItemLimits) {
     int batch_size;
     int capacity;
   };
-  for (const auto& test : {Case{1, 4, 40}, Case{2, 16, 64}, Case{4, 32, 128}}) {
+  for (const auto& test :
+       {Case{1, 4, 40}, Case{2, 32, 128}, Case{4, 16, 128}}) {
     SCOPED_TRACE(test.evaluators);
     SCOPED_TRACE(test.batch_size);
     for (const int delay : {0, 10}) {
       SCOPED_TRACE(delay);
       auto engine = MakeTestEngine();
       ControlledBackend backend(ControlledBackend::Cache::kAlternating, true,
-                                test.batch_size, test.evaluators);
+                                test.batch_size);
       RecordingResponder responder;
       const auto root = Origin(kWideFen);
       const auto origins =
@@ -1360,16 +1352,16 @@ TEST(Lc5SearchTest, MultiworkerMixedCacheResultsRespectBatchAndItemLimits) {
       settings.minibatch_size = test.batch_size;
       settings.max_batch_delay_ms = delay;
       // Target 4 stresses the in-flight limits with one-item jobs; targets
-      // 16/32 exercise mixed results in four/eight-item jobs across evaluators.
+      // 16/32 exercise serialized full-batch collection of mixed cache results
+      // overlapped across concurrent evaluators in ComputeBlocking().
       SearchSession session(engine.get(), &backend, &responder, settings,
                             TestTimeManagement(), root,
                             GoParams{.nodes = test.capacity},
                             std::chrono::steady_clock::now(), 0, nullptr);
       session.Start();
-      const bool computing = backend.WaitForCompute();
+      const bool computing = backend.WaitForCompute(test.evaluators);
       if (!computing) session.Abort();
-      // Release also opens the initial evaluator cohort on failure. Never
-      // destroy a session with fixture barriers still blocking its executors.
+      // Never destroy a session with fixture barriers still blocking executors.
       backend.Release();
       session.Wait();
       ASSERT_TRUE(computing);
@@ -1390,9 +1382,14 @@ TEST(Lc5SearchTest, MultiworkerMixedCacheResultsRespectBatchAndItemLimits) {
           std::min<size_t>(64, 2 * test.batch_size / job_size);
       EXPECT_LE(CommentMetric(final, "io_high"), 4 * max_jobs);
       size_t evaluated = 0;
-      for (const auto size : backend.batch_sizes) {
+      for (size_t i = 0; i < backend.batch_sizes.size(); ++i) {
+        const auto size = backend.batch_sizes[i];
         EXPECT_GT(size, 0u);
         EXPECT_LE(size, static_cast<size_t>(settings.minibatch_size));
+        if (test.evaluators > 1 && i < static_cast<size_t>(test.evaluators)) {
+          EXPECT_GE(size, static_cast<size_t>(settings.minibatch_size) -
+                              job_size + 1);
+        }
         evaluated += size;
       }
       EXPECT_EQ(evaluated, static_cast<size_t>(test.capacity / 2));
@@ -1508,8 +1505,7 @@ TEST(Lc5SearchTest, QueuedBacklogCannotComputeAgainAfterStop) {
   for (const int evaluators : {1, 3}) {
     SCOPED_TRACE(evaluators);
     auto engine = MakeTestEngine();
-    ControlledBackend backend(ControlledBackend::Cache::kNone, true, 17,
-                              evaluators);
+    ControlledBackend backend(ControlledBackend::Cache::kNone, true, 17);
     RecordingResponder responder;
     const auto root = Origin(kWideFen);
     const int capacity = 20 * evaluators;

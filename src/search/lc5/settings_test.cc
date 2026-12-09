@@ -39,21 +39,33 @@ TEST(Lc5SettingsTest, DefaultsResolveAgainstBackend) {
   OptionsParser parser;
   Settings::Populate(&parser);
   Settings settings(parser.GetOptionsDict());
-  BackendAttributes attrs{.has_mlh = true,
-                          .has_wdl = true,
-                          .runs_on_cpu = false,
-                          .suggested_num_search_threads = 2,
-                          .recommended_batch_size = 64,
-                          .maximum_batch_size = 128};
-  auto resolved = settings.Resolve(attrs);
+  BackendAttributes gpu_attrs{.has_mlh = true,
+                              .has_wdl = true,
+                              .runs_on_cpu = false,
+                              .suggested_num_search_threads = 1,
+                              .recommended_batch_size = 170,
+                              .maximum_batch_size = 256};
+  auto resolved = settings.Resolve(gpu_attrs);
   EXPECT_EQ(resolved.eval_threads, 2);
-  EXPECT_EQ(resolved.minibatch_size, 64);
-  EXPECT_GE(resolved.max_active_visits, 256);
+  EXPECT_EQ(resolved.minibatch_size, 170);
+  EXPECT_EQ(resolved.max_active_visits, 510);
   EXPECT_FLOAT_EQ(resolved.active_visits_ratio, 0.001f);
   EXPECT_EQ(resolved.graph_node_limit, 10'000'000u);
   EXPECT_FLOAT_EQ(resolved.eviction_min_recall, 0.9999f);
   EXPECT_EQ(resolved.node_store, NodeStoreKind::kNone);
   EXPECT_EQ(settings.history_key_length(), 0);
+
+  gpu_attrs.suggested_num_search_threads = 4;
+  EXPECT_EQ(settings.Resolve(gpu_attrs).eval_threads, 4);
+
+  BackendAttributes cpu_attrs = gpu_attrs;
+  cpu_attrs.runs_on_cpu = true;
+  cpu_attrs.suggested_num_search_threads = 1;
+  EXPECT_EQ(settings.Resolve(cpu_attrs).eval_threads, 1);
+
+  parser.SetUciOption("EvalThreads", "1");
+  EXPECT_EQ(Settings(parser.GetOptionsDict()).Resolve(gpu_attrs).eval_threads,
+            1);
 }
 
 TEST(Lc5SettingsTest, ParsesEvictionAndNodeStoreSettings) {

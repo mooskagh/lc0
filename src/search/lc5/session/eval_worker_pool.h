@@ -27,6 +27,8 @@
 
 #pragma once
 
+#include <absl/synchronization/mutex.h>
+
 #include <atomic>
 #include <cstddef>
 #include <memory>
@@ -106,6 +108,9 @@ class EvalWorkerPool {
 
   const Context context_;
 
+  // Serializes batch collection so concurrent eval threads fill one full batch
+  // at a time while overlapping ComputeBlocking().
+  absl::Mutex collection_mutex_;
   // Eval jobs waiting to be picked up by an eval thread.
   WorkQueue<std::unique_ptr<AsyncJob>> queued_jobs_;
   // Jobs currently held in partially-filled batches waiting for more jobs (not
