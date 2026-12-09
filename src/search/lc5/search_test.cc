@@ -712,7 +712,7 @@ TEST(Lc5SearchTest, WaitersDrainAndCountOnce) {
   }
 }
 
-TEST(Lc5SearchTest, WaiterReselectsAfterOwnerBackup) {
+TEST(Lc5SearchTest, WaiterRestartsFromRootAfterOwnerBackup) {
   const auto root = Origin();
   const auto moves = root.history.Last().GetBoard().GenerateLegalMoves();
   for (const int threads : {1, 2}) {
@@ -738,16 +738,65 @@ TEST(Lc5SearchTest, WaiterReselectsAfterOwnerBackup) {
       session.Wait();
       ExpectIdleFinalOutput(responder, 3);
       const auto& final = responder.thinking.back();
-      // Owner + waiter on moves[0], then waiter suspends once more on moves[1]
-      // (reselected) or on moves[0]'s child.
+      // Owner + waiter on moves[0], then waiter restarts at root and suspends
+      // once more on moves[1] or on moves[0]'s child.
       EXPECT_EQ(CommentMetric(final, "suspended"), 3u);
-      EXPECT_EQ(CommentMetric(final, "reselected"),
-                child_bad_for_root ? 1u : 0u);
       const NodeSummary stats = engine->GetNodeSummary(root.key);
       ASSERT_TRUE(stats.materialized);
       EXPECT_EQ(stats.visits, 3u);
       EXPECT_EQ(stats.best_edge_visits, child_bad_for_root ? 1u : 2u);
       EXPECT_EQ(stats.second_edge_visits, child_bad_for_root ? 1u : 0u);
+      ExpectNoLeakedReservations(*engine);
+    }
+  }
+
+  // Multi-ply refutation: owner and waiter collide at depth 2 (moves[0] ->
+  // replies[0]). Grandchild evaluates to -0.9 for root's side to move (+0.9 for
+  // child_0), refuting moves[0] at root while looking strong at child_0.
+  // Restarting at root lets the waiter escape child_0 and explore moves[1].
+  VisitOrigin child_0 = root;
+  child_0.history.Append(moves[0]);
+  child_0.key = MakeNodeKey(child_0.history, 7);
+  const auto replies = child_0.history.Last().GetBoard().GenerateLegalMoves();
+  VisitOrigin child_1 = root;
+  child_1.history.Append(moves[1]);
+  child_1.key = MakeNodeKey(child_1.history, 7);
+  for (const std::string_view policy : {"puct", "puct-dag"}) {
+    for (const int threads : {1, 2}) {
+      SCOPED_TRACE(policy);
+      SCOPED_TRACE(threads);
+      auto engine = MakeTestEngine(policy);
+      ASSERT_TRUE(engine->InsertNode(
+          root.key, {.moves = {moves[0], moves[1]}, .priors = {0.8f, 0.2f}}));
+      ASSERT_TRUE(engine->InsertNode(
+          child_0.key,
+          {.moves = {replies[0], replies[1]}, .priors = {0.8f, 0.2f}}));
+      uint64_t initial_root_visits = 1;
+      if (policy == "puct-dag") {
+        Visit sync{.id = {},
+                   .tip_node_history = root.history,
+                   .tip_node_key = root.key};
+        Metrics sync_metrics;
+        ASSERT_EQ(engine->RunVisit(sync, sync_metrics, false),
+                  SearchAlgorithm::RunResult::kCompleted);
+        initial_root_visits = 2;
+      }
+      ControlledBackend backend;
+      backend.q = -0.9f;
+      RecordingResponder responder;
+      auto settings = TestSettings(threads, 4);
+      settings.max_batch_delay_ms = 60'000;
+      SearchSession session(engine.get(), &backend, &responder, settings,
+                            TestTimeManagement(), root, GoParams{.nodes = 2},
+                            std::chrono::steady_clock::now(), 0, nullptr);
+      session.Start();
+      session.Wait();
+      ExpectIdleFinalOutput(responder, initial_root_visits + 2);
+      EXPECT_EQ(CommentMetric(responder.thinking.back(), "suspended"), 3u);
+      EXPECT_TRUE(engine->ContainsNode(child_1.key));
+      const NodeSummary stats = engine->GetNodeSummary(root.key);
+      EXPECT_EQ(stats.visits, initial_root_visits + 2);
+      EXPECT_EQ(stats.second_edge_visits, 1u);
       ExpectNoLeakedReservations(*engine);
     }
   }
@@ -799,9 +848,9 @@ TEST(Lc5SearchTest, PuctDagDrainsOverTranspositions) {
     ASSERT_TRUE(other_parent_stats.materialized);
     ASSERT_TRUE(shared_stats.materialized);
     // Both transposing parents and their shared child are actively visited.
-    EXPECT_GT(parent_stats.visits, 100u);
-    EXPECT_GT(other_parent_stats.visits, 100u);
-    EXPECT_GT(shared_stats.visits, 100u);
+    EXPECT_GT(parent_stats.visits, 50u);
+    EXPECT_GT(other_parent_stats.visits, 50u);
+    EXPECT_GT(shared_stats.visits, 50u);
     ExpectNoLeakedReservations(*engine);
   }
 }

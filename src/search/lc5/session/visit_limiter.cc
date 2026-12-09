@@ -53,16 +53,17 @@ void VisitLimiter::Stop() {
 
 size_t VisitLimiter::GetWaiterLimit() const {
   if (config_.active_visits_ratio <= 0.0f) return config_.max_active_visits;
-  constexpr size_t kMaxWaiters = 4;
   const uint64_t tree_visits =
       config_.root_visits_at_start + metrics_.visits_completed.load();
-  if (tree_visits <= kWaiterScalingStartVisits) return 1;
+  if (tree_visits <= kWaiterScalingStartVisits) {
+    return std::min<size_t>(config_.max_active_visits, 1);
+  }
   const double limit =
       1.0 +
       std::round(static_cast<double>(tree_visits - kWaiterScalingStartVisits) *
                  static_cast<double>(config_.active_visits_ratio));
-  return static_cast<size_t>(std::min<double>(
-      std::min(config_.max_active_visits, kMaxWaiters), limit));
+  return static_cast<size_t>(
+      std::min<double>(config_.max_active_visits, limit));
 }
 
 size_t VisitLimiter::TryAcquireVisits(size_t worker, size_t count) {

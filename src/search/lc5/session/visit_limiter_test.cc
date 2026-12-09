@@ -118,14 +118,23 @@ TEST(Lc5VisitLimiterTest, WaiterLimitPausesCollisionsWithoutStarvingLeaves) {
   EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 0u);
   limiter.ReleaseWaiters(3);
 
-  // Even on large trees, waiter_limit is capped at 4.
-  metrics.visits_completed.store(10000);
-  limiter.AddWaiters(3);
+  // As the tree grows to 2028 visits, waiter_limit scales past 4 to
+  // 1 + (2028 - 28) * 0.01 = 21.
+  metrics.visits_completed.store(2028);
+  limiter.AddWaiters(20);
   EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 1u);
   limiter.AddWaiters(1);
   EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 0u);
-  limiter.ReleaseWaiters(4);
-  limiter.ReleaseVisits(12);
+  limiter.ReleaseWaiters(21);
+
+  // On very large trees, waiter_limit is capped at max_active_visits (64).
+  metrics.visits_completed.store(10000);
+  limiter.AddWaiters(63);
+  EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 1u);
+  limiter.AddWaiters(1);
+  EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 0u);
+  limiter.ReleaseWaiters(64);
+  limiter.ReleaseVisits(13);
 }
 
 }  // namespace
