@@ -154,7 +154,8 @@ class VisitWorker {
   void SendJobs();
   bool CanSendJob() const;
   size_t MaxItemsInFlight() const;
-  void ReportProducingStatus(bool producing);
+  void SetInboxProducingLocked(VisitWorkerInbox& inbox, bool is_producing)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(inbox.mutex);
   void FinishJob(std::unique_ptr<AsyncJob> job);
 
   // Session context and configuration, fixed for the worker's lifetime.
@@ -178,11 +179,6 @@ class VisitWorker {
   std::deque<Materialization> queued_evals_;
   size_t jobs_in_flight_ = 0;              // Sent and not yet finished.
   size_t materializations_in_flight_ = 0;  // Materializations in those jobs.
-  // Whether this worker has local work that can send more eval jobs without
-  // first receiving an inbox completion. Mirrored to `context_.eval_workers`
-  // (which starts with all workers counted as producing) so it knows when to
-  // flush a partial batch.
-  bool producing_ = true;
 
   // Per-pass notifications and shutdown/drain state.
   // Set during a pass and flushed once in FlushNotifications.

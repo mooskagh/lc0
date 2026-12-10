@@ -46,6 +46,9 @@ class VisitLimiter {
     size_t workers;
     // Maximum visits in flight at once (at most the visit pool's capacity).
     size_t max_active_visits;
+    // Maximum non-waiter visits in flight at once; 0 defaults to
+    // max_active_visits.
+    size_t max_active_leaves = 0;
     // Admissions allowed in total: the node budget.
     uint64_t node_limit;
     // Root visits before the search, for GetWaiterLimit.
@@ -87,6 +90,8 @@ class VisitLimiter {
   // tree size (as classic grows its collision limit), so forced lines flush
   // promptly without starving non-colliding leaf batches on small trees.
   size_t GetWaiterLimit() const;
+  size_t GetAvailableInFlightSlots(size_t active_visits,
+                                   size_t active_waiters) const;
   bool IsAdmissionClosedLocked() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
   const Config config_;

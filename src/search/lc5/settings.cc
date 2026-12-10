@@ -28,6 +28,7 @@
 #include "search/lc5/settings.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <string>
 #include <thread>
 #include <vector>
@@ -127,8 +128,9 @@ Settings::Resolved Settings::Resolve(const BackendAttributes& backend) const {
     throw Exception("Lc5 MinibatchSize exceeds backend maximum batch size");
   }
   if (resolved.eval_threads == 0) {
+    const int min_eval_threads = backend.runs_on_cpu ? 1 : 2;
     resolved.eval_threads =
-        std::clamp(backend.suggested_num_search_threads, 1, 128);
+        std::clamp(backend.suggested_num_search_threads, min_eval_threads, 128);
   }
   if (resolved.minibatch_size == 0) {
     resolved.minibatch_size =
@@ -142,11 +144,11 @@ Settings::Resolved Settings::Resolve(const BackendAttributes& backend) const {
             : std::min(hardware, std::max(2, 4 * resolved.eval_threads));
   }
   if (resolved.max_active_visits == 0) {
-    // Visits in flight dilute small searches, so keep only enough to fill
-    // the evaluators.
-    resolved.max_active_visits =
-        std::clamp(3 * resolved.eval_threads * resolved.minibatch_size / 2, 256,
-                   kMaxActiveVisitsLimit);
+    // Pool capacity covers one active leaf batch per evaluator plus headroom
+    // for collision waiters; VisitLimiter bounds non-waiter leaves separately.
+    resolved.max_active_visits = static_cast<int>(std::clamp<int64_t>(
+        int64_t{2} * resolved.eval_threads * resolved.minibatch_size, 64,
+        kMaxActiveVisitsLimit));
   }
   if (resolved.max_active_visits < resolved.eval_threads) {
     throw Exception(

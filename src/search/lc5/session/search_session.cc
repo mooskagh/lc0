@@ -65,8 +65,14 @@ VisitLimiter::Config MakeLimiterConfig(const Settings::Resolved& settings,
                                        NodeKey root_key) {
   algorithm.PrepareRoot(root_key);
   const NodeSummary root = algorithm.GetNodeSummary(root_key);
+  const size_t max_active_visits =
+      static_cast<size_t>(settings.max_active_visits);
+  const size_t eval_batch_capacity =
+      static_cast<size_t>(settings.eval_threads) *
+      static_cast<size_t>(settings.minibatch_size);
   return {.workers = static_cast<size_t>(settings.threads),
-          .max_active_visits = static_cast<size_t>(settings.max_active_visits),
+          .max_active_visits = max_active_visits,
+          .max_active_leaves = std::min(max_active_visits, eval_batch_capacity),
           .node_limit = GetNodeLimit(go_params, root),
           .root_visits_at_start = root.visits,
           .active_visits_ratio = settings.active_visits_ratio};

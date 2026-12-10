@@ -34,12 +34,23 @@
 #include "utils/math.h"
 
 namespace lczero::lc5 {
+namespace {
+
+VisitLimiter::Config NormalizeConfig(VisitLimiter::Config config) {
+  if (config.max_active_leaves == 0 ||
+      config.max_active_leaves > config.max_active_visits) {
+    config.max_active_leaves = config.max_active_visits;
+  }
+  return config;
+}
+
+}  // namespace
 
 VisitLimiter::VisitLimiter(const Config& config, Metrics& metrics)
-    : config_(config),
+    : config_(NormalizeConfig(config)),
       metrics_(metrics),
-      node_limit_(config.node_limit),
-      worker_waiting_(config.workers, false) {}
+      node_limit_(config_.node_limit),
+      worker_waiting_(config_.workers, false) {}
 
 void VisitLimiter::CapNodeLimit(uint64_t limit) {
   absl::MutexLock lock(mutex_);
@@ -65,18 +76,31 @@ size_t VisitLimiter::GetWaiterLimit() const {
       std::min(config_.max_active_visits, kMaxWaiters), limit));
 }
 
+size_t VisitLimiter::GetAvailableInFlightSlots(size_t active_visits,
+                                               size_t active_waiters) const {
+  const size_t available_visit_slots =
+      active_visits < config_.max_active_visits
+          ? config_.max_active_visits - active_visits
+          : 0;
+  const size_t active_leaves =
+      active_visits > active_waiters ? active_visits - active_waiters : 0;
+  const size_t available_leaf_slots =
+      active_leaves < config_.max_active_leaves
+          ? config_.max_active_leaves - active_leaves
+          : 0;
+  return std::min(available_visit_slots, available_leaf_slots);
+}
+
 size_t VisitLimiter::TryAcquireVisits(size_t worker, size_t count) {
   absl::MutexLock lock(mutex_);
   worker_waiting_[worker] = false;
   if (IsAdmissionClosedLocked() || count == 0) return 0;
 
   const size_t active_visits = active_visits_.load();
-  const size_t available_visit_slots =
-      active_visits < config_.max_active_visits
-          ? config_.max_active_visits - active_visits
-          : 0;
-  const size_t waiter_limit = GetWaiterLimit();
   const size_t active_waiters = active_waiters_.load();
+  const size_t available_in_flight_slots =
+      GetAvailableInFlightSlots(active_visits, active_waiters);
+  const size_t waiter_limit = GetWaiterLimit();
   size_t waiter_slack = config_.max_active_visits;
   if (config_.active_visits_ratio > 0.0f) {
     waiter_slack = active_waiters < waiter_limit
@@ -86,7 +110,7 @@ size_t VisitLimiter::TryAcquireVisits(size_t worker, size_t count) {
   }
   const uint64_t remaining_budget = node_limit_.load() - total_admitted_count_;
   const size_t granted = static_cast<size_t>(std::min<uint64_t>(
-      {count, available_visit_slots, waiter_slack, remaining_budget}));
+      {count, available_in_flight_slots, waiter_slack, remaining_budget}));
 
   if (granted > 0) {
     const size_t new_active = active_visits_.fetch_add(granted) + granted;
@@ -95,7 +119,7 @@ size_t VisitLimiter::TryAcquireVisits(size_t worker, size_t count) {
     RaiseHighWater(metrics_.active_visits_high_water, new_active);
   }
   const bool blocked_on_capacity =
-      granted == available_visit_slots || waiter_slack == 0;
+      granted == available_in_flight_slots || waiter_slack == 0;
   if (granted < count && blocked_on_capacity && !IsAdmissionClosedLocked()) {
     // Shares the mutex with the capacity check in TakeWorkersToWake, so
     // it cannot miss a release.
@@ -123,14 +147,14 @@ void VisitLimiter::ReleaseWaiters(size_t count) {
 std::vector<size_t> VisitLimiter::TakeWorkersToWake() {
   absl::MutexLock lock(mutex_);
   const size_t active_visits = active_visits_.load();
-  const size_t waiter_limit = GetWaiterLimit();
   const size_t active_waiters = active_waiters_.load();
-  if (IsAdmissionClosedLocked() || active_visits >= config_.max_active_visits ||
-      active_waiters >= waiter_limit) {
+  const size_t available_slots =
+      GetAvailableInFlightSlots(active_visits, active_waiters);
+  if (IsAdmissionClosedLocked() || available_slots == 0 ||
+      active_waiters >= GetWaiterLimit()) {
     return {};
   }
 
-  const size_t available_slots = config_.max_active_visits - active_visits;
   std::vector<size_t> wake;
   for (size_t i = 0, w = next_worker_to_wake_;
        i < config_.workers && wake.size() < available_slots;

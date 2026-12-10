@@ -116,6 +116,8 @@ struct VisitWorkerInbox {
   std::vector<std::unique_ptr<AsyncJob>> completions ABSL_GUARDED_BY(mutex);
   // True when capacity was freed and the worker may admit new visits.
   bool admission_ready ABSL_GUARDED_BY(mutex) = false;
+  // Whether this worker is counted in EvalWorkerPool's active producer count.
+  bool is_producing ABSL_GUARDED_BY(mutex) = true;
   bool shutdown ABSL_GUARDED_BY(mutex) = false;
 };
 

@@ -128,6 +128,40 @@ TEST(Lc5VisitLimiterTest, WaiterLimitPausesCollisionsWithoutStarvingLeaves) {
   limiter.ReleaseVisits(12);
 }
 
+TEST(Lc5VisitLimiterTest, MaxActiveLeavesBoundsLeavesWhileWaitersUseHeadroom) {
+  Metrics metrics;
+  VisitLimiter limiter({.workers = 2,
+                        .max_active_visits = 8,
+                        .max_active_leaves = 4,
+                        .node_limit = 100,
+                        .root_visits_at_start = 0,
+                        .active_visits_ratio = 0.0f},
+                       metrics);
+  // Non-waiter leaves are capped at max_active_leaves (4) even though
+  // max_active_visits (8) has 4 slots of waiter headroom.
+  ASSERT_EQ(limiter.TryAcquireVisits(0, 8), 4u);
+  EXPECT_EQ(limiter.TryAcquireVisits(0, 4), 0u);
+  EXPECT_EQ(limiter.TryAcquireVisits(1, 4), 0u);
+  EXPECT_TRUE(limiter.TakeWorkersToWake().empty());
+
+  // Converting 2 active visits into collision waiters frees 2 leaf slots and
+  // wakes both waiting workers.
+  limiter.AddWaiters(2);
+  EXPECT_EQ(limiter.TakeWorkersToWake(), (std::vector<size_t>{0, 1}));
+  EXPECT_EQ(limiter.TryAcquireVisits(0, 4), 2u);
+  EXPECT_EQ(limiter.TryAcquireVisits(0, 4), 0u);
+
+  // Total active_visits (leaves + waiters) is still hard-bounded by
+  // max_active_visits (8).
+  limiter.AddWaiters(3);
+  EXPECT_EQ(limiter.TryAcquireVisits(1, 4), 2u);
+  limiter.AddWaiters(1);
+  EXPECT_EQ(limiter.TryAcquireVisits(1, 4), 0u);
+
+  limiter.ReleaseWaiters(6);
+  limiter.ReleaseVisits(8);
+}
+
 }  // namespace
 }  // namespace lczero::lc5
 

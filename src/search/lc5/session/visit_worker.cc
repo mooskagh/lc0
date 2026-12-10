@@ -126,6 +126,9 @@ void VisitWorker::WakeAdmissionWaiters() {
     auto& inbox = context_.visit_worker_inboxes[index];
     absl::MutexLock lock(inbox.mutex);
     inbox.admission_ready = true;
+    if (!inbox.shutdown && !IsStopping()) {
+      SetInboxProducingLocked(inbox, true);
+    }
   }
 }
 
@@ -135,6 +138,9 @@ void VisitWorker::SendVisitWakeups(size_t to, std::vector<VisitWakeup>& batch) {
     auto& inbox = context_.visit_worker_inboxes[to];
     absl::MutexLock lock(inbox.mutex);
     inbox.wakeups.insert(inbox.wakeups.end(), batch.begin(), batch.end());
+    if (!inbox.shutdown && !IsStopping()) {
+      SetInboxProducingLocked(inbox, true);
+    }
   }
   batch.clear();
   context_.metrics.inbox_notifications.fetch_add(1);
@@ -200,7 +206,13 @@ void VisitWorker::RunBlocking() {
              !inbox_.wakeups.empty() || !inbox_.completions.empty() ||
              (!visits_cancelled_ && IsStopping());
     };
-    inbox_.mutex.Await(absl::Condition(&ready));
+    if (!ready()) {
+      SetInboxProducingLocked(inbox_, false);
+      inbox_.mutex.Await(absl::Condition(&ready));
+    }
+    if (!inbox_.shutdown && !IsStopping()) {
+      SetInboxProducingLocked(inbox_, true);
+    }
   }
 }
 
@@ -214,10 +226,14 @@ void VisitWorker::ProcessInbox() {
     completions.swap(inbox_.completions);
     admission_ready = std::exchange(inbox_.admission_ready, false);
     shutdown_ = inbox_.shutdown;
+    if (shutdown_) {
+      SetInboxProducingLocked(inbox_, false);
+    } else if (!IsStopping() &&
+               (admission_ready || !wakeups.empty() || !completions.empty())) {
+      SetInboxProducingLocked(inbox_, true);
+    }
   }
   if (admission_ready || !wakeups.empty() || !completions.empty()) {
-    // Evaluator needs to know when workers are stuck to flush partial batch.
-    ReportProducingStatus(true);
     // Mark not drained while processing swapped-out inbox items.
     if (drained_.exchange(false)) notify_controller_ = true;
   }
@@ -243,7 +259,6 @@ void VisitWorker::FlushNotifications() {
   if (std::exchange(notify_controller_, false)) {
     context_.controller_signal.Notify();
   }
-  ReportProducingStatus(CanSendJob() && HasReadyWork());
 }
 
 bool VisitWorker::HasReadyWork() const {
@@ -314,6 +329,7 @@ bool VisitWorker::SuspendVisit(const Visit& visit) {
     context_.metrics.materialization_waiters.fetch_add(1);
     RaiseHighWater(context_.metrics.maximum_waiters_per_materialization,
                    waiters);
+    notify_admission_waiters_ = true;
     return true;
   }
 
@@ -458,10 +474,11 @@ bool VisitWorker::CanSendJob() const {
          materializations_in_flight_ < MaxItemsInFlight();
 }
 
-void VisitWorker::ReportProducingStatus(bool producing) {
-  if (producing_ == producing) return;
-  producing_ = producing;
-  if (producing) {
+void VisitWorker::SetInboxProducingLocked(VisitWorkerInbox& inbox,
+                                          bool is_producing) {
+  if (inbox.is_producing == is_producing) return;
+  inbox.is_producing = is_producing;
+  if (is_producing) {
     context_.eval_workers.OnProducerActive();
   } else {
     context_.eval_workers.OnProducerBlocked();
