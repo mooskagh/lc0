@@ -122,13 +122,8 @@ class VisitWorker {
   void DeliverWakeup(const VisitWakeup& wakeup);
   void SendVisitWakeups(size_t to, std::vector<VisitWakeup>& batch);
 
-  struct QueuedVisit {
-    VisitId id;
-    bool reselect_at_parent = false;
-  };
-
   // Visit steps.
-  void AdvanceVisit(QueuedVisit queued);
+  void AdvanceVisit(VisitId id);
   void HandleWakeup(const VisitWakeup& wakeup);
   void CancelVisit(Visit& visit);
   void ReleaseVisit(VisitId id, bool completed);
@@ -165,7 +160,7 @@ class VisitWorker {
                              // (`context_.visit_worker_inboxes[worker_id_]`).
 
   // Visits and wakeups.
-  std::deque<QueuedVisit> ready_visits_;
+  std::deque<VisitId> ready_visits_;
   // Owned visits: ready or waiting on a materialization.
   size_t active_visits_ = 0;
   // Wakeups for this worker's own visits (e.g. from a terminal or cached leaf

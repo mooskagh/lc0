@@ -118,14 +118,23 @@ TEST(Lc5VisitLimiterTest, WaiterLimitPausesCollisionsWithoutStarvingLeaves) {
   EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 0u);
   limiter.ReleaseWaiters(3);
 
-  // Even on large trees, waiter_limit is capped at 4.
-  metrics.visits_completed.store(10000);
-  limiter.AddWaiters(3);
+  // As the tree grows to 2028 visits, waiter_limit scales past 4 to
+  // 1 + (2028 - 28) * 0.01 = 21.
+  metrics.visits_completed.store(2028);
+  limiter.AddWaiters(20);
   EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 1u);
   limiter.AddWaiters(1);
   EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 0u);
-  limiter.ReleaseWaiters(4);
-  limiter.ReleaseVisits(12);
+  limiter.ReleaseWaiters(21);
+
+  // On very large trees, waiter_limit is capped at max_active_visits (64).
+  metrics.visits_completed.store(10000);
+  limiter.AddWaiters(63);
+  EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 1u);
+  limiter.AddWaiters(1);
+  EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 0u);
+  limiter.ReleaseWaiters(64);
+  limiter.ReleaseVisits(13);
 }
 
 TEST(Lc5VisitLimiterTest, MaxActiveLeavesBoundsLeavesWhileWaitersUseHeadroom) {
@@ -160,6 +169,31 @@ TEST(Lc5VisitLimiterTest, MaxActiveLeavesBoundsLeavesWhileWaitersUseHeadroom) {
 
   limiter.ReleaseWaiters(6);
   limiter.ReleaseVisits(8);
+}
+
+TEST(Lc5VisitLimiterTest, CancelAdmittedVisitsReturnsInFlightAndBudgetPermits) {
+  Metrics metrics;
+  VisitLimiter limiter(TestConfig(/*workers=*/2, /*max_active_visits=*/4,
+                                  /*node_limit=*/2),
+                       metrics);
+  ASSERT_EQ(limiter.TryAcquireVisits(0, 2), 2u);
+  // Budget is tentatively full; worker 1 waits in case an in-flight waiter is
+  // cancelled and returns its budget permit.
+  EXPECT_EQ(limiter.TryAcquireVisits(1, 2), 0u);
+  EXPECT_TRUE(limiter.TakeWorkersToWake().empty());
+
+  // Completing one visit frees an in-flight slot, not node budget.
+  limiter.ReleaseVisits(1);
+  EXPECT_TRUE(limiter.TakeWorkersToWake().empty());
+
+  // Cancelling the second visit returns both its in-flight slot and its budget
+  // permit, waking worker 1 to re-admit it.
+  limiter.CancelAdmittedVisits(1);
+  EXPECT_EQ(limiter.TakeWorkersToWake(), (std::vector<size_t>{1}));
+  EXPECT_EQ(limiter.TryAcquireVisits(1, 2), 1u);
+  EXPECT_EQ(metrics.visits_admitted.load(), 3u);
+  limiter.ReleaseVisits(1);
+  EXPECT_TRUE(limiter.TakeWorkersToWake().empty());
 }
 
 }  // namespace

@@ -74,6 +74,9 @@ class VisitLimiter {
   // Returns `count` in-flight visit permits previously granted by
   // TryAcquireVisits.
   void ReleaseVisits(size_t count);
+  // Cancels `count` previously admitted visits without consuming node budget,
+  // returning both their in-flight and total-admission permits.
+  void CancelAdmittedVisits(size_t count);
   // Tracks visits parked as collision waiters on in-flight materializations.
   void AddWaiters(size_t count);
   void ReleaseWaiters(size_t count);

@@ -64,16 +64,17 @@ void VisitLimiter::Stop() {
 
 size_t VisitLimiter::GetWaiterLimit() const {
   if (config_.active_visits_ratio <= 0.0f) return config_.max_active_visits;
-  constexpr size_t kMaxWaiters = 4;
   const uint64_t tree_visits =
       config_.root_visits_at_start + metrics_.visits_completed.load();
-  if (tree_visits <= kWaiterScalingStartVisits) return 1;
+  if (tree_visits <= kWaiterScalingStartVisits) {
+    return std::min<size_t>(config_.max_active_visits, 1);
+  }
   const double limit =
       1.0 +
       std::round(static_cast<double>(tree_visits - kWaiterScalingStartVisits) *
                  static_cast<double>(config_.active_visits_ratio));
-  return static_cast<size_t>(std::min<double>(
-      std::min(config_.max_active_visits, kMaxWaiters), limit));
+  return static_cast<size_t>(
+      std::min<double>(config_.max_active_visits, limit));
 }
 
 size_t VisitLimiter::GetAvailableInFlightSlots(size_t active_visits,
@@ -94,7 +95,7 @@ size_t VisitLimiter::GetAvailableInFlightSlots(size_t active_visits,
 size_t VisitLimiter::TryAcquireVisits(size_t worker, size_t count) {
   absl::MutexLock lock(mutex_);
   worker_waiting_[worker] = false;
-  if (IsAdmissionClosedLocked() || count == 0) return 0;
+  if (IsStopping() || count == 0) return 0;
 
   const size_t active_visits = active_visits_.load();
   const size_t active_waiters = active_waiters_.load();
@@ -108,7 +109,9 @@ size_t VisitLimiter::TryAcquireVisits(size_t worker, size_t count) {
                                  std::max<size_t>(1, config_.workers))
                        : 0;
   }
-  const uint64_t remaining_budget = node_limit_.load() - total_admitted_count_;
+  const uint64_t limit = node_limit_.load();
+  const uint64_t remaining_budget =
+      total_admitted_count_ < limit ? limit - total_admitted_count_ : 0;
   const size_t granted = static_cast<size_t>(std::min<uint64_t>(
       {count, available_in_flight_slots, waiter_slack, remaining_budget}));
 
@@ -118,17 +121,27 @@ size_t VisitLimiter::TryAcquireVisits(size_t worker, size_t count) {
     metrics_.visits_admitted.fetch_add(granted);
     RaiseHighWater(metrics_.active_visits_high_water, new_active);
   }
-  const bool blocked_on_capacity =
-      granted == available_in_flight_slots || waiter_slack == 0;
-  if (granted < count && blocked_on_capacity && !IsAdmissionClosedLocked()) {
-    // Shares the mutex with the capacity check in TakeWorkersToWake, so
-    // it cannot miss a release.
+  const bool blocked_on_capacity_or_budget =
+      granted == available_in_flight_slots || waiter_slack == 0 ||
+      granted == remaining_budget;
+  if (granted < count && blocked_on_capacity_or_budget && !IsStopping()) {
+    // Shares the mutex with CancelAdmittedVisits and TakeWorkersToWake, so it
+    // cannot miss a release or a returned budget permit.
     worker_waiting_[worker] = true;
   }
   return granted;
 }
 
 void VisitLimiter::ReleaseVisits(size_t count) {
+  const size_t prev = active_visits_.fetch_sub(count);
+  assert(prev >= count);
+  (void)prev;
+}
+
+void VisitLimiter::CancelAdmittedVisits(size_t count) {
+  absl::MutexLock lock(mutex_);
+  assert(total_admitted_count_ >= count);
+  total_admitted_count_ -= std::min<uint64_t>(total_admitted_count_, count);
   const size_t prev = active_visits_.fetch_sub(count);
   assert(prev >= count);
   (void)prev;
@@ -148,12 +161,15 @@ std::vector<size_t> VisitLimiter::TakeWorkersToWake() {
   absl::MutexLock lock(mutex_);
   const size_t active_visits = active_visits_.load();
   const size_t active_waiters = active_waiters_.load();
-  const size_t available_slots =
+  const size_t available_in_flight_slots =
       GetAvailableInFlightSlots(active_visits, active_waiters);
-  if (IsAdmissionClosedLocked() || available_slots == 0 ||
+  if (IsAdmissionClosedLocked() || available_in_flight_slots == 0 ||
       active_waiters >= GetWaiterLimit()) {
     return {};
   }
+  const uint64_t remaining_budget = node_limit_.load() - total_admitted_count_;
+  const size_t available_slots = static_cast<size_t>(
+      std::min<uint64_t>(available_in_flight_slots, remaining_budget));
 
   std::vector<size_t> wake;
   for (size_t i = 0, w = next_worker_to_wake_;

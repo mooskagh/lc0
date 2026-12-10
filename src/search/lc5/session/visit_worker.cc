@@ -114,7 +114,7 @@ void VisitWorker::AdmitNewRootVisits() {
     assert(visit != nullptr);
     visit->tip_node_history = context_.root.history;
     visit->tip_node_key = context_.root.key;
-    ready_visits_.push_back({.id = visit->id});
+    ready_visits_.push_back(visit->id);
   }
   active_visits_ += granted;
   RaiseHighWater(context_.metrics.visits_ready_high_water,
@@ -166,11 +166,18 @@ void VisitWorker::HandleWakeup(const VisitWakeup& wakeup) {
     CancelVisit(visit);
     return;
   }
+  if (wakeup.kind == VisitWakeup::Kind::kRestartAtRoot) {
+    context_.algorithm.CancelVisit(visit);
+    visit.path.clear();
+    --active_visits_;
+    context_.visit_pool.Release(wakeup.id);
+    context_.limiter.CancelAdmittedVisits(1);
+    context_.metrics.visits_cancelled.fetch_add(1);
+    notify_admission_waiters_ = true;
+    return;
+  }
   context_.metrics.visits_resumed.fetch_add(1);
-  ready_visits_.push_back(
-      {.id = wakeup.id,
-       .reselect_at_parent =
-           wakeup.kind == VisitWakeup::Kind::kReselectAndDescend});
+  ready_visits_.push_back(wakeup.id);
 }
 
 void VisitWorker::RunBlocking() {
@@ -187,9 +194,9 @@ void VisitWorker::RunBlocking() {
         AdmitNewRootVisits();
       }
       if (ready_visits_.empty() || (!stopping && i == kVisitsPerPass)) break;
-      const QueuedVisit queued = ready_visits_.front();
+      const VisitId id = ready_visits_.front();
       ready_visits_.pop_front();
-      AdvanceVisit(queued);
+      AdvanceVisit(id);
     }
     SendJobs();  // Dispatch queued store loads and NN evals as AsyncJobs.
     for (size_t i = 0; i < context_.visit_worker_inboxes.size(); ++i) {
@@ -266,16 +273,15 @@ bool VisitWorker::HasReadyWork() const {
          (CanSendJob() && HasQueuedIo());
 }
 
-void VisitWorker::AdvanceVisit(QueuedVisit queued) {
-  Visit& visit = context_.visit_pool.Get(queued.id);
+void VisitWorker::AdvanceVisit(VisitId id) {
+  Visit& visit = context_.visit_pool.Get(id);
   for (;;) {
     if (IsStopping()) {
       CancelVisit(visit);
       return;
     }
-    if (context_.algorithm.RunVisit(
-            visit, context_.metrics,
-            std::exchange(queued.reselect_at_parent, false)) ==
+    if (context_.algorithm.RunVisit(visit, context_.metrics,
+                                    /*reselect_at_parent=*/false) ==
         SearchAlgorithm::RunResult::kCompleted) {
       ReleaseVisit(visit.id, /*completed=*/true);
       return;
@@ -400,19 +406,19 @@ void VisitWorker::PublishMaterialization(NodeKey key, NodeEval eval) {
   } else {
     context_.metrics.publications_rejected.fetch_add(1);
   }
-  // The owner backs up the new leaf value; waiters reselect and descend. A
-  // rejected publication resumes descending for everyone.
+  // The owner backs up the new leaf value; waiters release their stale paths
+  // and return their permits so selection restarts from the root through
+  // VisitLimiter. A rejected publication restarts everyone from the root.
   const auto wake = [&](MaterializationTable::Waiter waiter, bool owner) {
-    DeliverWakeup(
-        accepted && owner
-            ? VisitWakeup{.id = waiter.id,
-                          .worker = waiter.worker,
-                          .kind = VisitWakeup::Kind::kBackup,
-                          .terminal = eval.terminal,
-                          .value = eval.leaf}
-            : VisitWakeup{.id = waiter.id,
-                          .worker = waiter.worker,
-                          .kind = VisitWakeup::Kind::kReselectAndDescend});
+    DeliverWakeup(accepted && owner
+                      ? VisitWakeup{.id = waiter.id,
+                                    .worker = waiter.worker,
+                                    .kind = VisitWakeup::Kind::kBackup,
+                                    .terminal = eval.terminal,
+                                    .value = eval.leaf}
+                      : VisitWakeup{.id = waiter.id,
+                                    .worker = waiter.worker,
+                                    .kind = VisitWakeup::Kind::kRestartAtRoot});
   };
   // Wake the owner first so ProcessInbox backs it up before any waiter resumes.
   wake(waiters.owner, true);
