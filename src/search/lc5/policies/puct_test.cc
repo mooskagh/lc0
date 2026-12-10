@@ -192,16 +192,87 @@ TEST(Lc5PuctTest, InFlightEdgeLosesUrgency) {
   EXPECT_EQ(TestPolicy::PickEdgeToVisit(node, TestParams()), 1u);
 }
 
-TEST(Lc5PuctTest, InFlightCountsInTotals) {
-  Tried tried = MakeTried(1, 0.25f);
-  tried.in_flight = 3;
-  const Node node{.stats = {.visits = 2},
-                  .edges = {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.3f)},
-                  .tried = {tried}};
-  // Started totals: sqrt(N) = 2, edge A scores 0.25 + 0.5 * 2 / 5 = 0.45 and
-  // edge B 0.3 * 2 = 0.6. (Counting only completed visits, sqrt(N) = 1 would
-  // pick A: 0.35 against 0.3.)
-  EXPECT_EQ(TestPolicy::PickEdgeToVisit(node, TestParams()), 1u);
+TEST(Lc5PuctTest, PuctMultUsesCompletedVisitsWhileFpuAndEdgeUIncludeInFlight) {
+  // 1. puct_mult uses completed child visits (sqrt(max(1, 1)) = 1), while
+  //    in_flight still enters the edge's U denominator (1 + VisitsStarted()):
+  //    edge A scores 0.25 + 0.5 * 1 / 5 = 0.35 > untried B's 0.3 * 1 = 0.30.
+  //    (If puct_mult included in_flight, sqrt(4) = 2 would inflate B to 0.60
+  //    past A's 0.45.)
+  Tried tried_a = MakeTried(1, 0.25f);
+  tried_a.in_flight = 3;
+  Node node{.stats = {.visits = 2},
+            .edges = {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.3f)},
+            .tried = {tried_a}};
+  EXPECT_EQ(TestPolicy::PickEdgeToVisit(node, TestParams()), 0u);
+
+  // Even under 500 concurrent in-flight visits on A, puct_mult stays 1 so a
+  // low-prior untried move (prior 0.01, FPU 0.0 -> score 0.01) never overtakes
+  // A's positive Q (0.25 + 0.5 / 502 > 0.25).
+  node.edges[1] = MakeEdge(kFileB, 0.01f);
+  node.tried[0].in_flight = 500;
+  EXPECT_EQ(TestPolicy::PickEdgeToVisit(node, TestParams()), 0u);
+
+  // 2. FPU reduction's visited_policy still counts edges with VisitsStarted() >
+  //    0 even before their first visit completes (visits == 0, in_flight > 0):
+  //    visited_policy = 0.16 + 0.65 = 0.81 -> FPU = 0.4 - 0.5 * 0.9 = -0.05,
+  //    so A (0.25 + 0.16 / 2 = 0.33) beats in-flight B (-0.05 + 0.65 / 3 =
+  //    0.1667) and untried C (-0.05 + 0.19 = 0.14). (Without B's prior in
+  //    visited_policy, FPU = 0.20 would lift B to 0.4167 and C to 0.39.)
+  auto fpu_params = TestParams();
+  fpu_params.fpu_strategy = FpuStrategy::kReduction;
+  fpu_params.fpu_value = 0.5f;
+  const Node fpu_node{
+      .stats = {.visits = 2, .q = 0.4f},
+      .edges = {MakeEdge(kFileA, 0.16f), MakeEdge(kFileB, 0.65f),
+                MakeEdge(kFileC, 0.19f)},
+      .tried = {MakeTried(1, 0.25f), Tried{.in_flight = 2}}};
+  EXPECT_EQ(TestPolicy::PickEdgeToVisit(fpu_node, fpu_params), 0u);
+
+  // 3. End-to-end via SearchAlgorithm::RunVisit on both "puct" and "puct-dag":
+  //    with 1 completed visit at Q = +0.20 on move_a (prior 0.5) vs untried
+  //    move_b (prior 0.3125), puct_mult stays 1 so move_a stays ahead through 2
+  //    in-flight visits (0.20 + 0.5 / 4 = 0.325 > 0.3125, whereas started-visit
+  //    sqrt(3) would have inflated move_b to 0.541 past 0.417), and switches to
+  //    move_b at 3 in-flight visits (0.20 + 0.5 / 5 = 0.30 < 0.3125).
+  const VisitOrigin root = StartOrigin();
+  const Move move_a = M(kFileA, kFileA);
+  const Move move_b = M(kFileB, kFileB);
+  VisitOrigin child_a = root;
+  child_a.history.Append(move_a);
+  child_a.key = MakeNodeKey(child_a.history, 7);
+  auto child_replies = child_a.history.Last().GetBoard().GenerateLegalMoves();
+  absl::c_sort(child_replies,
+               [](Move a, Move b) { return a.raw_data() < b.raw_data(); });
+  for (const std::string_view policy_name : {"puct", "puct-dag"}) {
+    SCOPED_TRACE(policy_name);
+    auto engine = MakeConfiguredEngine(policy_name);
+    Metrics metrics;
+    ASSERT_TRUE(engine->InsertNode(
+        root.key, {.moves = {move_a, move_b}, .priors = {0.5f, 0.3125f}}));
+    Visit first = MakeVisit(root);
+    ASSERT_EQ(engine->RunVisit(first, metrics, false),
+              SearchAlgorithm::RunResult::kNeedsMaterialization);
+    ASSERT_TRUE(engine->InsertNode(child_a.key, {.leaf = {.q = -0.20f},
+                                                 .moves = {child_replies[0]},
+                                                 .priors = {1.0f}}));
+    engine->BackupVisit(first, {.q = -0.20f}, metrics,
+                        TerminalKind::kNonTerminal);
+
+    std::vector<Visit> in_flight_visits;
+    for (int k = 0; k < 3; ++k) {
+      Visit v = MakeVisit(root);
+      ASSERT_EQ(engine->RunVisit(v, metrics, false),
+                SearchAlgorithm::RunResult::kNeedsMaterialization);
+      EXPECT_EQ(v.path.front().move, move_a);
+      in_flight_visits.push_back(std::move(v));
+    }
+    Visit fourth = MakeVisit(root);
+    ASSERT_EQ(engine->RunVisit(fourth, metrics, false),
+              SearchAlgorithm::RunResult::kNeedsMaterialization);
+    EXPECT_EQ(fourth.path.front().move, move_b);
+    engine->CancelVisit(fourth);
+    for (auto& v : in_flight_visits) engine->CancelVisit(v);
+  }
 }
 
 TEST(Lc5PuctTest, MovesLeftPrefersShorterWinsAndLongerLosses) {
