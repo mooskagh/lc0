@@ -29,8 +29,11 @@
 
 #include <absl/synchronization/mutex.h>
 
+#include <cassert>
 #include <chrono>
+#include <memory>
 #include <utility>
+#include <vector>
 
 namespace lczero::lc5 {
 
@@ -56,6 +59,17 @@ void EvalWorkerPool::PushJob(std::unique_ptr<AsyncJob> job) {
   RaiseHighWater(context_.metrics.ready_eval_high_water, queued_jobs_.Size());
 }
 
+void EvalWorkerPool::SetInboxProducingLocked(VisitWorkerInbox& inbox,
+                                             bool is_producing) {
+  if (inbox.is_producing == is_producing) return;
+  inbox.is_producing = is_producing;
+  if (is_producing) {
+    OnProducerActive();
+  } else {
+    OnProducerBlocked();
+  }
+}
+
 void EvalWorkerPool::OnProducerActive() {
   // Only disables the starvation predicate, so it needs no handshake.
   producing_workers_.fetch_add(1);
@@ -72,6 +86,7 @@ void EvalWorkerPool::RunBlocking() {
 }
 
 std::optional<EvalWorkerPool::Batch> EvalWorkerPool::CollectBatch() {
+  absl::MutexLock lock(collection_mutex_);
   std::unique_ptr<AsyncJob> job;
   for (;;) {
     if (!queued_jobs_.Pop(&job)) return std::nullopt;
@@ -117,6 +132,16 @@ std::optional<EvalWorkerPool::Batch> EvalWorkerPool::CollectBatch() {
   // Decreasing jobs_in_collection_ only disables the starvation predicate; the
   // increment before PopUntil above is the enabling handshake.
   jobs_in_collection_.fetch_sub(batch.jobs.size());
+  if (!IsStopping()) {
+    assert(!batch.jobs.empty());
+    context_.limiter.OnEvalBatchStarted();
+    auto batch_completion =
+        std::make_shared<EvalBatchCompletion>(batch.jobs.size());
+    for (auto& batch_job : batch.jobs) {
+      batch_job->eval_batch_completion = batch_completion;
+    }
+    CancelBatchCollisions();
+  }
   return batch;
 }
 
@@ -138,6 +163,36 @@ void EvalWorkerPool::AddJobInputs(BackendComputation& computation,
     } else {
       materialization.state = Materialization::State::kQueued;
     }
+  }
+}
+
+void EvalWorkerPool::CancelBatchCollisions() {
+  const std::vector<MaterializationTable::Waiter> drained =
+      context_.materializations.DrainAllWaiters();
+  if (drained.empty()) return;
+
+  std::vector<std::vector<VisitWakeup>> wakeups_by_worker(
+      context_.visit_worker_inboxes.size());
+  for (const MaterializationTable::Waiter& waiter : drained) {
+    assert(waiter.worker < wakeups_by_worker.size());
+    wakeups_by_worker[waiter.worker].push_back(
+        {.id = waiter.id,
+         .worker = waiter.worker,
+         .kind = VisitWakeup::Kind::kRestartAtRoot,
+         .is_waiter = true});
+  }
+  for (size_t worker = 0; worker < wakeups_by_worker.size(); ++worker) {
+    auto& wakeups = wakeups_by_worker[worker];
+    if (wakeups.empty()) continue;
+    {
+      auto& inbox = context_.visit_worker_inboxes[worker];
+      absl::MutexLock lock(inbox.mutex);
+      inbox.wakeups.insert(inbox.wakeups.end(), wakeups.begin(), wakeups.end());
+      if (!inbox.shutdown && !IsStopping()) {
+        SetInboxProducingLocked(inbox, true);
+      }
+    }
+    context_.metrics.inbox_notifications.fetch_add(1);
   }
 }
 
@@ -177,7 +232,14 @@ bool EvalWorkerPool::AreVisitWorkersStarved() const {
 }
 
 void EvalWorkerPool::SendJobCompletion(std::unique_ptr<AsyncJob> job) {
-  context_.visit_worker_inboxes[job->worker].AddCompletion(std::move(job));
+  auto& inbox = context_.visit_worker_inboxes[job->worker];
+  {
+    absl::MutexLock lock(inbox.mutex);
+    inbox.completions.push_back(std::move(job));
+    if (!inbox.shutdown && !IsStopping()) {
+      SetInboxProducingLocked(inbox, true);
+    }
+  }
   context_.metrics.inbox_notifications.fetch_add(1);
 }
 

@@ -27,6 +27,7 @@
 
 #include "search/lc5/session/materialization_table.h"
 
+#include <absl/algorithm/container.h>
 #include <gtest/gtest.h>
 
 namespace lczero::lc5 {
@@ -107,6 +108,58 @@ TEST(Lc5MaterializationTableTest, OnSubscribeRunsOnlyForSubscribedWaiters) {
       MaterializationTable::OpenStatus::kSubscribed);
   EXPECT_EQ(subscribed, 1u);
   table.Close(NodeKey{1});
+}
+
+TEST(Lc5MaterializationTableTest,
+     DrainAllWaitersEmptiesWaitersWhileKeepingOwnersOpen) {
+  MaterializationTable table;
+  const auto is_needed = [] { return true; };
+  EXPECT_EQ(table.OpenOrSubscribe(NodeKey{1}, VisitId{10}, 0, is_needed).status,
+            MaterializationTable::OpenStatus::kOpened);
+  EXPECT_EQ(table.OpenOrSubscribe(NodeKey{1}, VisitId{11}, 1, is_needed).status,
+            MaterializationTable::OpenStatus::kSubscribed);
+  EXPECT_EQ(table.OpenOrSubscribe(NodeKey{1}, VisitId{12}, 2, is_needed).status,
+            MaterializationTable::OpenStatus::kSubscribed);
+  EXPECT_EQ(table.OpenOrSubscribe(NodeKey{2}, VisitId{20}, 0, is_needed).status,
+            MaterializationTable::OpenStatus::kOpened);
+  EXPECT_EQ(table.OpenOrSubscribe(NodeKey{3}, VisitId{30}, 1, is_needed).status,
+            MaterializationTable::OpenStatus::kOpened);
+  EXPECT_EQ(table.OpenOrSubscribe(NodeKey{3}, VisitId{31}, 3, is_needed).status,
+            MaterializationTable::OpenStatus::kSubscribed);
+
+  auto drained = table.DrainAllWaiters();
+  ASSERT_EQ(drained.size(), 3u);
+  absl::c_sort(drained, [](const auto& a, const auto& b) {
+    return a.id.value < b.id.value;
+  });
+  EXPECT_EQ(drained[0].id.value, 11u);
+  EXPECT_EQ(drained[0].worker, 1u);
+  EXPECT_EQ(drained[1].id.value, 12u);
+  EXPECT_EQ(drained[1].worker, 2u);
+  EXPECT_EQ(drained[2].id.value, 31u);
+  EXPECT_EQ(drained[2].worker, 3u);
+  EXPECT_TRUE(table.DrainAllWaiters().empty());
+  EXPECT_FALSE(table.empty());
+
+  // Owners remain open, so a new visit still subscribes as waiter #1.
+  const auto post_drain =
+      table.OpenOrSubscribe(NodeKey{1}, VisitId{13}, 0, [] { return false; });
+  EXPECT_EQ(post_drain.status, MaterializationTable::OpenStatus::kSubscribed);
+  EXPECT_EQ(post_drain.waiters, 1u);
+
+  const auto closed_1 = table.Close(NodeKey{1});
+  EXPECT_EQ(closed_1.owner.id.value, 10u);
+  ASSERT_EQ(closed_1.waiters.size(), 1u);
+  EXPECT_EQ(closed_1.waiters[0].id.value, 13u);
+
+  const auto closed_2 = table.Close(NodeKey{2});
+  EXPECT_EQ(closed_2.owner.id.value, 20u);
+  EXPECT_TRUE(closed_2.waiters.empty());
+
+  const auto closed_3 = table.Close(NodeKey{3});
+  EXPECT_EQ(closed_3.owner.id.value, 30u);
+  EXPECT_TRUE(closed_3.waiters.empty());
+  EXPECT_TRUE(table.empty());
 }
 
 }  // namespace

@@ -30,6 +30,7 @@
 #include <absl/synchronization/mutex.h>
 #include <absl/time/time.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -50,15 +51,17 @@ namespace lczero::lc5 {
 // waiting on node materialization.
 struct VisitWakeup {
   enum class Kind : uint8_t {
-    kReselectAndDescend,  // Sibling evaluated leaf; reselect at parent,
-                          // descend.
-    kRestored,            // Node restored from the store; descend below it.
-    kBackup,              // Materialization finished; back up `value`.
-    kCancel,  // Materialization cancelled on stop; cancel the visit.
+    kRestartAtRoot,  // Collision or rejected publish; cancel path and return
+                     // permit so selection restarts from the root.
+    kRestored,       // Node restored from the store; descend below it.
+    kBackup,         // Materialization finished; back up `value`.
+    kCancel,         // Materialization cancelled on stop; cancel the visit.
   };
   VisitId id;     // The visit to continue.
   size_t worker;  // Owning visit worker (the only thread that may mutate it).
-  Kind kind = Kind::kReselectAndDescend;
+  Kind kind = Kind::kRestartAtRoot;
+  // True when this visit was subscribed as a collision waiter (not the owner).
+  bool is_waiter = false;
   TerminalKind terminal = TerminalKind::kNonTerminal;  // For kBackup.
   VisitValue value{};                                  // For kBackup.
 };
@@ -80,6 +83,13 @@ struct Materialization {
   State state = State::kPending;
 };
 
+// Counts the remaining AsyncJobs of an evaluation batch so VisitLimiter is
+// notified once every job in the batch has published and backed up its leaves.
+struct EvalBatchCompletion {
+  explicit EvalBatchCompletion(size_t jobs) : remaining_jobs(jobs) {}
+  std::atomic<size_t> remaining_jobs;
+};
+
 // A batch of node materializations sent by a visit worker to a store or
 // evaluator thread and returned to the worker's inbox upon completion.
 // `materializations` must not be reallocated between AddInput and FinishJob.
@@ -88,6 +98,7 @@ struct AsyncJob {
   // Timestamp when queued; batch deadlines are measured from the first job.
   std::chrono::steady_clock::time_point queued_at;
   std::vector<Materialization> materializations;
+  std::shared_ptr<EvalBatchCompletion> eval_batch_completion{};
   size_t items() const { return materializations.size(); }
 };
 
@@ -116,6 +127,8 @@ struct VisitWorkerInbox {
   std::vector<std::unique_ptr<AsyncJob>> completions ABSL_GUARDED_BY(mutex);
   // True when capacity was freed and the worker may admit new visits.
   bool admission_ready ABSL_GUARDED_BY(mutex) = false;
+  // Whether this worker is counted in EvalWorkerPool's active producer count.
+  bool is_producing ABSL_GUARDED_BY(mutex) = true;
   bool shutdown ABSL_GUARDED_BY(mutex) = false;
 };
 

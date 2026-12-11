@@ -32,6 +32,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <optional>
 #include <vector>
 
 #include "search/lc5/metrics.h"
@@ -46,6 +48,12 @@ class VisitLimiter {
     size_t workers;
     // Maximum visits in flight at once (at most the visit pool's capacity).
     size_t max_active_visits;
+    // Maximum non-waiter visits in flight at once; 0 defaults to
+    // max_active_visits.
+    size_t max_active_leaves = 0;
+    // Maximum evaluation batches in flight concurrently before pausing
+    // admission; 0 disables the batch cap.
+    size_t max_eval_batches_in_flight = 0;
     // Admissions allowed in total: the node budget.
     uint64_t node_limit;
     // Root visits before the search, for GetWaiterLimit.
@@ -58,6 +66,9 @@ class VisitLimiter {
   // Lowers node_limit() to at most `limit` (e.g. 1 when stopping before the
   // root is materialized).
   void CapNodeLimit(uint64_t limit);
+  // Updates the estimated remaining playouts for bounding per-batch collision
+  // waiters; std::nullopt removes the time-based playout cap.
+  void SetRemainingPlayouts(std::optional<uint64_t> remaining_playouts);
 
   // Lock-free; for the hot path.
   bool IsStopping() const { return stopping_.load(); }
@@ -65,15 +76,23 @@ class VisitLimiter {
   // Closes admission of new visits.
   void Stop();
 
-  // Grants up to `count` in-flight visit permits; if blocked by the in-flight
-  // or waiter limit, marks `worker` as waiting for TakeWorkersToWake.
+  // Grants up to `count` in-flight visit permits; if blocked by the in-flight,
+  // waiter, budget, or eval-batch limit, marks `worker` as waiting for
+  // TakeWorkersToWake.
   size_t TryAcquireVisits(size_t worker, size_t count);
   // Returns `count` in-flight visit permits previously granted by
   // TryAcquireVisits.
   void ReleaseVisits(size_t count);
+  // Cancels `count` previously admitted visits without consuming node budget,
+  // returning both their in-flight and total-admission permits.
+  void CancelAdmittedVisits(size_t count);
   // Tracks visits parked as collision waiters on in-flight materializations.
   void AddWaiters(size_t count);
   void ReleaseWaiters(size_t count);
+  // Tracks collected evaluation batches executing and backing up so admission
+  // pauses once `max_eval_batches_in_flight` batches are already in flight.
+  void OnEvalBatchStarted();
+  void OnEvalBatchFinished(size_t count = 1);
   // Returns waiting workers to wake (up to one per free in-flight slot,
   // round-robin) and clears their waiting flag.
   std::vector<size_t> TakeWorkersToWake();
@@ -84,9 +103,12 @@ class VisitLimiter {
   static constexpr uint64_t kWaiterScalingStartVisits = 28;
 
   // Returns the max number of collision waiters allowed now. Grows with the
-  // tree size (as classic grows its collision limit), so forced lines flush
-  // promptly without starving non-colliding leaf batches on small trees.
-  size_t GetWaiterLimit() const;
+  // minimum of tree size, remaining node budget, and estimated remaining
+  // playouts, capped at the waiter headroom above `max_active_leaves`.
+  size_t GetWaiterLimit(uint64_t remaining_budget) const;
+  size_t GetAvailableInFlightSlots(size_t active_visits,
+                                   size_t active_waiters) const;
+  bool IsEvalPipelineFullLocked() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
   bool IsAdmissionClosedLocked() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
   const Config config_;
@@ -96,13 +118,18 @@ class VisitLimiter {
   absl::Mutex mutex_;
   // Written under mutex_, read anywhere.
   std::atomic<uint64_t> node_limit_;
+  // Estimated remaining playouts from TimeManager (unbounded until set).
+  std::atomic<uint64_t> remaining_playouts_{
+      std::numeric_limits<uint64_t>::max()};
   // All visits admitted in this session (not just in flight).
   uint64_t total_admitted_count_ ABSL_GUARDED_BY(mutex_) = 0;
+  // Collected evaluation batches not yet finished backing up.
+  size_t eval_batches_in_flight_ ABSL_GUARDED_BY(mutex_) = 0;
   // Currently held in-flight visit permits.
   std::atomic<size_t> active_visits_{0};
   // Currently parked collision waiters across open materializations.
   std::atomic<size_t> active_waiters_{0};
-  // Per worker: whether it is waiting for an in-flight or waiter slot.
+  // Per worker: whether it is waiting for an in-flight, waiter, or batch slot.
   std::vector<bool> worker_waiting_ ABSL_GUARDED_BY(mutex_);
   // Where TakeWorkersToWake starts its round-robin scan.
   size_t next_worker_to_wake_ ABSL_GUARDED_BY(mutex_) = 0;

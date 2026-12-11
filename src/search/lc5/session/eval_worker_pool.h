@@ -27,6 +27,8 @@
 
 #pragma once
 
+#include <absl/synchronization/mutex.h>
+
 #include <atomic>
 #include <cstddef>
 #include <memory>
@@ -37,7 +39,9 @@
 
 #include "neural/backend.h"
 #include "search/lc5/metrics.h"
+#include "search/lc5/session/materialization_table.h"
 #include "search/lc5/session/messages.h"
+#include "search/lc5/session/visit_limiter.h"
 #include "search/lc5/session/work_queue.h"
 #include "search/lc5/settings.h"
 
@@ -55,7 +59,8 @@ class EvalWorkerPool {
   struct Context {
     Backend& backend;
     const Settings::Resolved& settings;
-    const std::atomic<bool>& stopping;
+    VisitLimiter& limiter;
+    MaterializationTable& materializations;
     Metrics& metrics;
     // Every visit worker's inbox, by worker index; jobs go back there.
     std::span<VisitWorkerInbox> visit_worker_inboxes;
@@ -74,11 +79,11 @@ class EvalWorkerPool {
 
   // Enqueues an eval job to be batched and evaluated; returns immediately.
   void PushJob(std::unique_ptr<AsyncJob> job);
-  // Called by visit workers when they become active or go idle waiting for
-  // completions (all workers start active). Used to detect when no more eval
-  // jobs can arrive until a partial batch is flushed.
-  void OnProducerActive();
-  void OnProducerBlocked();
+  // Updates `inbox.is_producing` under `inbox.mutex` and adjusts the active
+  // producer count atomically so partial-batch starvation detection cannot
+  // observe a stale zero count across thread handoffs.
+  void SetInboxProducingLocked(VisitWorkerInbox& inbox, bool is_producing)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(inbox.mutex);
   size_t queue_size() const { return queued_jobs_.Size(); }
 
  private:
@@ -95,17 +100,26 @@ class EvalWorkerPool {
   // after stop directly to their workers).
   std::optional<Batch> CollectBatch();
   void AddJobInputs(BackendComputation& computation, AsyncJob& job);
+  // Drains collision waiters accumulated during this batch's collection and
+  // wakes their owning visit workers to cancel their virtual-loss paths before
+  // ComputeBlocking() and the next batch's collection proceed.
+  void CancelBatchCollisions();
   // Runs the NN computation (filling each job's results in place) and returns
   // the completed AsyncJobs to their visit workers' inboxes.
   void EvaluateBatch(Batch batch);
   void SendJobCompletion(std::unique_ptr<AsyncJob> job);
+  void OnProducerActive();
+  void OnProducerBlocked();
 
   // Predicates.
-  bool IsStopping() const { return context_.stopping.load(); }
+  bool IsStopping() const { return context_.limiter.IsStopping(); }
   bool AreVisitWorkersStarved() const;
 
   const Context context_;
 
+  // Serializes batch collection so concurrent eval threads fill one batch at a
+  // time while overlapping ComputeBlocking().
+  absl::Mutex collection_mutex_;
   // Eval jobs waiting to be picked up by an eval thread.
   WorkQueue<std::unique_ptr<AsyncJob>> queued_jobs_;
   // Jobs currently held in partially-filled batches waiting for more jobs (not

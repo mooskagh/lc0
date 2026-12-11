@@ -108,6 +108,18 @@ class MaterializationTable {
     return entry;
   }
 
+  // Removes and returns all subscribed collision waiters across currently open
+  // materializations while keeping every materialization's owner open.
+  std::vector<Waiter> DrainAllWaiters() {
+    absl::MutexLock lock(mutex_);
+    std::vector<Waiter> drained;
+    for (auto& [key, entry] : open_) {
+      drained.insert(drained.end(), entry.waiters.begin(), entry.waiters.end());
+      entry.waiters.clear();
+    }
+    return drained;
+  }
+
   bool empty() const {
     absl::MutexLock lock(mutex_);
     return open_.empty();

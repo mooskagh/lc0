@@ -65,11 +65,19 @@ VisitLimiter::Config MakeLimiterConfig(const Settings::Resolved& settings,
                                        NodeKey root_key) {
   algorithm.PrepareRoot(root_key);
   const NodeSummary root = algorithm.GetNodeSummary(root_key);
-  return {.workers = static_cast<size_t>(settings.threads),
-          .max_active_visits = static_cast<size_t>(settings.max_active_visits),
-          .node_limit = GetNodeLimit(go_params, root),
-          .root_visits_at_start = root.visits,
-          .active_visits_ratio = settings.active_visits_ratio};
+  const size_t max_active_visits =
+      static_cast<size_t>(settings.max_active_visits);
+  const size_t eval_batch_capacity =
+      static_cast<size_t>(settings.eval_threads) *
+      static_cast<size_t>(settings.minibatch_size);
+  return {
+      .workers = static_cast<size_t>(settings.threads),
+      .max_active_visits = max_active_visits,
+      .max_active_leaves = std::min(max_active_visits, eval_batch_capacity),
+      .max_eval_batches_in_flight = static_cast<size_t>(settings.eval_threads),
+      .node_limit = GetNodeLimit(go_params, root),
+      .root_visits_at_start = root.visits,
+      .active_visits_ratio = settings.active_visits_ratio};
 }
 
 // Always-illegal move ("h1h1q", distinct from Move{} "a1a1") emitted when the
@@ -108,7 +116,8 @@ SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
       visit_worker_inboxes_(settings_.threads),
       eval_workers_({.backend = *backend_,
                      .settings = settings_,
-                     .stopping = limiter_.stopping(),
+                     .limiter = limiter_,
+                     .materializations = materializations_,
                      .metrics = metrics_,
                      .visit_worker_inboxes = visit_worker_inboxes_,
                      .jobs_in_flight = jobs_in_flight_}),
@@ -205,8 +214,11 @@ void SearchSession::RunControllerWorkerBlocking() {
     if (!IsStopping() && ShouldStop(now)) limiter_.Stop();
     if (!IsStopping()) {
       if (may_stop_early_ && first_visit_time_) {
-        algorithm_->SetRemainingPlayouts(time_manager_.EstimateRemainingVisits(
-            metrics_.visits_completed.load(), *first_visit_time_, now));
+        const std::optional<uint64_t> remaining =
+            time_manager_.EstimateRemainingVisits(
+                metrics_.visits_completed.load(), *first_visit_time_, now);
+        algorithm_->SetRemainingPlayouts(remaining);
+        limiter_.SetRemainingPlayouts(remaining);
       }
       MaybeOutputInfo(now, next_info);
     }
@@ -346,7 +358,14 @@ ThinkingInfo SearchSession::BuildThinkingInfo(bool final) const {
 //////////////////////////////////////////////////////////////////////////////
 
 void SearchSession::SendJobCompletion(std::unique_ptr<AsyncJob> job) {
-  visit_worker_inboxes_[job->worker].AddCompletion(std::move(job));
+  auto& inbox = visit_worker_inboxes_[job->worker];
+  {
+    absl::MutexLock lock(inbox.mutex);
+    inbox.completions.push_back(std::move(job));
+    if (!inbox.shutdown && !IsStopping()) {
+      eval_workers_.SetInboxProducingLocked(inbox, true);
+    }
+  }
   metrics_.inbox_notifications.fetch_add(1);
 }
 

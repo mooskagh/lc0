@@ -28,6 +28,7 @@
 #include "search/lc5/settings.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <string>
 #include <thread>
 #include <vector>
@@ -53,9 +54,9 @@ const OptionId kMaxBatchDelay{"max-batch-delay-ms", "MaxBatchDelayMs",
                               "Maximum Lc5 partial-batch delay in ms."};
 const OptionId kActiveVisitsRatio{
     "active-visits-ratio", "ActiveVisitsRatio",
-    "Collision waiters on in-flight materializations are limited to 1 plus "
-    "this fraction of the root's visits past 28 (and to MaxActiveVisits); 0 "
-    "disables the limit."};
+    "Per-batch collision waiters on in-flight materializations are limited to "
+    "1 plus this fraction of effective visits past 28 (bounded by waiter "
+    "headroom); 0 disables the limit."};
 const OptionId kGraphNodeLimit{
     "lc5-graph-node-limit", "Lc5GraphNodeLimit",
     "Lc5 graph nodes kept in RAM. Above it, stale and low-visit nodes are "
@@ -92,7 +93,7 @@ void Settings::Populate(OptionsParser* options) {
   options->Add<IntOption>(kMaxActiveVisits, 0, kMaxActiveVisitsLimit) = 0;
   options->Add<IntOption>(kHistoryKeyLength, 0, 7) = 0;
   options->Add<IntOption>(kMaxBatchDelay, 0, 100) = 20;
-  options->Add<FloatOption>(kActiveVisitsRatio, 0.0f, 100.0f) = 0.001f;
+  options->Add<FloatOption>(kActiveVisitsRatio, 0.0f, 100.0f) = 0.01f;
   options->Add<IntOption>(kGraphNodeLimit, 0, 2'000'000'000) = 10'000'000;
   options->Add<FloatOption>(kEvictionMinRecall, 0.5f, 1.0f) = 0.9999f;
   options->Add<ChoiceOption>(kNodeStore,
@@ -127,8 +128,9 @@ Settings::Resolved Settings::Resolve(const BackendAttributes& backend) const {
     throw Exception("Lc5 MinibatchSize exceeds backend maximum batch size");
   }
   if (resolved.eval_threads == 0) {
+    const int min_eval_threads = backend.runs_on_cpu ? 1 : 2;
     resolved.eval_threads =
-        std::clamp(backend.suggested_num_search_threads, 1, 128);
+        std::clamp(backend.suggested_num_search_threads, min_eval_threads, 128);
   }
   if (resolved.minibatch_size == 0) {
     resolved.minibatch_size =
@@ -142,11 +144,11 @@ Settings::Resolved Settings::Resolve(const BackendAttributes& backend) const {
             : std::min(hardware, std::max(2, 4 * resolved.eval_threads));
   }
   if (resolved.max_active_visits == 0) {
-    // Visits in flight dilute small searches, so keep only enough to fill
-    // the evaluators.
-    resolved.max_active_visits =
-        std::clamp(3 * resolved.eval_threads * resolved.minibatch_size / 2, 256,
-                   kMaxActiveVisitsLimit);
+    // Pool capacity covers one active leaf batch per evaluator plus headroom
+    // for collision waiters; VisitLimiter bounds non-waiter leaves separately.
+    resolved.max_active_visits = static_cast<int>(std::clamp<int64_t>(
+        int64_t{2} * resolved.eval_threads * resolved.minibatch_size, 64,
+        kMaxActiveVisitsLimit));
   }
   if (resolved.max_active_visits < resolved.eval_threads) {
     throw Exception(

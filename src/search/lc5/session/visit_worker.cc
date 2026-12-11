@@ -114,7 +114,7 @@ void VisitWorker::AdmitNewRootVisits() {
     assert(visit != nullptr);
     visit->tip_node_history = context_.root.history;
     visit->tip_node_key = context_.root.key;
-    ready_visits_.push_back({.id = visit->id});
+    ready_visits_.push_back(visit->id);
   }
   active_visits_ += granted;
   RaiseHighWater(context_.metrics.visits_ready_high_water,
@@ -126,6 +126,9 @@ void VisitWorker::WakeAdmissionWaiters() {
     auto& inbox = context_.visit_worker_inboxes[index];
     absl::MutexLock lock(inbox.mutex);
     inbox.admission_ready = true;
+    if (!inbox.shutdown && !IsStopping()) {
+      context_.eval_workers.SetInboxProducingLocked(inbox, true);
+    }
   }
 }
 
@@ -135,6 +138,9 @@ void VisitWorker::SendVisitWakeups(size_t to, std::vector<VisitWakeup>& batch) {
     auto& inbox = context_.visit_worker_inboxes[to];
     absl::MutexLock lock(inbox.mutex);
     inbox.wakeups.insert(inbox.wakeups.end(), batch.begin(), batch.end());
+    if (!inbox.shutdown && !IsStopping()) {
+      context_.eval_workers.SetInboxProducingLocked(inbox, true);
+    }
   }
   batch.clear();
   context_.metrics.inbox_notifications.fetch_add(1);
@@ -151,20 +157,36 @@ void VisitWorker::HandleWakeup(const VisitWakeup& wakeup) {
   Visit& visit = context_.visit_pool.Get(wakeup.id);
   // Even on stop, visits that already have a leaf value to back up may finish.
   if (wakeup.kind == VisitWakeup::Kind::kBackup) {
+    assert(!wakeup.is_waiter);
     context_.algorithm.BackupVisit(visit, wakeup.value, context_.metrics,
                                    wakeup.terminal);
     ReleaseVisit(visit.id, /*completed=*/true);
     return;
   }
   if (wakeup.kind == VisitWakeup::Kind::kCancel || IsStopping()) {
-    CancelVisit(visit);
+    context_.algorithm.CancelVisit(visit);
+    if (wakeup.is_waiter) context_.limiter.ReleaseWaiters(1);
+    ReleaseVisit(visit.id, /*completed=*/false);
     return;
   }
+  if (wakeup.kind == VisitWakeup::Kind::kRestartAtRoot) {
+    context_.algorithm.CancelVisit(visit);
+    visit.path.clear();
+    --active_visits_;
+    // Free the pool slot before returning waiter/visit permits so any worker
+    // acquiring the freed permit immediately finds an available VisitPool slot.
+    context_.visit_pool.Release(wakeup.id);
+    // Decrement active_waiters_ before active_visits_ so active_visits -
+    // active_waiters never transiently under-counts active leaves.
+    if (wakeup.is_waiter) context_.limiter.ReleaseWaiters(1);
+    context_.limiter.CancelAdmittedVisits(1);
+    context_.metrics.visits_cancelled.fetch_add(1);
+    notify_admission_waiters_ = true;
+    return;
+  }
+  if (wakeup.is_waiter) context_.limiter.ReleaseWaiters(1);
   context_.metrics.visits_resumed.fetch_add(1);
-  ready_visits_.push_back(
-      {.id = wakeup.id,
-       .reselect_at_parent =
-           wakeup.kind == VisitWakeup::Kind::kReselectAndDescend});
+  ready_visits_.push_back(wakeup.id);
 }
 
 void VisitWorker::RunBlocking() {
@@ -181,9 +203,9 @@ void VisitWorker::RunBlocking() {
         AdmitNewRootVisits();
       }
       if (ready_visits_.empty() || (!stopping && i == kVisitsPerPass)) break;
-      const QueuedVisit queued = ready_visits_.front();
+      const VisitId id = ready_visits_.front();
       ready_visits_.pop_front();
-      AdvanceVisit(queued);
+      AdvanceVisit(id);
     }
     SendJobs();  // Dispatch queued store loads and NN evals as AsyncJobs.
     for (size_t i = 0; i < context_.visit_worker_inboxes.size(); ++i) {
@@ -200,7 +222,15 @@ void VisitWorker::RunBlocking() {
              !inbox_.wakeups.empty() || !inbox_.completions.empty() ||
              (!visits_cancelled_ && IsStopping());
     };
-    inbox_.mutex.Await(absl::Condition(&ready));
+    if (!ready()) {
+      context_.eval_workers.SetInboxProducingLocked(inbox_, false);
+      inbox_.mutex.Await(absl::Condition(&ready));
+    }
+    if (!inbox_.shutdown && !IsStopping()) {
+      context_.eval_workers.SetInboxProducingLocked(inbox_, true);
+    } else {
+      context_.eval_workers.SetInboxProducingLocked(inbox_, false);
+    }
   }
 }
 
@@ -214,16 +244,37 @@ void VisitWorker::ProcessInbox() {
     completions.swap(inbox_.completions);
     admission_ready = std::exchange(inbox_.admission_ready, false);
     shutdown_ = inbox_.shutdown;
+    if (shutdown_ || IsStopping()) {
+      context_.eval_workers.SetInboxProducingLocked(inbox_, false);
+    } else if (admission_ready || !wakeups.empty() || !completions.empty()) {
+      context_.eval_workers.SetInboxProducingLocked(inbox_, true);
+    }
   }
   if (admission_ready || !wakeups.empty() || !completions.empty()) {
-    // Evaluator needs to know when workers are stuck to flush partial batch.
-    ReportProducingStatus(true);
     // Mark not drained while processing swapped-out inbox items.
     if (drained_.exchange(false)) notify_controller_ = true;
   }
+  std::vector<std::shared_ptr<EvalBatchCompletion>> batch_completions;
+  batch_completions.reserve(completions.size());
   for (const auto& wakeup : wakeups) HandleWakeup(wakeup);
-  for (auto& job : completions) FinishJob(std::move(job));
+  for (auto& job : completions) {
+    if (job->eval_batch_completion) {
+      batch_completions.push_back(std::move(job->eval_batch_completion));
+    }
+    FinishJob(std::move(job));
+  }
   DrainLocalWakeups();
+  size_t finished_eval_batches = 0;
+  for (const auto& batch_completion : batch_completions) {
+    if (batch_completion->remaining_jobs.fetch_sub(
+            1, std::memory_order_acq_rel) == 1) {
+      ++finished_eval_batches;
+    }
+  }
+  if (finished_eval_batches > 0) {
+    context_.limiter.OnEvalBatchFinished(finished_eval_batches);
+    WakeAdmissionWaiters();
+  }
 }
 
 void VisitWorker::DrainLocalWakeups() {
@@ -243,7 +294,6 @@ void VisitWorker::FlushNotifications() {
   if (std::exchange(notify_controller_, false)) {
     context_.controller_signal.Notify();
   }
-  ReportProducingStatus(CanSendJob() && HasReadyWork());
 }
 
 bool VisitWorker::HasReadyWork() const {
@@ -251,16 +301,15 @@ bool VisitWorker::HasReadyWork() const {
          (CanSendJob() && HasQueuedIo());
 }
 
-void VisitWorker::AdvanceVisit(QueuedVisit queued) {
-  Visit& visit = context_.visit_pool.Get(queued.id);
+void VisitWorker::AdvanceVisit(VisitId id) {
+  Visit& visit = context_.visit_pool.Get(id);
   for (;;) {
     if (IsStopping()) {
       CancelVisit(visit);
       return;
     }
-    if (context_.algorithm.RunVisit(
-            visit, context_.metrics,
-            std::exchange(queued.reselect_at_parent, false)) ==
+    if (context_.algorithm.RunVisit(visit, context_.metrics,
+                                    /*reselect_at_parent=*/false) ==
         SearchAlgorithm::RunResult::kCompleted) {
       ReleaseVisit(visit.id, /*completed=*/true);
       return;
@@ -314,6 +363,7 @@ bool VisitWorker::SuspendVisit(const Visit& visit) {
     context_.metrics.materialization_waiters.fetch_add(1);
     RaiseHighWater(context_.metrics.maximum_waiters_per_materialization,
                    waiters);
+    notify_admission_waiters_ = true;
     return true;
   }
 
@@ -363,12 +413,7 @@ void VisitWorker::EvaluateMaterialization(Materialization materialization) {
 }
 
 MaterializationTable::Waiters VisitWorker::CloseMaterialization(NodeKey key) {
-  auto waiters = context_.materializations.Close(key);
-  if (!waiters.waiters.empty()) {
-    context_.limiter.ReleaseWaiters(waiters.waiters.size());
-    notify_admission_waiters_ = true;
-  }
-  return waiters;
+  return context_.materializations.Close(key);
 }
 
 void VisitWorker::PublishMaterialization(NodeKey key, NodeEval eval) {
@@ -384,19 +429,21 @@ void VisitWorker::PublishMaterialization(NodeKey key, NodeEval eval) {
   } else {
     context_.metrics.publications_rejected.fetch_add(1);
   }
-  // The owner backs up the new leaf value; waiters reselect and descend. A
-  // rejected publication resumes descending for everyone.
+  // The owner backs up the new leaf value; any remaining waiters release their
+  // stale paths and return their permits so selection restarts from the root. A
+  // rejected publication restarts everyone from the root.
   const auto wake = [&](MaterializationTable::Waiter waiter, bool owner) {
-    DeliverWakeup(
-        accepted && owner
-            ? VisitWakeup{.id = waiter.id,
-                          .worker = waiter.worker,
-                          .kind = VisitWakeup::Kind::kBackup,
-                          .terminal = eval.terminal,
-                          .value = eval.leaf}
-            : VisitWakeup{.id = waiter.id,
-                          .worker = waiter.worker,
-                          .kind = VisitWakeup::Kind::kReselectAndDescend});
+    DeliverWakeup(accepted && owner
+                      ? VisitWakeup{.id = waiter.id,
+                                    .worker = waiter.worker,
+                                    .kind = VisitWakeup::Kind::kBackup,
+                                    .is_waiter = false,
+                                    .terminal = eval.terminal,
+                                    .value = eval.leaf}
+                      : VisitWakeup{.id = waiter.id,
+                                    .worker = waiter.worker,
+                                    .kind = VisitWakeup::Kind::kRestartAtRoot,
+                                    .is_waiter = !owner});
   };
   // Wake the owner first so ProcessInbox backs it up before any waiter resumes.
   wake(waiters.owner, true);
@@ -415,29 +462,32 @@ bool VisitWorker::TryRestoreMaterialization(NodeKey key,
                  context_.algorithm.GetGraphSize());
   MaybeRequestEviction();
   // The node has its statistics back and nothing new to back up, so the owner
-  // and the waiters all select below it.
-  const auto wake = [&](MaterializationTable::Waiter waiter) {
+  // and any remaining waiters select below it.
+  const auto wake = [&](MaterializationTable::Waiter waiter, bool is_waiter) {
     DeliverWakeup({.id = waiter.id,
                    .worker = waiter.worker,
-                   .kind = VisitWakeup::Kind::kRestored});
+                   .kind = VisitWakeup::Kind::kRestored,
+                   .is_waiter = is_waiter});
   };
-  wake(waiters.owner);
-  for (const auto& waiter : waiters.waiters) wake(waiter);
+  wake(waiters.owner, false);
+  for (const auto& waiter : waiters.waiters) wake(waiter, true);
   return true;
 }
 
 void VisitWorker::CancelMaterialization(NodeKey key) {
   // Only called on stop, for evaluations that will never be computed. The
-  // owner and waiters are still alive and must be woken to cancel.
+  // owner and any remaining waiters are still alive and must be woken to
+  // cancel.
   const auto waiters = CloseMaterialization(key);
   assert(waiters.owner.worker == worker_id_);
-  const auto wake = [&](MaterializationTable::Waiter waiter) {
+  const auto wake = [&](MaterializationTable::Waiter waiter, bool is_waiter) {
     DeliverWakeup({.id = waiter.id,
                    .worker = waiter.worker,
-                   .kind = VisitWakeup::Kind::kCancel});
+                   .kind = VisitWakeup::Kind::kCancel,
+                   .is_waiter = is_waiter});
   };
-  wake(waiters.owner);
-  for (const auto& waiter : waiters.waiters) wake(waiter);
+  wake(waiters.owner, false);
+  for (const auto& waiter : waiters.waiters) wake(waiter, true);
 }
 
 void VisitWorker::MaybeRequestEviction() {
@@ -456,16 +506,6 @@ size_t VisitWorker::MaxItemsInFlight() const {
 bool VisitWorker::CanSendJob() const {
   return jobs_in_flight_ < kMaxJobsInFlight &&
          materializations_in_flight_ < MaxItemsInFlight();
-}
-
-void VisitWorker::ReportProducingStatus(bool producing) {
-  if (producing_ == producing) return;
-  producing_ = producing;
-  if (producing) {
-    context_.eval_workers.OnProducerActive();
-  } else {
-    context_.eval_workers.OnProducerBlocked();
-  }
 }
 
 void VisitWorker::SendJobs() {
