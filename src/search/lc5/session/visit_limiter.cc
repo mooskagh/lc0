@@ -53,7 +53,7 @@ void VisitLimiter::Stop() {
   stopping_.store(true);
 }
 
-size_t VisitLimiter::GetWaiterLimit() const {
+size_t VisitLimiter::GetCurrentAllowedWaiters() const {
   if (config_.collision_waiter_ratio <= 0.0f) return config_.max_active_visits;
   constexpr size_t kMaxWaiters = 4;
   const uint64_t tree_visits =
@@ -77,7 +77,7 @@ size_t VisitLimiter::TryAcquireVisits(size_t worker, size_t count) {
       active_visits < config_.max_active_visits
           ? config_.max_active_visits - active_visits
           : 0;
-  const size_t waiter_limit = GetWaiterLimit();
+  const size_t waiter_limit = GetCurrentAllowedWaiters();
   const size_t active_waiters_count = active_waiters_count_.load();
   size_t waiter_slack = config_.max_active_visits;
   if (config_.collision_waiter_ratio > 0.0f) {
@@ -112,7 +112,7 @@ void VisitLimiter::ReleaseVisits(size_t count) {
 std::vector<size_t> VisitLimiter::TakeWorkersToWake() {
   absl::MutexLock lock(mutex_);
   const size_t active_visits = active_visits_.load();
-  const size_t waiter_limit = GetWaiterLimit();
+  const size_t waiter_limit = GetCurrentAllowedWaiters();
   const size_t active_waiters_count = active_waiters_count_.load();
   if (IsAdmissionClosedLocked() || active_visits >= config_.max_active_visits ||
       active_waiters_count >= waiter_limit) {

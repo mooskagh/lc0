@@ -49,7 +49,7 @@ class VisitLimiter {
     size_t max_active_visits;
     // Admissions allowed in total: the node budget.
     uint64_t node_limit;
-    // Root visits before the search, for GetWaiterLimit.
+    // Root visits before the search, for GetCurrentAllowedWaiters.
     uint64_t root_visits_at_start;
     // Collision waiters allowed per tree visit past kWaiterScalingStartVisits;
     // 0 disables the waiter limit.
@@ -58,14 +58,12 @@ class VisitLimiter {
   VisitLimiter(const Config& config, Metrics& metrics,
                const std::atomic<size_t>& active_waiters_count);
   uint64_t node_limit() const { return node_limit_.load(); }
-  // Lowers node_limit() to at most `limit` (e.g. 1 when stopping before the
-  // root is materialized).
+  // Lowers node_limit() (currently only to 1 until the root is materialized).
   void CapNodeLimit(uint64_t limit);
 
-  // Lock-free; for the hot path.
   bool IsStopping() const { return stopping_.load(); }
   const std::atomic<bool>& stopping() const { return stopping_; }
-  // Closes admission of new visits.
+  // Sets IsStopping() to cancel in-flight work and close visit admission.
   void Stop();
 
   // Grants up to `count` in-flight visit permits; if 0 are granted due to the
@@ -86,7 +84,7 @@ class VisitLimiter {
   // Returns the max number of collision waiters allowed now. Grows with the
   // tree size (as classic grows its collision limit), so forced lines flush
   // promptly without starving non-colliding leaf batches on small trees.
-  size_t GetWaiterLimit() const;
+  size_t GetCurrentAllowedWaiters() const;
   bool IsAdmissionClosedLocked() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
   const Config config_;
