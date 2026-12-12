@@ -59,18 +59,16 @@ class SearchSession {
  public:
   SearchSession(SearchAlgorithm* algorithm, Backend* backend,
                 UciResponder* responder, Settings::Resolved settings,
-                TimeManager::Config time_management, VisitOrigin root,
+                TimeManager::MoveBudget time_budget, VisitOrigin root,
                 GoParams go_params,
                 std::chrono::steady_clock::time_point start_time,
-                int64_t saved_ms, NodeStore* store);
+                NodeStore* store);
   ~SearchSession();
 
   void Start();  // Spawns the threads and returns; later calls do nothing.
   void Stop();   // Non-blocking: output bestmove, then drain.
   void Abort();  // Non-blocking: drain with no bestmove, unless already sent.
   void Wait();   // Blocks until drained and all threads are joined.
-  // Time to save for the next move (TimeManager::UnusedMs at stop).
-  int64_t unused_time_ms() const { return unused_time_ms_.load(); }
 
  private:
   // Thread bodies; each runs until its thread exits. Start() spawns them.
@@ -101,7 +99,7 @@ class SearchSession {
   const Settings::Resolved settings_;
   const VisitOrigin root_;
   const std::chrono::steady_clock::time_point start_time_;
-  const TimeManager time_manager_;
+  TimeManager::MoveBudget time_budget_;
   // Not in infinite or ponder searches: a decided root or smart pruning may
   // stop the search before its limits.
   const bool may_stop_early_;
@@ -110,7 +108,6 @@ class SearchSession {
   std::atomic<bool> started_{false};
   std::atomic<bool> stop_requested_{false};
   std::atomic<bool> aborted_{false};
-  std::atomic<int64_t> unused_time_ms_{0};
   ControllerSignal controller_signal_;
   std::optional<std::chrono::steady_clock::time_point> first_visit_time_;
   int last_depth_ = 0;

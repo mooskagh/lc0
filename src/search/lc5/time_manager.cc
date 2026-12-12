@@ -65,32 +65,29 @@ double ComputeEstimatedMovesToGo(int game_ply) {
 
 }  // namespace
 
-TimeManager::TimeManager(Config config, const GoParams& params,
-                         bool is_black_to_move, int game_ply,
-                         bool is_first_move_of_game,
-                         Clock::time_point start_time, int64_t saved_time_ms)
-    : start_time_(start_time),
-      saved_time_ms_(std::max<int64_t>(0, saved_time_ms)) {
-  // Compute the budget inline rather than passing `saved_time_ms_` to a helper:
-  // GCC 16 `-O3 -flto` IPA-CP folds `MAX_EXPR(saved_time_ms, 0)` pass-throughs
-  // to 0.
-  if (params.ponder) return;
+TimeManager::MoveBudget TimeManager::StartMove(Config config,
+                                               const GoParams& params,
+                                               bool is_black_to_move,
+                                               int game_ply,
+                                               bool is_first_move_of_game,
+                                               Clock::time_point start_time) {
+  if (params.ponder) return MoveBudget();
   if (params.movetime) {
     const int64_t budget_ms =
         std::max<int64_t>(0, *params.movetime - config.move_overhead_ms);
-    search_deadline_ = start_time + std::chrono::milliseconds(budget_ms);
-    return;
+    return MoveBudget(this, start_time,
+                      start_time + std::chrono::milliseconds(budget_ms),
+                      /*has_clock_budget=*/false,
+                      /*smart_pruning_factor=*/0.0f);
   }
-  if (params.infinite) return;
+  if (params.infinite) return MoveBudget();
   const auto& remaining_clock_ms =
       is_black_to_move ? params.btime : params.wtime;
-  if (!remaining_clock_ms) return;
+  if (!remaining_clock_ms) return MoveBudget();
 
-  has_clock_budget_ = true;
-  smart_pruning_factor_ = config.smart_pruning_factor;
   if (*remaining_clock_ms <= config.move_overhead_ms) {
-    search_deadline_ = start_time;
-    return;
+    return MoveBudget(this, start_time, start_time, /*has_clock_budget=*/true,
+                      config.smart_pruning_factor);
   }
 
   const int64_t usable_ms = *remaining_clock_ms - config.move_overhead_ms;
@@ -119,10 +116,12 @@ TimeManager::TimeManager(Config config, const GoParams& params,
   const double total_budget_ms = move_time_ms + static_cast<double>(banked_ms);
   const auto clamped_ms = static_cast<int64_t>(
       std::clamp(total_budget_ms, 1.0, static_cast<double>(usable_ms)));
-  search_deadline_ = start_time + std::chrono::milliseconds(clamped_ms);
+  return MoveBudget(this, start_time,
+                    start_time + std::chrono::milliseconds(clamped_ms),
+                    /*has_clock_budget=*/true, config.smart_pruning_factor);
 }
 
-std::optional<uint64_t> TimeManager::EstimateRemainingVisits(
+std::optional<uint64_t> TimeManager::MoveBudget::EstimateRemainingVisits(
     uint64_t visits_completed, Clock::time_point first_visit_time,
     Clock::time_point now) const {
   if (!has_clock_budget_ || smart_pruning_factor_ <= 0.0f) return std::nullopt;
@@ -147,12 +146,13 @@ std::optional<uint64_t> TimeManager::EstimateRemainingVisits(
   return static_cast<uint64_t>(remaining_visits);
 }
 
-int64_t TimeManager::UnusedMs(Clock::time_point stop_time) const {
-  if (!has_clock_budget_) return saved_time_ms_;
-  return std::max<int64_t>(
+void TimeManager::MoveBudget::Finish(Clock::time_point stop_time) {
+  if (!manager_ || !has_clock_budget_) return;
+  manager_->saved_time_ms_ = std::max<int64_t>(
       0, std::chrono::duration_cast<std::chrono::milliseconds>(
              *search_deadline_ - stop_time)
              .count());
+  manager_ = nullptr;
 }
 
 }  // namespace lczero::lc5

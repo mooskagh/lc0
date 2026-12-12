@@ -86,10 +86,10 @@ constexpr Move kInvalidMove =
 SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
                              UciResponder* responder,
                              Settings::Resolved settings,
-                             TimeManager::Config time_management,
+                             TimeManager::MoveBudget time_budget,
                              VisitOrigin root, GoParams go_params,
                              steady_clock::time_point start_time,
-                             int64_t saved_ms, NodeStore* store)
+                             NodeStore* store)
     : algorithm_(algorithm),
       store_(store),
       backend_(backend),
@@ -97,10 +97,7 @@ SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
       settings_(settings),
       root_(std::move(root)),
       start_time_(start_time),
-      time_manager_(time_management, go_params,
-                    root_.history.Last().IsBlackToMove(),
-                    root_.history.Last().GetGamePly(),
-                    algorithm_->GetGraphSize() == 0, start_time_, saved_ms),
+      time_budget_(std::move(time_budget)),
       may_stop_early_(!go_params.infinite && !go_params.ponder),
       visit_pool_(settings_.max_active_visits),
       limiter_(MakeLimiterConfig(settings_, go_params, *algorithm_, root_.key),
@@ -148,7 +145,7 @@ SearchSession::~SearchSession() {
 void SearchSession::Start() {
   if (started_.exchange(true)) return;
   if (limiter_.node_limit() == 0 ||
-      time_manager_.ShouldStop(steady_clock::now())) {
+      time_budget_.ShouldStop(steady_clock::now())) {
     Stop();
   }
   if (!IsStopping()) eviction_worker_.StartActiveSearchEviction();
@@ -198,13 +195,13 @@ void SearchSession::RunControllerWorkerBlocking() {
     }
 
     if (!IsStopping() &&
-        (stop_requested_.load() || time_manager_.ShouldStop(now))) {
+        (stop_requested_.load() || time_budget_.ShouldStop(now))) {
       limiter_.CapNodeLimit(1);
     }
     if (!IsStopping()) {
       const auto remaining_visits =
           first_visit_time_
-              ? time_manager_.EstimateRemainingVisits(
+              ? time_budget_.EstimateRemainingVisits(
                     metrics_.visits_completed.load(), *first_visit_time_, now)
               : std::nullopt;
       if (ShouldStop(now, remaining_visits)) {
@@ -266,7 +263,7 @@ bool SearchSession::ShouldStop(steady_clock::time_point now,
       metrics_.visits_completed.load() == 0) {
     return false;
   }
-  if (stop_requested_.load() || time_manager_.ShouldStop(now) ||
+  if (stop_requested_.load() || time_budget_.ShouldStop(now) ||
       metrics_.visits_completed.load() >= limiter_.node_limit()) {
     return true;
   }
@@ -283,7 +280,7 @@ steady_clock::time_point SearchSession::NextWakeup(
     steady_clock::time_point now, steady_clock::time_point next_info) const {
   if (IsStopping()) return steady_clock::time_point::max();
   auto wake_at = std::min(next_info, now + kControllerInterval);
-  if (const auto deadline = time_manager_.deadline();
+  if (const auto deadline = time_budget_.deadline();
       deadline && *deadline > now) {
     wake_at = std::min(wake_at, *deadline);
   }
@@ -291,11 +288,11 @@ steady_clock::time_point SearchSession::NextWakeup(
 }
 
 void SearchSession::RespondBestMove() {
-  // The search ends here as far as the clock is concerned.
-  unused_time_ms_.store(time_manager_.UnusedMs(steady_clock::now()));
   // Capture once, without waiting for any executor or eviction. Abort can
   // suppress this response before it is sent.
   if (!aborted_.load()) {
+    // The search ends here as far as the clock is concerned.
+    time_budget_.Finish(steady_clock::now());
     std::vector<ThinkingInfo> infos{BuildThinkingInfo(true)};
     const auto& pv = infos.front().pv;
     BestMoveInfo best(pv.empty() ? kInvalidMove : pv.front(),

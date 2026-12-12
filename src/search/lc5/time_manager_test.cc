@@ -44,36 +44,53 @@ constexpr TimeManager::Config kConfig{.move_overhead_ms = 200,
                                       .smart_pruning_factor = 1.33f};
 const Clock::time_point kStart{std::chrono::seconds(10)};
 
-int64_t BudgetMs(const TimeManager& manager) {
-  EXPECT_TRUE(manager.deadline().has_value());
-  return std::chrono::duration_cast<milliseconds>(*manager.deadline() - kStart)
+int64_t BudgetMs(const TimeManager::MoveBudget& budget) {
+  EXPECT_TRUE(budget.deadline().has_value());
+  return std::chrono::duration_cast<milliseconds>(*budget.deadline() - kStart)
       .count();
+}
+
+// Banks `saved_time_ms` into `manager` using a synthetic 1-move clock search
+// that stops immediately.
+void BankTime(TimeManager& manager, int64_t saved_time_ms) {
+  if (saved_time_ms <= 0) return;
+  auto seed = manager.StartMove(
+      kConfig,
+      GoParams{.wtime = saved_time_ms + kConfig.move_overhead_ms,
+               .movestogo = 1},
+      false, 0, false, kStart);
+  ASSERT_EQ(BudgetMs(seed), saved_time_ms);
+  seed.Finish(kStart);
 }
 
 void ExpectDeadline(const GoParams& params, bool is_black_to_move,
                     int64_t budget_ms, TimeManager::Config config = kConfig,
                     int game_ply = 0, bool is_first_move_of_game = false,
                     int64_t saved_time_ms = 0) {
-  const TimeManager manager(config, params, is_black_to_move, game_ply,
-                            is_first_move_of_game, kStart, saved_time_ms);
+  TimeManager manager;
+  BankTime(manager, saved_time_ms);
+  const auto budget = manager.StartMove(config, params, is_black_to_move,
+                                        game_ply, is_first_move_of_game, kStart);
   const auto deadline = kStart + milliseconds(budget_ms);
-  EXPECT_EQ(manager.deadline(), deadline);
-  EXPECT_FALSE(manager.ShouldStop(deadline - nanoseconds(1)));
+  EXPECT_EQ(budget.deadline(), deadline);
+  EXPECT_FALSE(budget.ShouldStop(deadline - nanoseconds(1)));
   for (const auto now : {deadline, deadline + nanoseconds(1),
                          deadline + std::chrono::hours(1)}) {
-    EXPECT_TRUE(manager.ShouldStop(now));
+    EXPECT_TRUE(budget.ShouldStop(now));
   }
-  EXPECT_EQ(manager.ShouldStop(kStart), budget_ms <= 0);
+  EXPECT_EQ(budget.ShouldStop(kStart), budget_ms <= 0);
 }
 
 void ExpectNoDeadline(const GoParams& params, bool is_black_to_move) {
-  const TimeManager manager(kConfig, params, is_black_to_move, /*game_ply=*/0,
-                            /*is_first_move_of_game=*/false, kStart, 0);
+  TimeManager manager;
+  const auto budget =
+      manager.StartMove(kConfig, params, is_black_to_move, /*game_ply=*/0,
+                        /*is_first_move_of_game=*/false, kStart);
   for (const auto now :
        {kStart - nanoseconds(1), kStart, kStart + std::chrono::hours(24)}) {
-    EXPECT_FALSE(manager.ShouldStop(now));
+    EXPECT_FALSE(budget.ShouldStop(now));
   }
-  EXPECT_EQ(manager.deadline(), std::nullopt);
+  EXPECT_EQ(budget.deadline(), std::nullopt);
 }
 
 TEST(Lc5TimeManagerTest, ComputesBudgetFromActiveClock) {
@@ -94,16 +111,17 @@ TEST(Lc5TimeManagerTest, MoveOverheadConfigurationIsUsed) {
 
 TEST(Lc5TimeManagerTest, LogLogisticCurveIncreasesShareThroughMiddlegame) {
   const GoParams params{.wtime = 10200};
+  TimeManager manager;
   const int64_t ply0 =
-      BudgetMs(TimeManager(kConfig, params, false, 0, false, kStart, 0));
+      BudgetMs(manager.StartMove(kConfig, params, false, 0, false, kStart));
   const int64_t ply40 =
-      BudgetMs(TimeManager(kConfig, params, false, 40, false, kStart, 0));
+      BudgetMs(manager.StartMove(kConfig, params, false, 40, false, kStart));
   const int64_t ply70 =
-      BudgetMs(TimeManager(kConfig, params, false, 70, false, kStart, 0));
+      BudgetMs(manager.StartMove(kConfig, params, false, 70, false, kStart));
   const int64_t ply90 =
-      BudgetMs(TimeManager(kConfig, params, false, 90, false, kStart, 0));
+      BudgetMs(manager.StartMove(kConfig, params, false, 90, false, kStart));
   const int64_t ply120 =
-      BudgetMs(TimeManager(kConfig, params, false, 120, false, kStart, 0));
+      BudgetMs(manager.StartMove(kConfig, params, false, 120, false, kStart));
 
   EXPECT_EQ(ply0, 194);
   EXPECT_LT(ply0, ply40);
@@ -116,7 +134,7 @@ TEST(Lc5TimeManagerTest, LogLogisticCurveIncreasesShareThroughMiddlegame) {
   // bounded.
   ExpectDeadline(params, false, 194, kConfig, /*game_ply=*/-5);
   const int64_t ply400 =
-      BudgetMs(TimeManager(kConfig, params, false, 400, false, kStart, 0));
+      BudgetMs(manager.StartMove(kConfig, params, false, 400, false, kStart));
   EXPECT_GT(ply400, 0);
   EXPECT_LE(ply400, 10000);
 }
@@ -185,37 +203,40 @@ TEST(Lc5TimeManagerTest, Survives200MoveStcAndLtcGamesWithoutFlagging) {
     SCOPED_TRACE(initial_time_ms);
     // 1. Worst-case full-deadline spend on every move for 200 moves.
     {
+      TimeManager manager;
       GoParams params{.wtime = initial_time_ms, .winc = increment_ms};
       for (int move = 0; move < 200; ++move) {
         SCOPED_TRACE(move);
-        const TimeManager manager(kConfig, params, false, /*game_ply=*/2 * move,
-                                  /*is_first_move_of_game=*/move == 0, kStart,
-                                  0);
-        ASSERT_FALSE(manager.ShouldStop(kStart));
-        const int64_t budget_ms = BudgetMs(manager);
+        auto budget = manager.StartMove(kConfig, params, false,
+                                        /*game_ply=*/2 * move,
+                                        /*is_first_move_of_game=*/move == 0,
+                                        kStart);
+        ASSERT_FALSE(budget.ShouldStop(kStart));
+        const int64_t budget_ms = BudgetMs(budget);
         EXPECT_GE(budget_ms, increment_ms);
         EXPECT_LE(budget_ms, *params.wtime - kConfig.move_overhead_ms);
+        budget.Finish(kStart + milliseconds(budget_ms));
         *params.wtime += *params.winc - budget_ms;
         EXPECT_GT(*params.wtime, kConfig.move_overhead_ms);
       }
     }
     // 2. UHO book exit (ply 16) with smart-pruned banking and tactical spikes.
     {
+      TimeManager manager;
       GoParams params{.wtime = initial_time_ms, .winc = increment_ms};
-      int64_t saved_time_ms = 0;
       for (int move = 0; move < 200; ++move) {
         SCOPED_TRACE(move);
-        const TimeManager manager(kConfig, params, false,
-                                  /*game_ply=*/16 + 2 * move,
-                                  /*is_first_move_of_game=*/move == 0, kStart,
-                                  saved_time_ms);
-        ASSERT_FALSE(manager.ShouldStop(kStart));
-        const int64_t budget_ms = BudgetMs(manager);
+        auto budget = manager.StartMove(kConfig, params, false,
+                                        /*game_ply=*/16 + 2 * move,
+                                        /*is_first_move_of_game=*/move == 0,
+                                        kStart);
+        ASSERT_FALSE(budget.ShouldStop(kStart));
+        const int64_t budget_ms = BudgetMs(budget);
         EXPECT_LE(budget_ms, *params.wtime - kConfig.move_overhead_ms);
         const int64_t spent_ms = (move % 5 == 4)
                                      ? budget_ms
                                      : std::max<int64_t>(1, budget_ms * 2 / 5);
-        saved_time_ms = manager.UnusedMs(kStart + milliseconds(spent_ms));
+        budget.Finish(kStart + milliseconds(spent_ms));
         *params.wtime += *params.winc - spent_ms;
         EXPECT_GT(*params.wtime, kConfig.move_overhead_ms);
       }
@@ -309,11 +330,12 @@ TEST(Lc5TimeManagerTest, NodeParametersDoNotAffectTimePolicy) {
 }
 
 TEST(Lc5TimeManagerTest, SuppliedStartTimeChargesPreparation) {
-  const TimeManager manager(kConfig, GoParams{.movetime = 700}, false, 0, false,
-                            kStart, 0);
-  EXPECT_FALSE(manager.ShouldStop(kStart + milliseconds(499)));
-  EXPECT_EQ(manager.deadline(), kStart + milliseconds(500));
-  EXPECT_TRUE(manager.ShouldStop(kStart + milliseconds(600)));
+  TimeManager manager;
+  const auto budget = manager.StartMove(kConfig, GoParams{.movetime = 700},
+                                        false, 0, false, kStart);
+  EXPECT_FALSE(budget.ShouldStop(kStart + milliseconds(499)));
+  EXPECT_EQ(budget.deadline(), kStart + milliseconds(500));
+  EXPECT_TRUE(budget.ShouldStop(kStart + milliseconds(600)));
 }
 
 TEST(Lc5TimeManagerTest, SavedTimeIsNotDoubleCountedAndNeverErased) {
@@ -323,62 +345,122 @@ TEST(Lc5TimeManagerTest, SavedTimeIsNotDoubleCountedAndNeverErased) {
   ExpectDeadline(GoParams{.wtime = 4200, .movestogo = 4}, false, 1750, kConfig,
                  /*game_ply=*/0, /*is_first_move_of_game=*/false,
                  /*saved_time_ms=*/1000);
-  // Large saved time (> 50% of usable) is preserved up to usable (no 0.42 cap):
-  // banked = 3000, unbanked = 1000 -> 1000 / 4 + 3000 = 3250; stopping after
-  // 250 ms retains all 3000 ms of saved time.
-  const TimeManager banked_manager(kConfig,
-                                   GoParams{.wtime = 4200, .movestogo = 4},
-                                   false, 0, false, kStart, 3000);
-  EXPECT_EQ(BudgetMs(banked_manager), 3250);
-  EXPECT_EQ(banked_manager.UnusedMs(kStart + milliseconds(250)), 3000);
 
-  // Saved time exceeding usable clamps cleanly to usable; negative clamps to 0.
+  // Large saved time (> 50% of usable) is preserved up to usable:
+  // banked = 3000, unbanked = 1000 -> 1000 / 4 + 3000 = 3250; stopping after
+  // 250 ms retains all 3000 ms of saved time for the next move.
+  {
+    TimeManager manager;
+    BankTime(manager, 3000);
+    auto first = manager.StartMove(
+        kConfig, GoParams{.wtime = 4200, .movestogo = 4}, false, 0, false,
+        kStart);
+    EXPECT_EQ(BudgetMs(first), 3250);
+    first.Finish(kStart + milliseconds(250));
+    const auto second = manager.StartMove(
+        kConfig, GoParams{.wtime = 4200, .movestogo = 4}, false, 0, false,
+        kStart);
+    EXPECT_EQ(BudgetMs(second), 3250);
+  }
+
+  // Saved time exceeding usable clamps cleanly to usable.
   ExpectDeadline(GoParams{.wtime = 4200, .movestogo = 4}, false, 4000, kConfig,
                  0, false, 5000);
-  ExpectDeadline(GoParams{.wtime = 4200, .movestogo = 4}, false, 1000, kConfig,
-                 0, false, -500);
 
   // Explicit movetime ignores saved time.
-  const TimeManager movetime(kConfig, GoParams{.movetime = 700}, false, 0,
-                             false, kStart, 400);
-  EXPECT_EQ(movetime.deadline(), kStart + milliseconds(500));
+  {
+    TimeManager manager;
+    BankTime(manager, 400);
+    const auto movetime = manager.StartMove(kConfig, GoParams{.movetime = 700},
+                                            false, 0, false, kStart);
+    EXPECT_EQ(movetime.deadline(), kStart + milliseconds(500));
+  }
 }
 
-TEST(Lc5TimeManagerTest, SavedTimeIsKeptWithoutClockBudget) {
+TEST(Lc5TimeManagerTest, SavedTimeIsKeptWithoutClockBudgetOrOnAbort) {
   for (const GoParams& params : {GoParams{.wtime = 10200, .ponder = true},
                                  GoParams{.wtime = 10200, .infinite = true},
                                  GoParams{.wtime = 10200, .movetime = 700},
                                  GoParams{.nodes = 100}, GoParams{}}) {
-    const TimeManager manager(kConfig, params, false, 0, false, kStart, 400);
-    EXPECT_EQ(manager.UnusedMs(kStart + milliseconds(10)), 400);
-    EXPECT_EQ(manager.UnusedMs(kStart + std::chrono::hours(1)), 400);
+    TimeManager manager;
+    BankTime(manager, 400);
+    auto non_clock =
+        manager.StartMove(kConfig, params, false, 0, false, kStart);
+    non_clock.Finish(kStart + std::chrono::hours(1));
+    // Saved 400 ms is intact: (4000 - 400) / 4 + 400 = 1300.
+    const auto next = manager.StartMove(
+        kConfig, GoParams{.wtime = 4200, .movestogo = 4}, false, 0, false,
+        kStart);
+    EXPECT_EQ(BudgetMs(next), 1300);
+  }
+
+  // Dropping a MoveBudget without calling Finish() (e.g. aborted search) leaves
+  // saved time intact, while Reset() clears it.
+  {
+    TimeManager manager;
+    BankTime(manager, 1000);
+    {
+      auto aborted = manager.StartMove(
+          kConfig, GoParams{.wtime = 4200, .movestogo = 4}, false, 0, false,
+          kStart);
+      EXPECT_EQ(BudgetMs(aborted), 1750);
+    }
+    const auto after_abort = manager.StartMove(
+        kConfig, GoParams{.wtime = 4200, .movestogo = 4}, false, 0, false,
+        kStart);
+    EXPECT_EQ(BudgetMs(after_abort), 1750);
+
+    manager.Reset();
+    const auto after_reset = manager.StartMove(
+        kConfig, GoParams{.wtime = 4200, .movestogo = 4}, false, 0, false,
+        kStart);
+    EXPECT_EQ(BudgetMs(after_reset), 1000);
   }
 }
 
 TEST(Lc5TimeManagerTest, UnusedTimeIsRestOfClockBudget) {
   // Usable = 4000, movestogo = 4, saved = 1000 -> budget = 1750 ms.
-  const TimeManager manager(kConfig, GoParams{.wtime = 4200, .movestogo = 4},
-                            false, 0, false, kStart, 1000);
-  EXPECT_EQ(manager.UnusedMs(kStart), 1750);
-  EXPECT_EQ(manager.UnusedMs(kStart + milliseconds(1700)), 50);
-  EXPECT_EQ(manager.UnusedMs(kStart + milliseconds(1750)), 0);
-  EXPECT_EQ(manager.UnusedMs(kStart + milliseconds(1900)), 0);
+  struct Case {
+    int64_t spent_ms;
+    int64_t expected_saved_ms;
+  };
+  for (const auto& [spent_ms, expected_saved_ms] :
+       {Case{0, 1750}, Case{1700, 50}, Case{1750, 0}, Case{1900, 0}}) {
+    SCOPED_TRACE(spent_ms);
+    TimeManager manager;
+    BankTime(manager, 1000);
+    auto first = manager.StartMove(
+        kConfig, GoParams{.wtime = 4200, .movestogo = 4}, false, 0, false,
+        kStart);
+    ASSERT_EQ(BudgetMs(first), 1750);
+    first.Finish(kStart + milliseconds(spent_ms));
+    // Verify banked time via the next move's budget:
+    // (4000 - saved) / 4 + saved = 1000 + 3 * saved / 4.
+    const auto next = manager.StartMove(
+        kConfig, GoParams{.wtime = 4200, .movestogo = 4}, false, 0, false,
+        kStart);
+    EXPECT_EQ(BudgetMs(next),
+              static_cast<int64_t>((4000 - expected_saved_ms) / 4.0 +
+                                   expected_saved_ms));
+  }
 }
 
 TEST(Lc5TimeManagerTest, NoEstimateWithoutClockBudgetOrSmartPruning) {
   const auto now = kStart + milliseconds(100);
+  TimeManager manager;
   for (const GoParams& params :
        {GoParams{.wtime = 10200, .ponder = true},
         GoParams{.wtime = 10200, .infinite = true},
         GoParams{.wtime = 10200, .movetime = 700}, GoParams{}}) {
-    const TimeManager manager(kConfig, params, false, 0, false, kStart, 0);
-    EXPECT_EQ(manager.EstimateRemainingVisits(1000, kStart, now), std::nullopt);
+    const auto budget =
+        manager.StartMove(kConfig, params, false, 0, false, kStart);
+    EXPECT_EQ(budget.EstimateRemainingVisits(1000, kStart, now), std::nullopt);
   }
   TimeManager::Config disabled = kConfig;
   disabled.smart_pruning_factor = 0.0f;
-  const TimeManager manager(disabled, GoParams{.wtime = 10200}, false, 0, false,
-                            kStart, 0);
-  EXPECT_EQ(manager.EstimateRemainingVisits(1000, kStart, now), std::nullopt);
+  const auto budget = manager.StartMove(disabled, GoParams{.wtime = 10200},
+                                        false, 0, false, kStart);
+  EXPECT_EQ(budget.EstimateRemainingVisits(1000, kStart, now), std::nullopt);
 }
 
 TEST(Lc5TimeManagerTest, EstimatedVisitsFollowRateToleranceAndFactor) {
@@ -387,56 +469,57 @@ TEST(Lc5TimeManagerTest, EstimatedVisitsFollowRateToleranceAndFactor) {
   // Budget 300 ms (warmup = 60 ms); at 100 ms (200 ms remaining), 1000 visits
   // plus classic's 300-visit tolerance = 1300 effective visits -> 2600 more,
   // 1300 after factor 2.0.
-  const TimeManager manager(config, GoParams{.wtime = 1400, .movestogo = 4},
-                            false, 0, false, kStart, 0);
-  ASSERT_EQ(BudgetMs(manager), 300);
+  TimeManager manager;
+  const auto budget = manager.StartMove(
+      config, GoParams{.wtime = 1400, .movestogo = 4}, false, 0, false, kStart);
+  ASSERT_EQ(BudgetMs(budget), 300);
   const auto now = kStart + milliseconds(100);
-  EXPECT_EQ(manager.EstimateRemainingVisits(1000, kStart, now), 1300u);
+  EXPECT_EQ(budget.EstimateRemainingVisits(1000, kStart, now), 1300u);
   // At 100 visits completed, the +300 tolerance cushion yields (100 + 300) *
   // 200 / 100 / 2.0 = 400 remaining visits rather than 100.
-  EXPECT_EQ(manager.EstimateRemainingVisits(100, kStart, now), 400u);
+  EXPECT_EQ(budget.EstimateRemainingVisits(100, kStart, now), 400u);
   // The rate isn't trusted before 100 visits, before warmup, or with no time
   // elapsed.
-  EXPECT_EQ(manager.EstimateRemainingVisits(99, kStart, now), std::nullopt);
+  EXPECT_EQ(budget.EstimateRemainingVisits(99, kStart, now), std::nullopt);
   EXPECT_EQ(
-      manager.EstimateRemainingVisits(100, kStart, kStart + milliseconds(59)),
+      budget.EstimateRemainingVisits(100, kStart, kStart + milliseconds(59)),
       std::nullopt);
   EXPECT_NE(
-      manager.EstimateRemainingVisits(100, kStart, kStart + milliseconds(60)),
+      budget.EstimateRemainingVisits(100, kStart, kStart + milliseconds(60)),
       std::nullopt);
-  EXPECT_EQ(manager.EstimateRemainingVisits(1000, kStart, kStart),
-            std::nullopt);
+  EXPECT_EQ(budget.EstimateRemainingVisits(1000, kStart, kStart), std::nullopt);
   // At or past the deadline, 0 visits remain.
   EXPECT_EQ(
-      manager.EstimateRemainingVisits(1000, kStart, kStart + milliseconds(300)),
+      budget.EstimateRemainingVisits(1000, kStart, kStart + milliseconds(300)),
       0u);
   EXPECT_EQ(
-      manager.EstimateRemainingVisits(1000, kStart, kStart + milliseconds(400)),
+      budget.EstimateRemainingVisits(1000, kStart, kStart + milliseconds(400)),
       0u);
 }
 
 TEST(Lc5TimeManagerTest, SmartPruningWarmupScalesWithBudget) {
+  TimeManager manager;
   // STC-like 150 ms budget -> 30 ms warmup (budget / 5).
-  const TimeManager stc_manager(kConfig, GoParams{.wtime = 800, .movestogo = 4},
-                                false, 0, false, kStart, 0);
-  ASSERT_EQ(BudgetMs(stc_manager), 150);
-  EXPECT_EQ(stc_manager.EstimateRemainingVisits(1000, kStart,
-                                                kStart + milliseconds(29)),
+  const auto stc_budget = manager.StartMove(
+      kConfig, GoParams{.wtime = 800, .movestogo = 4}, false, 0, false, kStart);
+  ASSERT_EQ(BudgetMs(stc_budget), 150);
+  EXPECT_EQ(stc_budget.EstimateRemainingVisits(1000, kStart,
+                                               kStart + milliseconds(29)),
             std::nullopt);
-  EXPECT_NE(stc_manager.EstimateRemainingVisits(1000, kStart,
-                                                kStart + milliseconds(30)),
+  EXPECT_NE(stc_budget.EstimateRemainingVisits(1000, kStart,
+                                               kStart + milliseconds(30)),
             std::nullopt);
 
   // LTC-like 1200 ms budget -> warmup capped at 200 ms.
-  const TimeManager ltc_manager(kConfig,
-                                GoParams{.wtime = 5000, .movestogo = 4}, false,
-                                0, false, kStart, 0);
-  ASSERT_EQ(BudgetMs(ltc_manager), 1200);
-  EXPECT_EQ(ltc_manager.EstimateRemainingVisits(1000, kStart,
-                                                kStart + milliseconds(199)),
+  const auto ltc_budget = manager.StartMove(
+      kConfig, GoParams{.wtime = 5000, .movestogo = 4}, false, 0, false,
+      kStart);
+  ASSERT_EQ(BudgetMs(ltc_budget), 1200);
+  EXPECT_EQ(ltc_budget.EstimateRemainingVisits(1000, kStart,
+                                               kStart + milliseconds(199)),
             std::nullopt);
-  EXPECT_NE(ltc_manager.EstimateRemainingVisits(1000, kStart,
-                                                kStart + milliseconds(200)),
+  EXPECT_NE(ltc_budget.EstimateRemainingVisits(1000, kStart,
+                                               kStart + milliseconds(200)),
             std::nullopt);
 }
 
@@ -444,18 +527,19 @@ TEST(Lc5TimeManagerTest, SmartPruningMeasuresElapsedFromFirstVisitTime) {
   TimeManager::Config config = kConfig;
   config.smart_pruning_factor = 2.0f;
   // Budget 300 ms (warmup = 60 ms). First visit finishes 50 ms after start.
-  const TimeManager manager(config, GoParams{.wtime = 1400, .movestogo = 4},
-                            false, 0, false, kStart, 0);
-  ASSERT_EQ(BudgetMs(manager), 300);
+  TimeManager manager;
+  const auto budget = manager.StartMove(
+      config, GoParams{.wtime = 1400, .movestogo = 4}, false, 0, false, kStart);
+  ASSERT_EQ(BudgetMs(budget), 300);
   const auto first_visit = kStart + milliseconds(50);
   // 59 ms after first visit (109 ms after start): still in warmup.
-  EXPECT_EQ(manager.EstimateRemainingVisits(1000, first_visit,
-                                            first_visit + milliseconds(59)),
+  EXPECT_EQ(budget.EstimateRemainingVisits(1000, first_visit,
+                                           first_visit + milliseconds(59)),
             std::nullopt);
   // 100 ms after first visit (150 ms after start, 150 ms remaining):
   // (1000 + 300 tolerance) visits / 100 ms * 150 ms / 2.0 = 975.
   const auto now = first_visit + milliseconds(100);
-  EXPECT_EQ(manager.EstimateRemainingVisits(1000, first_visit, now), 975u);
+  EXPECT_EQ(budget.EstimateRemainingVisits(1000, first_visit, now), 975u);
 }
 
 }  // namespace

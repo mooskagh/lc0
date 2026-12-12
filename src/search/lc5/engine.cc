@@ -77,7 +77,7 @@ void Lc5Engine::NewGame() {
   ClearGraph();
   game_start_.reset();
   root_history_.reset();
-  saved_time_ms_ = 0;
+  time_manager_.Reset();
 }
 
 void Lc5Engine::StartClock() {
@@ -86,7 +86,6 @@ void Lc5Engine::StartClock() {
 
 void Lc5Engine::StartSearch(const GoParams& params) {
   AbortAndWait();
-  if (session_) saved_time_ms_ += session_->unused_time_ms();
   session_.reset();
   if (!backend_) throw Exception("Lc5 requires a backend");
   if (!root_history_) throw Exception("Lc5 position was not set");
@@ -113,10 +112,13 @@ void Lc5Engine::StartSearch(const GoParams& params) {
       .history = *root_history_};
   const auto start = clock_start_.value_or(std::chrono::steady_clock::now());
   clock_start_.reset();
+  auto time_budget = time_manager_.StartMove(
+      settings.time_management(), params, root.history.Last().IsBlackToMove(),
+      root.history.Last().GetGamePly(), algorithm_->GetGraphSize() == 0, start);
   session_ = std::make_unique<SearchSession>(
       algorithm_.get(), backend_, uci_responder_, resolved,
-      settings.time_management(), std::move(root), params, start,
-      std::exchange(saved_time_ms_, 0), node_store_.get());
+      std::move(time_budget), std::move(root), params, start,
+      node_store_.get());
   session_->Start();
 }
 

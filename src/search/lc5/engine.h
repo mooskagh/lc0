@@ -36,6 +36,7 @@
 #include "search/lc5/policies/registry.h"
 #include "search/lc5/search_algorithm.h"
 #include "search/lc5/session/search_session.h"
+#include "search/lc5/time_manager.h"
 #include "search/search.h"
 
 namespace lczero::lc5 {
@@ -68,6 +69,8 @@ class Lc5Engine final : public SearchBase {
   // Cold store for evicted nodes, controlled by Lc5NodeStore.
   std::unique_ptr<NodeStore> node_store_;
   NodeStoreKind node_store_kind_ = NodeStoreKind::kNone;
+  // Game-scoped time manager; kept across moves and reset on NewGame.
+  TimeManager time_manager_;
   // The current search, or the last one until the next go.
   std::unique_ptr<SearchSession> session_;
   // The start position the graph belongs to.
@@ -76,8 +79,6 @@ class Lc5Engine final : public SearchBase {
   std::optional<PositionHistory> root_history_;
   // When the clock for the next search started, if StartClock was called.
   std::optional<std::chrono::steady_clock::time_point> clock_start_;
-  // Time a previous search left unused by stopping early.
-  int64_t saved_time_ms_ = 0;
 };
 
 }  // namespace lczero::lc5
