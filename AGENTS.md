@@ -7,6 +7,8 @@
 - In classes, use a bit more verbose and precise naming for member variables and
   functions, e.g. `is_stopping_` instead of `stopping_` and
   `WakeAllVisitWorkers()` instead of `Notify()`.
+- Use `_count` for counts (e.g. `active_waiters_count`), `_index` for indices,
+  and `is_` for boolean predicates (unless inappropriate).
 
 ## Testing
 

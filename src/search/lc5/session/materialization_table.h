@@ -30,6 +30,7 @@
 #include <absl/container/flat_hash_map.h>
 #include <absl/synchronization/mutex.h>
 
+#include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -71,30 +72,22 @@ class MaterializationTable {
     size_t waiters = 0;  // Waiter count (excluding owner) when kSubscribed.
   };
 
-  // Subscribes to the open materialization for `key` (running `on_subscribe()`
-  // under `mutex_` before any concurrent `Close` can observe the waiter), or
-  // opens a new one if `is_needed()` returns true. Returns `kNotNeeded` if none
-  // is open and `is_needed()` returns false (the node is already materialized).
-  template <typename IsNeeded, typename OnSubscribe>
+  // Subscribes to the open materialization for `key`, or opens a new one if
+  // `is_needed()` returns true. Returns `kNotNeeded` if none is open and
+  // `is_needed()` returns false (the node is already materialized).
+  template <typename IsNeeded>
   OpenResult OpenOrSubscribe(NodeKey key, VisitId visit_id, size_t worker,
-                             IsNeeded&& is_needed, OnSubscribe&& on_subscribe) {
+                             IsNeeded&& is_needed) {
     absl::MutexLock lock(mutex_);
     if (const auto it = open_.find(key); it != open_.end()) {
       it->second.waiters.push_back({.id = visit_id, .worker = worker});
-      on_subscribe();
+      active_waiters_count_.fetch_add(1);
       return {.status = OpenStatus::kSubscribed,
               .waiters = it->second.waiters.size()};
     }
     if (!is_needed()) return {.status = OpenStatus::kNotNeeded};
     open_.emplace(key, Waiters{.owner = {.id = visit_id, .worker = worker}});
     return {.status = OpenStatus::kOpened};
-  }
-
-  template <typename IsNeeded>
-  OpenResult OpenOrSubscribe(NodeKey key, VisitId visit_id, size_t worker,
-                             IsNeeded&& is_needed) {
-    return OpenOrSubscribe(key, visit_id, worker,
-                           std::forward<IsNeeded>(is_needed), [] {});
   }
 
   // Closes `key`'s open materialization and returns its owner and waiters.
@@ -105,7 +98,17 @@ class MaterializationTable {
     assert(it != open_.end());
     Waiters entry = std::move(it->second);
     open_.erase(it);
+    if (!entry.waiters.empty()) {
+      const size_t prev = active_waiters_count_.fetch_sub(entry.waiters.size());
+      assert(prev >= entry.waiters.size());
+      (void)prev;
+    }
     return entry;
+  }
+
+  // Total visits currently parked as waiters across all open materializations.
+  const std::atomic<size_t>& active_waiters_count() const {
+    return active_waiters_count_;
   }
 
   bool empty() const {
@@ -116,6 +119,7 @@ class MaterializationTable {
  private:
   mutable absl::Mutex mutex_;
   absl::flat_hash_map<NodeKey, Waiters> open_ ABSL_GUARDED_BY(mutex_);
+  std::atomic<size_t> active_waiters_count_{0};
 };
 
 }  // namespace lczero::lc5

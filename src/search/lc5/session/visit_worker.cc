@@ -308,8 +308,7 @@ void VisitWorker::ReleaseVisit(VisitId id, bool completed) {
 bool VisitWorker::SuspendVisit(const Visit& visit) {
   const auto [status, waiters] = context_.materializations.OpenOrSubscribe(
       visit.tip_node_key, visit.id, worker_id_,
-      [&] { return !context_.algorithm.ContainsNode(visit.tip_node_key); },
-      [&] { context_.limiter.AddWaiters(1); });
+      [&] { return !context_.algorithm.ContainsNode(visit.tip_node_key); });
   if (status == MaterializationTable::OpenStatus::kNotNeeded) return false;
 
   context_.metrics.visits_suspended.fetch_add(1);
@@ -359,10 +358,7 @@ void VisitWorker::EvaluateMaterialization(Materialization materialization) {
 
 MaterializationTable::Waiters VisitWorker::CloseMaterialization(NodeKey key) {
   auto waiters = context_.materializations.Close(key);
-  if (!waiters.waiters.empty()) {
-    context_.limiter.ReleaseWaiters(waiters.waiters.size());
-    notify_admission_waiters_ = true;
-  }
+  if (!waiters.waiters.empty()) notify_admission_waiters_ = true;
   return waiters;
 }
 

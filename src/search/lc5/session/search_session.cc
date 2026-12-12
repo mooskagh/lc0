@@ -61,15 +61,15 @@ uint64_t GetNodeLimit(const GoParams& go_params, const NodeSummary& root) {
 
 VisitLimiter::Config MakeLimiterConfig(const Settings::Resolved& settings,
                                        const GoParams& go_params,
-                                       SearchAlgorithm& algorithm,
-                                       NodeKey root_key) {
-  algorithm.PrepareRoot(root_key);
+                                       const SearchAlgorithm& algorithm,
+                                       NodeKey root_key,
+                                       uint64_t root_visits_at_start) {
   const NodeSummary root = algorithm.GetNodeSummary(root_key);
   return {.workers = static_cast<size_t>(settings.threads),
           .max_active_visits = static_cast<size_t>(settings.max_active_visits),
           .node_limit = GetNodeLimit(go_params, root),
-          .root_visits_at_start = root.visits,
-          .active_visits_ratio = settings.active_visits_ratio};
+          .root_visits_at_start = root_visits_at_start,
+          .collision_waiter_ratio = settings.active_visits_ratio};
 }
 
 // Always-illegal move ("h1h1q", distinct from Move{} "a1a1") emitted when the
@@ -99,9 +99,14 @@ SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
       start_time_(start_time),
       time_budget_(std::move(time_budget)),
       may_stop_early_(!go_params.infinite && !go_params.ponder),
+      root_visits_at_start_([&] {
+        algorithm_->PrepareRoot(root_.key);
+        return algorithm_->GetNodeSummary(root_.key).visits;
+      }()),
       visit_pool_(settings_.max_active_visits),
-      limiter_(MakeLimiterConfig(settings_, go_params, *algorithm_, root_.key),
-               metrics_),
+      limiter_(MakeLimiterConfig(settings_, go_params, *algorithm_, root_.key,
+                                 root_visits_at_start_),
+               metrics_, materializations_.active_waiters_count()),
       visit_worker_inboxes_(settings_.threads),
       eval_workers_({.backend = *backend_,
                      .settings = settings_,
@@ -163,8 +168,7 @@ void SearchSession::Start() {
 void SearchSession::Stop() {
   stop_requested_.store(true);
   if (algorithm_->GetNodeSummary(root_.key).materialized &&
-      (limiter_.root_visits_at_start() > 0 ||
-       metrics_.visits_completed.load() > 0)) {
+      (root_visits_at_start_ > 0 || metrics_.visits_completed.load() > 0)) {
     limiter_.Stop();  // Close visit admission and set IsStopping().
   } else {
     limiter_.CapNodeLimit(1);  // Admit only the root visit before stopping.
@@ -259,8 +263,7 @@ bool SearchSession::ShouldStop(steady_clock::time_point now,
   if (!root.materialized) return false;
   // For a fresh root, wait until the first root visit finishes backing up and
   // releasing before stopping, so final output includes it.
-  if (limiter_.root_visits_at_start() == 0 &&
-      metrics_.visits_completed.load() == 0) {
+  if (root_visits_at_start_ == 0 && metrics_.visits_completed.load() == 0) {
     return false;
   }
   if (stop_requested_.load() || time_budget_.ShouldStop(now) ||
@@ -328,7 +331,7 @@ ThinkingInfo SearchSession::BuildThinkingInfo(bool final) const {
   const uint64_t evals = metrics_.nn_evaluations.load();
   ThinkingInfo info;
   info.time = ms;
-  info.nodes = limiter_.root_visits_at_start() + nodes;
+  info.nodes = root_visits_at_start_ + nodes;
   info.nps = ms > 0 ? static_cast<int>(nodes * 1000 / ms) : 0;
   info.eps = ms > 0 ? static_cast<int>(evals * 1000 / ms) : 0;
   info.depth = static_cast<int>(metrics_.max_depth.load());

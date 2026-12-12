@@ -39,7 +39,8 @@
 namespace lczero::lc5 {
 
 // Admission control for one search session: grants visit permits up to the
-// node budget and in-flight limit, and tracks workers waiting for capacity.
+// node budget, hard in-flight cap, and collision waiter limit, and tracks
+// workers waiting for capacity.
 class VisitLimiter {
  public:
   struct Config {
@@ -50,11 +51,13 @@ class VisitLimiter {
     uint64_t node_limit;
     // Root visits before the search, for GetWaiterLimit.
     uint64_t root_visits_at_start;
-    float active_visits_ratio;
+    // Collision waiters allowed per tree visit past kWaiterScalingStartVisits;
+    // 0 disables the waiter limit.
+    float collision_waiter_ratio;
   };
-  VisitLimiter(const Config& config, Metrics& metrics);
+  VisitLimiter(const Config& config, Metrics& metrics,
+               const std::atomic<size_t>& active_waiters_count);
   uint64_t node_limit() const { return node_limit_.load(); }
-  uint64_t root_visits_at_start() const { return config_.root_visits_at_start; }
   // Lowers node_limit() to at most `limit` (e.g. 1 when stopping before the
   // root is materialized).
   void CapNodeLimit(uint64_t limit);
@@ -65,17 +68,14 @@ class VisitLimiter {
   // Closes admission of new visits.
   void Stop();
 
-  // Grants up to `count` in-flight visit permits; if blocked by the in-flight
-  // or waiter limit, marks `worker` as waiting for TakeWorkersToWake.
+  // Grants up to `count` in-flight visit permits; if 0 are granted due to the
+  // in-flight or waiter limit, marks `worker` as waiting for TakeWorkersToWake.
   size_t TryAcquireVisits(size_t worker, size_t count);
   // Returns `count` in-flight visit permits previously granted by
   // TryAcquireVisits.
   void ReleaseVisits(size_t count);
-  // Tracks visits parked as collision waiters on in-flight materializations.
-  void AddWaiters(size_t count);
-  void ReleaseWaiters(size_t count);
-  // Returns waiting workers to wake (up to one per free in-flight slot,
-  // round-robin) and clears their waiting flag.
+  // Returns waiting workers to wake (up to the available capacity, round-robin)
+  // and clears their waiting flag.
   std::vector<size_t> TakeWorkersToWake();
 
  private:
@@ -91,6 +91,7 @@ class VisitLimiter {
 
   const Config config_;
   Metrics& metrics_;
+  const std::atomic<size_t>& active_waiters_count_;
 
   // Guards admission and stop together: no visit is admitted after a stop.
   absl::Mutex mutex_;
@@ -100,8 +101,6 @@ class VisitLimiter {
   uint64_t total_admitted_count_ ABSL_GUARDED_BY(mutex_) = 0;
   // Currently held in-flight visit permits.
   std::atomic<size_t> active_visits_{0};
-  // Currently parked collision waiters across open materializations.
-  std::atomic<size_t> active_waiters_{0};
   // Per worker: whether it is waiting for an in-flight or waiter slot.
   std::vector<bool> worker_waiting_ ABSL_GUARDED_BY(mutex_);
   // Where TakeWorkersToWake starts its round-robin scan.

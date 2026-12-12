@@ -115,10 +115,11 @@ class SearchSession {
   Move last_best_move_{};
 
   // Visits, materializations and counters.
+  const uint64_t root_visits_at_start_;
   VisitPool visit_pool_;
   Metrics metrics_;
-  VisitLimiter limiter_;
   MaterializationTable materializations_;
+  VisitLimiter limiter_;
   // AsyncJobs in flight, from all workers: queued, running, or returned but
   // not finished.
   std::atomic<size_t> jobs_in_flight_{0};

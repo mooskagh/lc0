@@ -29,6 +29,7 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <vector>
 
 namespace lczero::lc5 {
@@ -41,12 +42,13 @@ VisitLimiter::Config TestConfig(size_t workers = 2,
           .max_active_visits = max_active_visits,
           .node_limit = node_limit,
           .root_visits_at_start = 0,
-          .active_visits_ratio = 0.0f};
+          .collision_waiter_ratio = 0.0f};
 }
 
 TEST(Lc5VisitLimiterTest, StopSetsStoppingFlag) {
   Metrics metrics;
-  VisitLimiter limiter(TestConfig(2, 1), metrics);
+  std::atomic<size_t> active_waiters_count{0};
+  VisitLimiter limiter(TestConfig(2, 1), metrics, active_waiters_count);
   EXPECT_FALSE(limiter.IsStopping());
   EXPECT_FALSE(limiter.stopping().load());
   limiter.Stop();
@@ -56,7 +58,8 @@ TEST(Lc5VisitLimiterTest, StopSetsStoppingFlag) {
 
 TEST(Lc5VisitLimiterTest, AdmissionClosesOnBudgetAndOnStop) {
   Metrics metrics;
-  VisitLimiter limiter(TestConfig(1, 4, 2), metrics);
+  std::atomic<size_t> active_waiters_count{0};
+  VisitLimiter limiter(TestConfig(1, 4, 2), metrics, active_waiters_count);
   EXPECT_EQ(limiter.TryAcquireVisits(0, 1), 1u);
   const size_t granted = limiter.TryAcquireVisits(0, 3);
   EXPECT_EQ(granted, 1u);
@@ -64,15 +67,18 @@ TEST(Lc5VisitLimiterTest, AdmissionClosesOnBudgetAndOnStop) {
   limiter.ReleaseVisits(granted);
   EXPECT_TRUE(limiter.TakeWorkersToWake().empty());
 
-  VisitLimiter stopped(TestConfig(1, 4), metrics);
+  VisitLimiter stopped(TestConfig(1, 4), metrics, active_waiters_count);
   stopped.Stop();
   EXPECT_EQ(stopped.TryAcquireVisits(0, 1), 0u);
 }
 
 TEST(Lc5VisitLimiterTest, FullPoolWakesWaitingWorkersInTurn) {
   Metrics metrics;
-  VisitLimiter limiter(TestConfig(3, 2), metrics);
+  std::atomic<size_t> active_waiters_count{0};
+  VisitLimiter limiter(TestConfig(3, 2), metrics, active_waiters_count);
+  // Partial grant does not mark worker 0 waiting; only a 0-grant blocks it.
   ASSERT_EQ(limiter.TryAcquireVisits(0, 3), 2u);
+  EXPECT_EQ(limiter.TryAcquireVisits(0, 1), 0u);
   EXPECT_EQ(limiter.TryAcquireVisits(1, 1), 0u);
   EXPECT_EQ(limiter.TryAcquireVisits(2, 1), 0u);
   EXPECT_TRUE(limiter.TakeWorkersToWake().empty());
@@ -87,12 +93,13 @@ TEST(Lc5VisitLimiterTest, FullPoolWakesWaitingWorkersInTurn) {
 
 TEST(Lc5VisitLimiterTest, WaiterLimitPausesCollisionsWithoutStarvingLeaves) {
   Metrics metrics;
+  std::atomic<size_t> active_waiters_count{0};
   VisitLimiter limiter({.workers = 2,
                         .max_active_visits = 64,
                         .node_limit = 1000,
                         .root_visits_at_start = 0,
-                        .active_visits_ratio = 0.01f},
-                       metrics);
+                        .collision_waiter_ratio = 0.01f},
+                       metrics, active_waiters_count);
   // At tree <= 28, waiter_limit is 1: non-colliding leaves can still acquire
   // freely one by one up to max_active_visits as long as 0 waiters collide.
   for (int i = 0; i < 10; ++i) {
@@ -100,31 +107,33 @@ TEST(Lc5VisitLimiterTest, WaiterLimitPausesCollisionsWithoutStarvingLeaves) {
   }
   // Once 1 visit parks as a collision waiter, admission pauses and marks
   // workers waiting even though 54 active visit slots remain free.
-  limiter.AddWaiters(1);
+  active_waiters_count.store(1);
   EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 0u);
   EXPECT_EQ(limiter.TryAcquireVisits(1, 32), 0u);
   EXPECT_TRUE(limiter.TakeWorkersToWake().empty());
 
-  // Releasing the waiter reopens admission and wakes both waiting workers.
-  limiter.ReleaseWaiters(1);
-  EXPECT_EQ(limiter.TakeWorkersToWake(), (std::vector<size_t>{0, 1}));
+  // Releasing the waiter reopens 1 waiter slot, waking waiting workers one at
+  // a time in round-robin order.
+  active_waiters_count.store(0);
+  EXPECT_EQ(limiter.TakeWorkersToWake(), (std::vector<size_t>{0}));
+  EXPECT_EQ(limiter.TakeWorkersToWake(), (std::vector<size_t>{1}));
+  EXPECT_TRUE(limiter.TakeWorkersToWake().empty());
 
   // Once the tree grows to 228 visits, waiter_limit = 1 + (228 - 28) * 0.01 =
   // 3, so 2 active waiters still allow admission while the 3rd pauses it.
   metrics.visits_completed.store(228);
-  limiter.AddWaiters(2);
+  active_waiters_count.store(2);
   EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 1u);
-  limiter.AddWaiters(1);
+  active_waiters_count.store(3);
   EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 0u);
-  limiter.ReleaseWaiters(3);
 
   // Even on large trees, waiter_limit is capped at 4.
   metrics.visits_completed.store(10000);
-  limiter.AddWaiters(3);
+  active_waiters_count.store(3);
   EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 1u);
-  limiter.AddWaiters(1);
+  active_waiters_count.store(4);
   EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 0u);
-  limiter.ReleaseWaiters(4);
+  active_waiters_count.store(0);
   limiter.ReleaseVisits(12);
 }
 

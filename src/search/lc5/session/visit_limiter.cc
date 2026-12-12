@@ -35,9 +35,11 @@
 
 namespace lczero::lc5 {
 
-VisitLimiter::VisitLimiter(const Config& config, Metrics& metrics)
+VisitLimiter::VisitLimiter(const Config& config, Metrics& metrics,
+                           const std::atomic<size_t>& active_waiters_count)
     : config_(config),
       metrics_(metrics),
+      active_waiters_count_(active_waiters_count),
       node_limit_(config.node_limit),
       worker_waiting_(config.workers, false) {}
 
@@ -52,7 +54,7 @@ void VisitLimiter::Stop() {
 }
 
 size_t VisitLimiter::GetWaiterLimit() const {
-  if (config_.active_visits_ratio <= 0.0f) return config_.max_active_visits;
+  if (config_.collision_waiter_ratio <= 0.0f) return config_.max_active_visits;
   constexpr size_t kMaxWaiters = 4;
   const uint64_t tree_visits =
       config_.root_visits_at_start + metrics_.visits_completed.load();
@@ -60,7 +62,7 @@ size_t VisitLimiter::GetWaiterLimit() const {
   const double limit =
       1.0 +
       std::round(static_cast<double>(tree_visits - kWaiterScalingStartVisits) *
-                 static_cast<double>(config_.active_visits_ratio));
+                 static_cast<double>(config_.collision_waiter_ratio));
   return static_cast<size_t>(std::min<double>(
       std::min(config_.max_active_visits, kMaxWaiters), limit));
 }
@@ -76,11 +78,11 @@ size_t VisitLimiter::TryAcquireVisits(size_t worker, size_t count) {
           ? config_.max_active_visits - active_visits
           : 0;
   const size_t waiter_limit = GetWaiterLimit();
-  const size_t active_waiters = active_waiters_.load();
+  const size_t active_waiters_count = active_waiters_count_.load();
   size_t waiter_slack = config_.max_active_visits;
-  if (config_.active_visits_ratio > 0.0f) {
-    waiter_slack = active_waiters < waiter_limit
-                       ? CeilDiv(waiter_limit - active_waiters,
+  if (config_.collision_waiter_ratio > 0.0f) {
+    waiter_slack = active_waiters_count < waiter_limit
+                       ? CeilDiv(waiter_limit - active_waiters_count,
                                  std::max<size_t>(1, config_.workers))
                        : 0;
   }
@@ -93,10 +95,7 @@ size_t VisitLimiter::TryAcquireVisits(size_t worker, size_t count) {
     total_admitted_count_ += granted;
     metrics_.visits_admitted.fetch_add(granted);
     RaiseHighWater(metrics_.active_visits_high_water, new_active);
-  }
-  const bool blocked_on_capacity =
-      granted == available_visit_slots || waiter_slack == 0;
-  if (granted < count && blocked_on_capacity && !IsAdmissionClosedLocked()) {
+  } else if (!IsAdmissionClosedLocked()) {
     // Shares the mutex with the capacity check in TakeWorkersToWake, so
     // it cannot miss a release.
     worker_waiting_[worker] = true;
@@ -110,30 +109,23 @@ void VisitLimiter::ReleaseVisits(size_t count) {
   (void)prev;
 }
 
-void VisitLimiter::AddWaiters(size_t count) {
-  active_waiters_.fetch_add(count);
-}
-
-void VisitLimiter::ReleaseWaiters(size_t count) {
-  const size_t prev = active_waiters_.fetch_sub(count);
-  assert(prev >= count);
-  (void)prev;
-}
-
 std::vector<size_t> VisitLimiter::TakeWorkersToWake() {
   absl::MutexLock lock(mutex_);
   const size_t active_visits = active_visits_.load();
   const size_t waiter_limit = GetWaiterLimit();
-  const size_t active_waiters = active_waiters_.load();
+  const size_t active_waiters_count = active_waiters_count_.load();
   if (IsAdmissionClosedLocked() || active_visits >= config_.max_active_visits ||
-      active_waiters >= waiter_limit) {
+      active_waiters_count >= waiter_limit) {
     return {};
   }
 
-  const size_t available_slots = config_.max_active_visits - active_visits;
+  size_t max_to_wake = config_.max_active_visits - active_visits;
+  if (config_.collision_waiter_ratio > 0.0f) {
+    max_to_wake = std::min(max_to_wake, waiter_limit - active_waiters_count);
+  }
   std::vector<size_t> wake;
   for (size_t i = 0, w = next_worker_to_wake_;
-       i < config_.workers && wake.size() < available_slots;
+       i < config_.workers && wake.size() < max_to_wake;
        ++i, w = (w + 1) % config_.workers) {
     if (worker_waiting_[w]) {
       worker_waiting_[w] = false;

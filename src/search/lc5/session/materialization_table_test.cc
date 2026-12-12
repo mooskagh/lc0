@@ -79,34 +79,45 @@ TEST(Lc5MaterializationTableTest, IsNeededCanDecline) {
   EXPECT_TRUE(table.empty());
 }
 
-TEST(Lc5MaterializationTableTest, OnSubscribeRunsOnlyForSubscribedWaiters) {
+TEST(Lc5MaterializationTableTest, TracksActiveWaitersAcrossMaterializations) {
   MaterializationTable table;
-  size_t subscribed = 0;
-  const auto on_subscribe = [&] { ++subscribed; };
+  EXPECT_EQ(table.active_waiters_count().load(), 0u);
   EXPECT_EQ(
-      table
-          .OpenOrSubscribe(
-              NodeKey{1}, VisitId{1}, 0, [] { return false; }, on_subscribe)
+      table.OpenOrSubscribe(NodeKey{1}, VisitId{1}, 0, [] { return false; })
           .status,
       MaterializationTable::OpenStatus::kNotNeeded);
-  EXPECT_EQ(subscribed, 0u);
+  EXPECT_EQ(table.active_waiters_count().load(), 0u);
 
   EXPECT_EQ(
-      table
-          .OpenOrSubscribe(
-              NodeKey{1}, VisitId{2}, 0, [] { return true; }, on_subscribe)
+      table.OpenOrSubscribe(NodeKey{1}, VisitId{2}, 0, [] { return true; })
           .status,
       MaterializationTable::OpenStatus::kOpened);
-  EXPECT_EQ(subscribed, 0u);
+  EXPECT_EQ(table.active_waiters_count().load(), 0u);
 
   EXPECT_EQ(
-      table
-          .OpenOrSubscribe(
-              NodeKey{1}, VisitId{3}, 1, [] { return false; }, on_subscribe)
+      table.OpenOrSubscribe(NodeKey{1}, VisitId{3}, 1, [] { return false; })
           .status,
       MaterializationTable::OpenStatus::kSubscribed);
-  EXPECT_EQ(subscribed, 1u);
+  EXPECT_EQ(
+      table.OpenOrSubscribe(NodeKey{1}, VisitId{4}, 2, [] { return false; })
+          .status,
+      MaterializationTable::OpenStatus::kSubscribed);
+  EXPECT_EQ(table.active_waiters_count().load(), 2u);
+
+  EXPECT_EQ(
+      table.OpenOrSubscribe(NodeKey{2}, VisitId{5}, 0, [] { return true; })
+          .status,
+      MaterializationTable::OpenStatus::kOpened);
+  EXPECT_EQ(
+      table.OpenOrSubscribe(NodeKey{2}, VisitId{6}, 1, [] { return false; })
+          .status,
+      MaterializationTable::OpenStatus::kSubscribed);
+  EXPECT_EQ(table.active_waiters_count().load(), 3u);
+
   table.Close(NodeKey{1});
+  EXPECT_EQ(table.active_waiters_count().load(), 1u);
+  table.Close(NodeKey{2});
+  EXPECT_EQ(table.active_waiters_count().load(), 0u);
 }
 
 }  // namespace
