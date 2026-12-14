@@ -314,6 +314,8 @@ void Node::MakeTerminal(GameResult result, float plies_left, Terminal type) {
     // comparable to another non-loss choice. Force this by clearing the policy.
     if (GetParent() != nullptr) GetOwnEdge()->SetP(0.0f);
   }
+  ema_v_fast_ = static_cast<float>(wl_);
+  ema_v_slow_ = static_cast<float>(wl_);
 }
 
 void Node::MakeNotTerminal() {
@@ -354,6 +356,17 @@ bool Node::TryStartScoreUpdate() {
 void Node::CancelScoreUpdate(int multivisit) { n_in_flight_ -= multivisit; }
 
 void Node::FinalizeScoreUpdate(float v, float d, float m, int multivisit) {
+  // Update value EMAs before incrementing n_.
+  if (n_ == 0) {
+    ema_v_fast_ = v;
+    ema_v_slow_ = v;
+  } else {
+    for (int i = 0; i < multivisit; ++i) {
+      ema_v_fast_ = 0.7f * ema_v_fast_ + 0.3f * v;
+      ema_v_slow_ = 0.9f * ema_v_slow_ + 0.1f * v;
+    }
+  }
+
   // Recompute Q.
   wl_ += multivisit * (v - wl_) / (n_ + multivisit);
   d_ += multivisit * (d - d_) / (n_ + multivisit);
@@ -380,6 +393,8 @@ void Node::RevertTerminalVisits(float v, float d, float m, int multivisit) {
     wl_ = 0.0;
     d_ = 1.0;
     m_ = 0.0;
+    ema_v_fast_ = 0.0f;
+    ema_v_slow_ = 0.0f;
     n_ = 0;
   } else {
     // Recompute Q and M.
