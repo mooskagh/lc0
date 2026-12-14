@@ -30,6 +30,7 @@
 #include <array>
 #include <condition_variable>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <shared_mutex>
 #include <thread>
@@ -41,6 +42,7 @@
 #include "search/classic/params.h"
 #include "search/classic/stoppers/timemgr.h"
 #include "syzygy/syzygy.h"
+#include "trainingdata/visitdata.h"
 #include "utils/logging.h"
 #include "utils/mutex.h"
 
@@ -93,6 +95,15 @@ class Search {
   // If called after GetBestMove, another call to GetBestMove will have results
   // from temperature having been applied again.
   void ResetBestMove();
+
+  std::pair<float, float> GetRootInitVD() const {
+    SharedMutex::SharedLock lock(nodes_mutex_);
+    return {root_init_v_, root_init_d_};
+  }
+  std::vector<VisitEntry> GetRootVisits() const {
+    SharedMutex::SharedLock lock(nodes_mutex_);
+    return root_visits_;
+  }
 
  private:
   // Computes the best move, maybe with temperature (according to the settings).
@@ -197,6 +208,12 @@ class Search {
 
   std::vector<std::pair<Node*, int>> shared_collisions_
       GUARDED_BY(nodes_mutex_);
+
+  float root_init_v_ GUARDED_BY(nodes_mutex_) =
+      std::numeric_limits<float>::quiet_NaN();
+  float root_init_d_ GUARDED_BY(nodes_mutex_) =
+      std::numeric_limits<float>::quiet_NaN();
+  std::vector<VisitEntry> root_visits_ GUARDED_BY(nodes_mutex_);
 
   std::unique_ptr<UciResponder> uci_responder_;
   ContemptMode contempt_mode_;

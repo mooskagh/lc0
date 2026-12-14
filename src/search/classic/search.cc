@@ -2235,6 +2235,16 @@ void SearchWorker::DoBackupUpdateSingleNode(
       m = n->GetM();
     }
     n->FinalizeScoreUpdate(v, d, m, node_to_process.multivisit);
+    if (n == search_->root_node_ && node == search_->root_node_) {
+      search_->root_init_v_ = -v;
+      search_->root_init_d_ = d;
+    }
+    if (p == search_->root_node_) {
+      VisitEntry entry{static_cast<uint8_t>(n->Index()), v, d};
+      for (int k = 0; k < node_to_process.multivisit; ++k) {
+        search_->root_visits_.push_back(entry);
+      }
+    }
     if (n_to_fix > 0 && !n->IsTerminal()) {
       n->AdjustForTerminal(v_delta, d_delta, m_delta, n_to_fix);
     }

@@ -31,6 +31,7 @@
 #include "search/classic/node.h"
 #include "trainingdata/writer.h"
 #include "trainingdata/trainingdata_v6.h"
+#include "trainingdata/visitdata.h"
 
 namespace lczero {
 
@@ -47,7 +48,9 @@ class V6TrainingDataArray {
            classic::Eval best_eval, classic::Eval played_eval,
            bool best_is_proven, Move best_move, Move played_move,
            std::span<Move> legal_moves,
-           const std::optional<EvalResult>& nneval, float policy_softmax_temp);
+           const std::optional<EvalResult>& nneval, float policy_softmax_temp,
+           std::pair<float, float> root_init_vd,
+           std::vector<VisitEntry> root_visits);
 
   // Writes training data to a file.
   void Write(TrainingDataWriter* writer, GameResult result,
@@ -55,6 +58,7 @@ class V6TrainingDataArray {
 
  private:
   std::vector<V6TrainingData> training_data_;
+  std::vector<VisitMoveData> visit_data_;
   FillEmptyHistory fill_empty_history_[2];
   pblczero::NetworkFormat::InputFormat input_format_;
 };

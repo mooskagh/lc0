@@ -261,7 +261,8 @@ void SelfPlayGame::Play(int white_threads, int black_threads, bool training,
                          tree_[idx]->GetPositionHistory(), best_eval,
                          played_eval, best_is_proof, best_move, move,
                          legal_moves, nneval,
-                         search_->GetParams().GetPolicySoftmaxTemp());
+                         search_->GetParams().GetPolicySoftmaxTemp(),
+                         search_->GetRootInitVD(), search_->GetRootVisits());
     }
 
     if (enable_resign && move_number >= options_[idx].uci_options->Get<int>(

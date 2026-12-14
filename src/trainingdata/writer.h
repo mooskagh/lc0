@@ -33,6 +33,7 @@
 namespace lczero {
 
 struct V6TrainingData;
+struct VisitMoveData;
 
 class TrainingDataWriter {
  public:
@@ -42,11 +43,14 @@ class TrainingDataWriter {
   TrainingDataWriter(std::string filename);
 
   ~TrainingDataWriter() {
-    if (fout_) Finalize();
+    if (fout_ || visit_fout_) Finalize();
   }
 
   // Writes a chunk.
   void WriteChunk(const V6TrainingData& data);
+
+  // Writes visit data for a move to the companion file (if open).
+  void WriteVisitMove(const VisitMoveData& data);
 
   // Flushes file and closes it.
   void Finalize();
@@ -57,6 +61,8 @@ class TrainingDataWriter {
  private:
   std::string filename_;
   gzFile fout_;
+  std::string visit_filename_;
+  gzFile visit_fout_ = nullptr;
 };
 
 }  // namespace lczero
