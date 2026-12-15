@@ -48,12 +48,12 @@ namespace lczero {
 namespace classic {
 
 namespace {
-namespace neural_puct_res_impl = lczero::neural_puct_res::res_a_tiny_mlp_16;
+namespace neural_puct_res_impl = lczero::neural_puct_res::res_zm_r2_base;
 
-// Add bounded signed NN residual delta_q directly to current_util[idx] on
-// visited children when node->GetN() >= kMinRootN inside master's exact
-// PickNodesToExtendTask. Zero heap allocs, zero extra Node state, bit-exact
-// master when kResScale == 0.0f.
+// Add zero-mean-centered bounded signed NN residual delta_q directly to
+// current_util[idx] on visited children when node->GetN() >= kMinRootN inside
+// master's exact PickNodesToExtendTask. Zero FPU shift, zero heap allocs,
+// zero extra Node state, bit-exact master when kResScale == 0.0f.
 inline void ApplyResidualPuctToVisitedUtil(Node* node, float draw_score,
                                            float visited_pol,
                                            const float* current_pol,
@@ -90,7 +90,7 @@ inline void ApplyResidualPuctToVisitedUtil(Node* node, float draw_score,
       second_q = q;
     }
   }
-  if (num_visited == 0) return;
+  if (num_visited < 2) return;
 
   const float root_n_f = static_cast<float>(node->GetChildrenVisits());
   const float root_q = -node->GetQ(-draw_score);
@@ -121,6 +121,8 @@ inline void ApplyResidualPuctToVisitedUtil(Node* node, float draw_score,
   if (num_edges < 2) unc_q2 = unc_q1;
   const float unc_leader_gap = std::clamp(unc_q1 - unc_q2, 0.0f, 2.0f);
 
+  std::array<float, 256> dq;
+  float dq_sum = 0.0f;
   float f[neural_puct_res_impl::kNumFeatures];
   for (int i = 0; i < num_visited; ++i) {
     const float en_f = static_cast<float>(vis_n[i]);
@@ -157,8 +159,12 @@ inline void ApplyResidualPuctToVisitedUtil(Node* node, float draw_score,
     f[k++] = std::clamp(q_eff - unc_q1, -2.0f, 2.0f);
     f[k++] = unc_leader_gap;
     f[k++] = (q_eff >= unc_q1 - 1e-7f) ? 1.0f : 0.0f;
-    current_util[vis_idx[i]] +=
-        kResScale * neural_puct_res_impl::PredictDeltaQSingleEdge(f);
+    dq[i] = neural_puct_res_impl::PredictDeltaQSingleEdge(f);
+    dq_sum += dq[i];
+  }
+  const float mean_dq = dq_sum / static_cast<float>(num_visited);
+  for (int i = 0; i < num_visited; ++i) {
+    current_util[vis_idx[i]] += kResScale * (dq[i] - mean_dq);
   }
 }
 
