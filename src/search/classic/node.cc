@@ -354,6 +354,9 @@ bool Node::TryStartScoreUpdate() {
 void Node::CancelScoreUpdate(int multivisit) { n_in_flight_ -= multivisit; }
 
 void Node::FinalizeScoreUpdate(float v, float d, float m, int multivisit) {
+  // Update sum of squared values for std_v.
+  sum_v2_ += static_cast<float>(multivisit) * v * v;
+
   // Recompute Q.
   wl_ += multivisit * (v - wl_) / (n_ + multivisit);
   d_ += multivisit * (d - d_) / (n_ + multivisit);
@@ -380,12 +383,14 @@ void Node::RevertTerminalVisits(float v, float d, float m, int multivisit) {
     wl_ = 0.0;
     d_ = 1.0;
     m_ = 0.0;
+    sum_v2_ = 0.0f;
     n_ = 0;
   } else {
     // Recompute Q and M.
     wl_ -= multivisit * (v - wl_) / n_new;
     d_ -= multivisit * (d - d_) / n_new;
     m_ -= multivisit * (m - m_) / n_new;
+    sum_v2_ = std::max(0.0f, sum_v2_ - static_cast<float>(multivisit) * v * v);
     // Decrement N.
     n_ -= multivisit;
   }
