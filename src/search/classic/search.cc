@@ -37,6 +37,7 @@
 #include <thread>
 
 #include "neural/encoder.h"
+#include "search/classic/neural_puct_unc_variant.h"
 #include "search/classic/node.h"
 #include "utils/fastmath.h"
 #include "utils/random.h"
@@ -47,6 +48,8 @@ namespace lczero {
 namespace classic {
 
 namespace {
+namespace neural_puct_unc_impl = lczero::neural_puct_unc::unc_c_tiny_mlp_16_std;
+
 // Maximum delay between outputting "uci info" when nothing interesting happens.
 const int kUciInfoMinimumFrequencyMs = 5000;
 
@@ -1582,17 +1585,8 @@ void SearchWorker::PickNodesToExtendTask(
     receiver->reserve(receiver->size() + 30);
   }
 
-  // These 2 are 'filled pre-emptively'.
-  std::array<float, 256> current_pol;
-  std::array<float, 256> current_util;
-
-  // These 3 are 'filled on demand'.
-  std::array<float, 256> current_score;
-  std::array<int, 256> current_nstarted;
   auto& cur_iters = workspace->cur_iters;
 
-  Node::Iterator best_edge;
-  Node::Iterator second_best_edge;
   // Fetch the current best root node visits for possible smart pruning.
   const int64_t best_node_n = search_->current_best_edge_.GetN();
 
@@ -1603,9 +1597,8 @@ void SearchWorker::PickNodesToExtendTask(
   const float even_draw_score = search_->GetDrawScore(false);
   const float odd_draw_score = search_->GetDrawScore(true);
   const auto& root_move_filter = search_->root_move_filter_;
-  auto m_evaluator = moves_left_support_ ? MEvaluator(params_) : MEvaluator();
 
-  int max_limit = std::numeric_limits<int>::max();
+  int max_limit = 0;
 
   current_path.push_back(-1);
   while (current_path.size() > 0) {
@@ -1663,140 +1656,152 @@ void SearchWorker::PickNodesToExtendTask(
       }
       vtp_last_filled.push_back(-1);
 
-      // Cache all constant UCT parameters.
-      // When we're near the leaves we can copy less of the policy, since there
-      // is no way iteration will ever reach it.
-      // TODO: This is a very conservative formula. It assumes every visit we're
-      // aiming to add is going to trigger a new child, and that any visits
-      // we've already had have also done so and then a couple extra since we go
-      // to 2 unvisited to get second best in worst case.
-      // Unclear we can do better without having already walked the children.
-      // Which we are putting off until after policy is copied so we can create
-      // visited policy without having to cache it in the node (allowing the
-      // node to stay at 64 bytes).
-      int max_needed = node->GetNumEdges();
-      if (!is_root_node || root_move_filter.empty()) {
-        max_needed = std::min(max_needed, node->GetNStarted() + cur_limit + 2);
+      const int num_edges = node->GetNumEdges();
+      if (num_edges == 0) {
+        node = node->GetParent();
+        current_path.pop_back();
+        vtp_buffer.push_back(std::move(visits_to_perform.back()));
+        visits_to_perform.pop_back();
+        vtp_last_filled.pop_back();
+        continue;
       }
-      node->CopyPolicy(max_needed, current_pol.data());
-      for (int i = 0; i < max_needed; i++) {
-        current_util[i] = std::numeric_limits<float>::lowest();
-      }
+
       // Root depth is 1 here, while for GetDrawScore() it's 0-based, that's why
       // the weirdness.
       const float draw_score = ((current_path.size() + base_depth) % 2 == 0)
                                    ? odd_draw_score
                                    : even_draw_score;
-      m_evaluator.SetParent(node);
-      float visited_pol = 0.0f;
-      for (Node* child : node->VisitedNodes()) {
-        int index = child->Index();
-        visited_pol += current_pol[index];
-        float q = child->GetQ(draw_score);
-        current_util[index] = q + m_evaluator.GetMUtility(child, q);
-      }
-      const float fpu =
-          GetFpu(params_, node, is_root_node, draw_score, visited_pol);
-      for (int i = 0; i < max_needed; i++) {
-        if (current_util[i] == std::numeric_limits<float>::lowest()) {
-          current_util[i] = fpu + m_evaluator.GetDefaultMUtility();
-        }
-      }
+      const float root_q = -node->GetQ(-draw_score);
+      const float root_d = node->GetD();
 
-      const float cpuct = ComputeCpuct(params_, node->GetN(), is_root_node);
-      const float puct_mult =
-          cpuct * std::sqrt(std::max(node->GetChildrenVisits(), 1u));
-      int cache_filled_idx = -1;
-      while (cur_limit > 0) {
-        // Perform UCT for current node.
-        float best = std::numeric_limits<float>::lowest();
-        int best_idx = -1;
-        float best_without_u = std::numeric_limits<float>::lowest();
-        float second_best = std::numeric_limits<float>::lowest();
-        bool can_exit = false;
-        best_edge.Reset();
-        for (int idx = 0; idx < max_needed; ++idx) {
-          if (idx > cache_filled_idx) {
-            if (idx == 0) {
-              cur_iters[idx] = node->Edges();
-            } else {
-              cur_iters[idx] = cur_iters[idx - 1];
-              ++cur_iters[idx];
-            }
-            current_nstarted[idx] = cur_iters[idx].GetNStarted();
-          }
-          int nstarted = current_nstarted[idx];
-          const float util = current_util[idx];
-          if (idx > cache_filled_idx) {
-            current_score[idx] =
-                current_pol[idx] * puct_mult / (1 + nstarted) + util;
-            cache_filled_idx++;
-          }
-          if (is_root_node) {
-            // If there's no chance to catch up to the current best node with
-            // remaining playouts, don't consider it.
-            // best_move_node_ could have changed since best_node_n was
-            // retrieved. To ensure we have at least one node to expand, always
-            // include current best node.
-            if (cur_iters[idx] != search_->current_best_edge_ &&
-                latest_time_manager_hints_.GetEstimatedRemainingPlayouts() <
-                    best_node_n - cur_iters[idx].GetN()) {
-              continue;
-            }
-            // If root move filter exists, make sure move is in the list.
-            if (!root_move_filter.empty() &&
-                std::find(root_move_filter.begin(), root_move_filter.end(),
-                          cur_iters[idx].GetMove()) == root_move_filter.end()) {
-              continue;
-            }
-          }
+      std::array<neural_puct_unc_impl::EdgeInput, 256> edge_inputs;
+      std::array<float, 256> priors;
+      std::array<int32_t, 256> edge_n;
+      std::array<float, 256> q_eff;
+      std::array<float, 256> u_hat;
+      std::array<int32_t, 256> apportioned;
 
-          float score = current_score[idx];
-          if (score > best) {
-            second_best = best;
-            second_best_edge = best_edge;
-            best = score;
-            best_idx = idx;
-            best_without_u = util;
-            best_edge = cur_iters[idx];
-          } else if (score > second_best) {
-            second_best = score;
-            second_best_edge = cur_iters[idx];
-          }
-          if (can_exit) break;
-          if (nstarted == 0) {
-            // One more loop will get 2 unvisited nodes, which is sufficient to
-            // ensure second best is correct. This relies upon the fact that
-            // edges are sorted in policy decreasing order.
-            can_exit = true;
-          }
-        }
-        int new_visits = 0;
-        if (second_best_edge) {
-          int estimated_visits_to_change_best = std::numeric_limits<int>::max();
-          if (best_without_u < second_best) {
-            const auto n1 = current_nstarted[best_idx] + 1;
-            estimated_visits_to_change_best = static_cast<int>(
-                std::max(1.0f, std::min(current_pol[best_idx] * puct_mult /
-                                                (second_best - best_without_u) -
-                                            n1 + 1,
-                                        1e9f)));
-          }
-          second_best_edge.Reset();
-          max_limit = std::min(max_limit, estimated_visits_to_change_best);
-          new_visits = std::min(cur_limit, estimated_visits_to_change_best);
+      float visited_p_real = 0.0f;
+      int32_t total_n = 0;
+      for (int idx = 0; idx < num_edges; ++idx) {
+        if (idx == 0) {
+          cur_iters[idx] = node->Edges();
         } else {
-          // No second best - only one edge, so everything goes in here.
-          new_visits = cur_limit;
+          cur_iters[idx] = cur_iters[idx - 1];
+          ++cur_iters[idx];
         }
-        if (best_idx >= vtp_last_filled.back()) {
-          auto* vtp_array = visits_to_perform.back().get()->data();
-          std::fill(vtp_array + (vtp_last_filled.back() + 1),
-                    vtp_array + best_idx + 1, 0);
+        const float prior = cur_iters[idx].GetP();
+        Node* child = cur_iters[idx].node();
+        const int32_t n_done = child ? static_cast<int32_t>(child->GetN()) : 0;
+        const int32_t n_started =
+            child ? static_cast<int32_t>(child->GetNStarted()) : 0;
+        edge_inputs[idx] = {};
+        edge_inputs[idx].prior = prior;
+        edge_inputs[idx].n = n_started;
+        priors[idx] = prior;
+        edge_n[idx] = n_started;
+        if (n_done > 0) {
+          visited_p_real += prior;
+          edge_inputs[idx].q = child->GetQ(draw_score);
+          edge_inputs[idx].d = child->GetD();
+          edge_inputs[idx].ema_v_fast = child->GetEmaVFast();
+          edge_inputs[idx].ema_v_slow = child->GetEmaVSlow();
         }
-        (*visits_to_perform.back())[best_idx] += new_visits;
-        cur_limit -= new_visits;
-        Node* child_node = best_edge.GetOrSpawnNode(/* parent */ node);
+        total_n += n_started;
+      }
+
+      const float fpu_in_flight =
+          root_q -
+          0.330000013f * std::sqrt(std::clamp(visited_p_real, 0.0f, 1.0f));
+      for (int idx = 0; idx < num_edges; ++idx) {
+        Node* child = cur_iters[idx].node();
+        if (child && child->GetN() == 0 && edge_inputs[idx].n > 0) {
+          edge_inputs[idx].q = fpu_in_flight;
+          edge_inputs[idx].d = root_d;
+          edge_inputs[idx].ema_v_fast = fpu_in_flight;
+          edge_inputs[idx].ema_v_slow = fpu_in_flight;
+        }
+      }
+
+      neural_puct_unc_impl::NodeInput node_input{};
+      node_input.root_n = total_n;
+      node_input.root_q = root_q;
+      node_input.root_d = root_d;
+
+      neural_puct_unc_impl::ComputeFpuQ(node_input, edge_inputs.data(),
+                                        num_edges, q_eff.data());
+      neural_puct_unc_impl::PredictUncertainty(node_input, edge_inputs.data(),
+                                               num_edges, u_hat.data());
+      if (neural_puct_unc_impl::kDefaultUVisitedOnly) {
+        for (int idx = 0; idx < num_edges; ++idx) {
+          Node* child = cur_iters[idx].node();
+          if (!child || child->GetN() == 0) {
+            u_hat[idx] = 0.0f;
+          }
+        }
+      }
+
+      const float c_eff = neural_puct_unc_impl::ComputeCEff(
+          neural_puct_unc_impl::kDefaultC, node_input.root_n,
+          neural_puct_unc_impl::kDefaultUseLogN, /*d_pv=*/0.0f,
+          /*tau_pv=*/0.0f);
+
+      std::array<int, 256> active_indices;
+      std::array<float, 256> active_q_eff;
+      std::array<float, 256> active_u_hat;
+      std::array<float, 256> active_priors;
+      std::array<int32_t, 256> active_edge_n;
+      int active_count = 0;
+      if (is_root_node) {
+        for (int idx = 0; idx < num_edges; ++idx) {
+          if (cur_iters[idx] != search_->current_best_edge_ &&
+              latest_time_manager_hints_.GetEstimatedRemainingPlayouts() <
+                  best_node_n - cur_iters[idx].GetN()) {
+            continue;
+          }
+          if (!root_move_filter.empty() &&
+              std::find(root_move_filter.begin(), root_move_filter.end(),
+                        cur_iters[idx].GetMove()) == root_move_filter.end()) {
+            continue;
+          }
+          active_indices[active_count] = idx;
+          active_q_eff[active_count] = q_eff[idx];
+          active_u_hat[active_count] = u_hat[idx];
+          active_priors[active_count] = priors[idx];
+          active_edge_n[active_count] = edge_n[idx];
+          ++active_count;
+        }
+      }
+
+      auto* vtp_array = visits_to_perform.back().get()->data();
+      std::fill(vtp_array, vtp_array + num_edges, 0);
+
+      if (is_root_node && active_count > 0 && active_count < num_edges) {
+        std::array<int32_t, 256> active_apportioned;
+        neural_puct_unc_impl::AllocateBatchJumpAheadWithPrior(
+            active_q_eff.data(), active_u_hat.data(), active_priors.data(),
+            active_edge_n.data(), active_count, node_input.root_n, cur_limit,
+            c_eff, neural_puct_unc_impl::kDefaultCPuct,
+            neural_puct_unc_impl::kDefaultUVisitedOnly,
+            neural_puct_unc_impl::kDefaultAlpha, active_apportioned.data());
+        std::fill(apportioned.begin(), apportioned.begin() + num_edges, 0);
+        for (int i = 0; i < active_count; ++i) {
+          apportioned[active_indices[i]] = active_apportioned[i];
+        }
+      } else {
+        neural_puct_unc_impl::AllocateBatchJumpAheadWithPrior(
+            q_eff.data(), u_hat.data(), priors.data(), edge_n.data(), num_edges,
+            node_input.root_n, cur_limit, c_eff,
+            neural_puct_unc_impl::kDefaultCPuct,
+            neural_puct_unc_impl::kDefaultUVisitedOnly,
+            neural_puct_unc_impl::kDefaultAlpha, apportioned.data());
+      }
+
+      for (int idx = 0; idx < num_edges; ++idx) {
+        int new_visits = apportioned[idx];
+        if (new_visits <= 0) continue;
+        vtp_array[idx] = new_visits;
+        Node* child_node = cur_iters[idx].GetOrSpawnNode(/* parent */ node);
 
         // Probably best place to check for two-fold draws consistently.
         // Depth starts with 1 at root, so real depth is depth - 1.
@@ -1805,33 +1810,27 @@ void SearchWorker::PickNodesToExtendTask(
 
         bool decremented = false;
         if (child_node->TryStartScoreUpdate()) {
-          current_nstarted[best_idx]++;
           new_visits -= 1;
           decremented = true;
           if (child_node->GetN() > 0 && !child_node->IsTerminal()) {
             child_node->IncrementNInFlight(new_visits);
-            current_nstarted[best_idx] += new_visits;
           }
-          current_score[best_idx] = current_pol[best_idx] * puct_mult /
-                                        (1 + current_nstarted[best_idx]) +
-                                    current_util[best_idx];
         }
-        if ((decremented &&
-             (child_node->GetN() == 0 || child_node->IsTerminal()))) {
+        if (decremented &&
+            (child_node->GetN() == 0 || child_node->IsTerminal())) {
           // Reduce 1 for the visits_to_perform to ensure the collision created
           // doesn't include this visit.
-          (*visits_to_perform.back())[best_idx] -= 1;
+          vtp_array[idx] -= 1;
           receiver->push_back(NodeToProcess::Visit(
               child_node,
               static_cast<uint16_t>(current_path.size() + 1 + base_depth)));
           completed_visits++;
           receiver->back().moves_to_visit.reserve(moves_to_path.size() + 1);
           receiver->back().moves_to_visit = moves_to_path;
-          receiver->back().moves_to_visit.push_back(best_edge.GetMove());
+          receiver->back().moves_to_visit.push_back(cur_iters[idx].GetMove());
         }
-        if (best_idx > vtp_last_filled.back() &&
-            (*visits_to_perform.back())[best_idx] > 0) {
-          vtp_last_filled.back() = best_idx;
+        if (vtp_array[idx] > 0) {
+          vtp_last_filled.back() = idx;
         }
       }
       is_root_node = false;
