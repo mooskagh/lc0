@@ -50,7 +50,7 @@ namespace lczero {
 namespace dag_classic {
 
 namespace {
-namespace neural_puct_res_impl = lczero::neural_puct_res::res_zm_r2_base;
+namespace neural_puct_res_impl = lczero::neural_puct_res::res_zm_v2_base;
 
 // Add zero-mean-centered bounded signed NN residual delta_q directly to
 // current_util[idx] on visited children when node->GetN() >= kMinRootN inside
