@@ -358,9 +358,15 @@ std::unique_ptr<classic::ChainedSearchStopper>
 SelfPlayLimits::MakeSearchStopper() const {
   auto result = std::make_unique<classic::ChainedSearchStopper>();
 
-  // always set VisitsStopper to avoid exceeding the limit 4000000000, the
-  // default value when visits = 0
-  result->AddStopper(std::make_unique<classic::VisitsStopper>(visits, false));
+  // Hardcoded random power-of-two visits in [2^10, 2^17] with P(N) ~ 1/N.
+  int r = Random::Get().GetInt(1, 255);
+  int64_t sampled_visits = 1024;
+  for (int weight = 128; r > weight; weight >>= 1) {
+    r -= weight;
+    sampled_visits <<= 1;
+  }
+  result->AddStopper(
+      std::make_unique<classic::VisitsStopper>(sampled_visits, false));
   if (playouts >= 0) {
     result->AddStopper(
         std::make_unique<classic::PlayoutsStopper>(playouts, false));
