@@ -50,6 +50,75 @@ namespace classic {
 namespace {
 namespace neural_puct_unc_impl = lczero::neural_puct_unc::unc_a_tiny_mlp_16;
 
+// Zero-allocation equivalent of AllocateBatchJumpAheadWithPrior for num_edges <= 256.
+inline void AllocateBatchJumpAheadNoAlloc(
+    const float* q_eff, const float* u_hat, const float* prior,
+    const int32_t* edge_n, int num_edges, int32_t root_n, int budget,
+    float c_eff, float c_puct, bool u_visited_only, float alpha,
+    int32_t* out_visits) {
+  for (int i = 0; i < num_edges; ++i) out_visits[i] = 0;
+  if (num_edges <= 0 || budget <= 0) return;
+  if (num_edges == 1) {
+    out_visits[0] = budget;
+    return;
+  }
+
+  std::array<double, 256> k_val;
+  neural_puct_unc_impl::ComputeKEff(u_hat, prior, edge_n, num_edges, root_n,
+                                    c_eff, c_puct, u_visited_only,
+                                    k_val.data());
+
+  std::array<double, 256> scores;
+  const double alpha_d = static_cast<double>(alpha);
+  const double inv_alpha = 1.0 / alpha_d;
+  const bool is_one = std::fabs(alpha_d - 1.0) < 1e-9;
+  const bool is_half = std::fabs(alpha_d - 0.5) < 1e-9;
+
+  for (int i = 0; i < num_edges; ++i) {
+    scores[i] = static_cast<double>(q_eff[i]) + k_val[i];
+  }
+
+  int32_t b_rem = budget;
+  while (b_rem > 0) {
+    int a1 = 0;
+    double s1 = scores[0];
+    double s2 = -std::numeric_limits<double>::infinity();
+    for (int i = 1; i < num_edges; ++i) {
+      if (scores[i] > s1) {
+        s2 = s1;
+        s1 = scores[i];
+        a1 = i;
+      } else if (scores[i] > s2) {
+        s2 = scores[i];
+      }
+    }
+
+    const double q1 = static_cast<double>(q_eff[a1]);
+    const double k1 = k_val[a1];
+    if (s2 <= q1 || k1 <= 0.0) {
+      out_visits[a1] += b_rem;
+      break;
+    }
+
+    const double n1_p1 = static_cast<double>(edge_n[a1]) + 1.0;
+    const double ratio = k1 / (s2 - q1);
+    const double x = is_one    ? (n1_p1 * (ratio - 1.0))
+                     : is_half ? (n1_p1 * (ratio * ratio - 1.0))
+                               : (n1_p1 * (std::pow(ratio, inv_alpha) - 1.0));
+    const int32_t need =
+        static_cast<int32_t>(std::floor(x)) + 1 - out_visits[a1];
+    const int32_t delta = std::min(b_rem, std::max<int32_t>(1, need));
+    out_visits[a1] += delta;
+    b_rem -= delta;
+
+    const double decay = n1_p1 / (n1_p1 + static_cast<double>(out_visits[a1]));
+    scores[a1] =
+        q1 + k1 * (is_one ? decay
+                          : (is_half ? std::sqrt(decay)
+                                     : std::pow(decay, alpha_d)));
+  }
+}
+
 // Maximum delay between outputting "uci info" when nothing interesting happens.
 const int kUciInfoMinimumFrequencyMs = 5000;
 
@@ -1684,7 +1753,6 @@ void SearchWorker::PickNodesToExtendTask(
 
       float visited_p_real = 0.0f;
       int visited_count = 0;
-      int32_t total_n = 0;
       for (int idx = 0; idx < num_edges; ++idx) {
         if (idx == 0) {
           cur_iters[idx] = node->Edges();
@@ -1708,32 +1776,39 @@ void SearchWorker::PickNodesToExtendTask(
           edge_inputs[idx].q = child->GetQ(draw_score);
           edge_inputs[idx].d = child->GetD();
         }
-        total_n += n_started;
       }
 
-      const float fpu_in_flight =
-          root_q -
-          0.330000013f * std::sqrt(std::clamp(visited_p_real, 0.0f, 1.0f));
+      const float fpu_real =
+          GetFpu(params_, node, is_root_node, draw_score, visited_p_real);
+      m_evaluator.SetParent(node);
+      const float default_m_util = m_evaluator.GetDefaultMUtility();
       for (int idx = 0; idx < num_edges; ++idx) {
         Node* child = cur_iters[idx].node();
-        if (child && child->GetN() == 0 && edge_inputs[idx].n > 0) {
-          edge_inputs[idx].q = fpu_in_flight;
-          edge_inputs[idx].d = root_d;
+        if (child && child->GetN() > 0) {
+          q_eff[idx] = edge_inputs[idx].q +
+                       m_evaluator.GetMUtility(child, edge_inputs[idx].q);
+        } else {
+          q_eff[idx] = fpu_real + default_m_util;
+          if (edge_inputs[idx].n > 0) {
+            edge_inputs[idx].q = fpu_real;
+            edge_inputs[idx].d = root_d;
+          }
         }
       }
 
       neural_puct_unc_impl::NodeInput node_input{};
-      node_input.root_n = total_n;
+      node_input.root_n = static_cast<int32_t>(node->GetChildrenVisits());
       node_input.root_q = root_q;
       node_input.root_d = root_d;
 
-      neural_puct_unc_impl::ComputeFpuQ(node_input, edge_inputs.data(),
-                                        num_edges, q_eff.data());
       if (neural_puct_unc_impl::kDefaultUVisitedOnly && visited_count == 0) {
         std::fill(u_hat.begin(), u_hat.begin() + num_edges, 0.0f);
       } else {
-        neural_puct_unc_impl::PredictUncertainty(node_input, edge_inputs.data(),
-                                                 num_edges, u_hat.data());
+        std::array<float, 256 * neural_puct_unc_impl::kNumFeatures> feats;
+        neural_puct_unc_impl::ExtractFeatures(node_input, edge_inputs.data(),
+                                              num_edges, feats.data());
+        neural_puct_unc_impl::PredictUncertaintyFromFeatures(
+            feats.data(), edge_n.data(), num_edges, u_hat.data());
         if (neural_puct_unc_impl::kDefaultUVisitedOnly) {
           for (int idx = 0; idx < num_edges; ++idx) {
             Node* child = cur_iters[idx].node();
@@ -1741,16 +1816,6 @@ void SearchWorker::PickNodesToExtendTask(
               u_hat[idx] = 0.0f;
             }
           }
-        }
-      }
-
-      m_evaluator.SetParent(node);
-      for (int idx = 0; idx < num_edges; ++idx) {
-        Node* child = cur_iters[idx].node();
-        if (child && child->GetN() > 0) {
-          q_eff[idx] += m_evaluator.GetMUtility(child, q_eff[idx]);
-        } else {
-          q_eff[idx] += m_evaluator.GetDefaultMUtility();
         }
       }
 
@@ -1792,7 +1857,7 @@ void SearchWorker::PickNodesToExtendTask(
 
       if (is_root_node && active_count > 0 && active_count < num_edges) {
         std::array<int32_t, 256> active_apportioned;
-        neural_puct_unc_impl::AllocateBatchJumpAheadWithPrior(
+        AllocateBatchJumpAheadNoAlloc(
             active_q_eff.data(), active_u_hat.data(), active_priors.data(),
             active_edge_n.data(), active_count, node_input.root_n, cur_limit,
             c_eff, cpuct, neural_puct_unc_impl::kDefaultUVisitedOnly,
@@ -1802,7 +1867,7 @@ void SearchWorker::PickNodesToExtendTask(
           apportioned[active_indices[i]] = active_apportioned[i];
         }
       } else {
-        neural_puct_unc_impl::AllocateBatchJumpAheadWithPrior(
+        AllocateBatchJumpAheadNoAlloc(
             q_eff.data(), u_hat.data(), priors.data(), edge_n.data(), num_edges,
             node_input.root_n, cur_limit, c_eff, cpuct,
             neural_puct_unc_impl::kDefaultUVisitedOnly,
