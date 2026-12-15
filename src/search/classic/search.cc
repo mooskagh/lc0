@@ -37,6 +37,7 @@
 #include <thread>
 
 #include "neural/encoder.h"
+#include "search/classic/neural_puct_res_variant.h"
 #include "search/classic/node.h"
 #include "utils/fastmath.h"
 #include "utils/random.h"
@@ -47,6 +48,134 @@ namespace lczero {
 namespace classic {
 
 namespace {
+namespace neural_puct_res_impl = lczero::neural_puct_res::res_zm_r2_std;
+
+// Add zero-mean-centered bounded signed NN residual delta_q (with std_v
+// features) directly to current_util[idx] on visited children when
+// node->GetN() >= kMinRootN inside master's exact PickNodesToExtendTask.
+// Zero FPU shift, zero heap allocs, bit-exact master when kResScale == 0.0f.
+inline void ApplyResidualPuctStdToVisitedUtil(Node* node, float draw_score,
+                                              float visited_pol,
+                                              const float* current_pol,
+                                              float* current_util) {
+  constexpr float kResScale = 0.25f;
+  if (kResScale == 0.0f ||
+      static_cast<int32_t>(node->GetN()) < neural_puct_res_impl::kMinRootN) {
+    return;
+  }
+
+  const int num_edges = node->GetNumEdges();
+  std::array<int, 256> vis_idx;
+  std::array<float, 256> vis_p;
+  std::array<int32_t, 256> vis_n;
+  std::array<float, 256> vis_q;
+  std::array<float, 256> vis_d;
+  std::array<float, 256> vis_std;
+
+  int num_visited = 0;
+  float max_q = -2.0f;
+  float second_q = -2.0f;
+  for (Node* child : node->VisitedNodes()) {
+    const int idx = child->Index();
+    const float q = child->GetQ(draw_score);
+    vis_idx[num_visited] = idx;
+    vis_p[num_visited] = current_pol[idx];
+    vis_n[num_visited] = static_cast<int32_t>(child->GetN());
+    vis_q[num_visited] = q;
+    vis_d[num_visited] = child->GetD();
+    vis_std[num_visited] = child->GetStdV();
+    ++num_visited;
+    if (q > max_q) {
+      second_q = max_q;
+      max_q = q;
+    } else if (q > second_q) {
+      second_q = q;
+    }
+  }
+  if (num_visited < 2) return;
+
+  const float root_n_f = static_cast<float>(node->GetChildrenVisits());
+  const float root_q = -node->GetQ(-draw_score);
+  const float root_d = node->GetD();
+  const float vp_clamped = std::clamp(visited_pol, 0.0f, 1.0f);
+  const float fpu_val = root_q - 0.330000013f * std::sqrt(vp_clamped);
+  const float eff_max_q = max_q;
+  const float eff_second_q = second_q;
+  const float top2_gap = std::clamp(eff_max_q - eff_second_q, 0.0f, 2.0f);
+  const float log_rn = std::log1p(root_n_f) / 8.0f;
+  const float sqrt_rn = std::sqrt(root_n_f);
+  const float sqrt_rn_norm = sqrt_rn / (1.0f + sqrt_rn);
+  const float log_ne =
+      std::log1p(std::max(static_cast<float>(num_edges), 1.0f)) / 5.0f;
+  const float sqrt_rn_p1 = std::sqrt(root_n_f + 1.0f);
+
+  float unc_q1 = max_q;
+  float unc_q2 = second_q;
+  const int num_unvisited = num_edges - num_visited;
+  for (int u = 0; u < std::min(num_unvisited, 2); ++u) {
+    if (fpu_val > unc_q1) {
+      unc_q2 = unc_q1;
+      unc_q1 = fpu_val;
+    } else if (fpu_val > unc_q2) {
+      unc_q2 = fpu_val;
+    }
+  }
+  if (num_edges < 2) unc_q2 = unc_q1;
+  const float unc_leader_gap = std::clamp(unc_q1 - unc_q2, 0.0f, 2.0f);
+
+  std::array<float, 256> dq;
+  float dq_sum = 0.0f;
+  float f[neural_puct_res_impl::kNumFeatures];
+  for (int i = 0; i < num_visited; ++i) {
+    const float en_f = static_cast<float>(vis_n[i]);
+    const float q_eff = vis_q[i];
+    const float d_eff = vis_d[i];
+    const float prior = vis_p[i];
+    int k = 0;
+    f[k++] = root_q;
+    f[k++] = root_d;
+    f[k++] = log_rn;
+    f[k++] = sqrt_rn_norm;
+    f[k++] = log_ne;
+    f[k++] = vp_clamped;
+    f[k++] = top2_gap;
+    f[k++] = prior;
+    f[k++] = std::clamp(std::log(std::max(prior, 1e-6f)) / 10.0f, -2.0f, 0.0f);
+    f[k++] = 1.0f;  // visited_f
+    f[k++] = q_eff;
+    f[k++] = d_eff;
+    f[k++] = q_eff - root_q;
+    f[k++] = std::clamp(q_eff - eff_max_q, -2.0f, 2.0f);
+    f[k++] = std::log1p(en_f) / 8.0f;
+    f[k++] = en_f / (root_n_f + 1.0f);
+    f[k++] = 1.0f / std::sqrt(std::max(en_f, 1.0f));
+    f[k++] = 0.0f;  // visited ? 0.0f : prior
+    const float u = prior * sqrt_rn_p1 / (1.0f + en_f);
+    f[k++] = std::clamp(u, 0.0f, 4.0f) / 2.0f;
+    f[k++] = std::log1p(std::max(u, 0.0f)) / 4.0f;
+    const float non_draw = std::clamp(1.0f - d_eff, 0.0f, 1.0f);
+    f[k++] = 1.0f / std::sqrt(en_f + 1.0f);
+    f[k++] = std::clamp(1.0f - q_eff * q_eff, 0.0f, 1.0f);
+    f[k++] = std::clamp(non_draw * non_draw - q_eff * q_eff, 0.0f, 1.0f);
+    f[k++] = non_draw;
+    f[k++] = std::clamp(q_eff - unc_q1, -2.0f, 2.0f);
+    f[k++] = unc_leader_gap;
+    f[k++] = (q_eff >= unc_q1 - 1e-7f) ? 1.0f : 0.0f;
+    // Extra: std (3)
+    const bool has_std = vis_n[i] > 1;
+    const float std_v = has_std ? vis_std[i] : 0.0f;
+    f[k++] = std_v;
+    f[k++] = has_std ? (std_v / std::sqrt(std::max(en_f, 1.0f))) : 0.0f;
+    f[k++] = has_std ? 1.0f : 0.0f;
+    dq[i] = neural_puct_res_impl::PredictDeltaQSingleEdge(f);
+    dq_sum += dq[i];
+  }
+  const float mean_dq = dq_sum / static_cast<float>(num_visited);
+  for (int i = 0; i < num_visited; ++i) {
+    current_util[vis_idx[i]] += kResScale * (dq[i] - mean_dq);
+  }
+}
+
 // Maximum delay between outputting "uci info" when nothing interesting happens.
 const int kUciInfoMinimumFrequencyMs = 5000;
 
@@ -1693,15 +1822,11 @@ void SearchWorker::PickNodesToExtendTask(
         int index = child->Index();
         visited_pol += current_pol[index];
         float q = child->GetQ(draw_score);
-        float std_bonus = 0.0f;
-        const uint32_t child_n = child->GetN();
-        if (child_n >= 2) {
-          constexpr float kStdInvCoeff = 1.5f;
-          std_bonus = kStdInvCoeff * child->GetStdV() /
-                      std::sqrt(static_cast<float>(child_n) + 1.0f);
-        }
-        current_util[index] = q + m_evaluator.GetMUtility(child, q) + std_bonus;
+        current_util[index] = q + m_evaluator.GetMUtility(child, q);
       }
+      ApplyResidualPuctStdToVisitedUtil(node, draw_score, visited_pol,
+                                        current_pol.data(),
+                                        current_util.data());
       const float fpu =
           GetFpu(params_, node, is_root_node, draw_score, visited_pol);
       for (int i = 0; i < max_needed; i++) {
