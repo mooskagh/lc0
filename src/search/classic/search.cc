@@ -1693,7 +1693,14 @@ void SearchWorker::PickNodesToExtendTask(
         int index = child->Index();
         visited_pol += current_pol[index];
         float q = child->GetQ(draw_score);
-        current_util[index] = q + m_evaluator.GetMUtility(child, q);
+        float std_bonus = 0.0f;
+        const uint32_t child_n = child->GetN();
+        if (child_n >= 2) {
+          constexpr float kStdInvCoeff = 1.5f;
+          std_bonus = kStdInvCoeff * child->GetStdV() /
+                      std::sqrt(static_cast<float>(child_n) + 1.0f);
+        }
+        current_util[index] = q + m_evaluator.GetMUtility(child, q) + std_bonus;
       }
       const float fpu =
           GetFpu(params_, node, is_root_node, draw_score, visited_pol);
