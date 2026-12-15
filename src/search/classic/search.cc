@@ -48,7 +48,7 @@ namespace lczero {
 namespace classic {
 
 namespace {
-namespace neural_puct_res_impl = lczero::neural_puct_res::res_a_tiny_mlp_16;
+namespace neural_puct_res_impl = lczero::neural_puct_res::res_r3_b_tiny_mlp_32;
 
 // Add bounded signed NN residual delta_q directly to current_util[idx] on
 // visited children when node->GetN() >= kMinRootN inside master's exact
