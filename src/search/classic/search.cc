@@ -1597,8 +1597,9 @@ void SearchWorker::PickNodesToExtendTask(
   const float even_draw_score = search_->GetDrawScore(false);
   const float odd_draw_score = search_->GetDrawScore(true);
   const auto& root_move_filter = search_->root_move_filter_;
+  auto m_evaluator = moves_left_support_ ? MEvaluator(params_) : MEvaluator();
 
-  int max_limit = 0;
+  int max_limit = std::numeric_limits<int>::max();
 
   current_path.push_back(-1);
   while (current_path.size() > 0) {
@@ -1737,6 +1738,17 @@ void SearchWorker::PickNodesToExtendTask(
         }
       }
 
+      m_evaluator.SetParent(node);
+      for (int idx = 0; idx < num_edges; ++idx) {
+        Node* child = cur_iters[idx].node();
+        if (child && child->GetN() > 0) {
+          q_eff[idx] += m_evaluator.GetMUtility(child, q_eff[idx]);
+        } else {
+          q_eff[idx] += m_evaluator.GetDefaultMUtility();
+        }
+      }
+
+      const float cpuct = ComputeCpuct(params_, node->GetN(), is_root_node);
       const float c_eff = neural_puct_unc_impl::ComputeCEff(
           neural_puct_unc_impl::kDefaultC, node_input.root_n,
           neural_puct_unc_impl::kDefaultUseLogN, /*d_pv=*/0.0f,
@@ -1777,8 +1789,7 @@ void SearchWorker::PickNodesToExtendTask(
         neural_puct_unc_impl::AllocateBatchJumpAheadWithPrior(
             active_q_eff.data(), active_u_hat.data(), active_priors.data(),
             active_edge_n.data(), active_count, node_input.root_n, cur_limit,
-            c_eff, neural_puct_unc_impl::kDefaultCPuct,
-            neural_puct_unc_impl::kDefaultUVisitedOnly,
+            c_eff, cpuct, neural_puct_unc_impl::kDefaultUVisitedOnly,
             neural_puct_unc_impl::kDefaultAlpha, active_apportioned.data());
         std::fill(apportioned.begin(), apportioned.begin() + num_edges, 0);
         for (int i = 0; i < active_count; ++i) {
@@ -1787,10 +1798,17 @@ void SearchWorker::PickNodesToExtendTask(
       } else {
         neural_puct_unc_impl::AllocateBatchJumpAheadWithPrior(
             q_eff.data(), u_hat.data(), priors.data(), edge_n.data(), num_edges,
-            node_input.root_n, cur_limit, c_eff,
-            neural_puct_unc_impl::kDefaultCPuct,
+            node_input.root_n, cur_limit, c_eff, cpuct,
             neural_puct_unc_impl::kDefaultUVisitedOnly,
             neural_puct_unc_impl::kDefaultAlpha, apportioned.data());
+      }
+
+      int nonzero_children = 0;
+      for (int idx = 0; idx < num_edges; ++idx) {
+        if (apportioned[idx] > 0) ++nonzero_children;
+      }
+      if (nonzero_children > 1) {
+        max_limit = std::min(max_limit, cur_limit);
       }
 
       for (int idx = 0; idx < num_edges; ++idx) {
