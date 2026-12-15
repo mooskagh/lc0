@@ -1607,6 +1607,16 @@ void SearchWorker::PickNodesToExtendTask(
 
   int max_limit = std::numeric_limits<int>::max();
 
+  // Distance-from-PV (d_pv) tracking stacks indexed by current_path.size() - 1.
+  // d_pv accumulates max(0, max_q_parent - q_child) along the descent path.
+  constexpr size_t kMaxDpvDepth = 256;
+  std::array<float, kMaxDpvDepth> dpv_stack;
+  std::array<float, kMaxDpvDepth> max_q_stack;
+  std::array<float, kMaxDpvDepth> draw_score_stack;
+  dpv_stack[0] = 0.0f;
+  max_q_stack[0] = -2.0f;
+  draw_score_stack[0] = even_draw_score;
+
   current_path.push_back(-1);
   while (current_path.size() > 0) {
     // First prepare visits_to_perform.
@@ -1689,12 +1699,18 @@ void SearchWorker::PickNodesToExtendTask(
                                    : even_draw_score;
       m_evaluator.SetParent(node);
       float visited_pol = 0.0f;
+      float max_child_q = -2.0f;
       for (Node* child : node->VisitedNodes()) {
         int index = child->Index();
         visited_pol += current_pol[index];
         float q = child->GetQ(draw_score);
+        if (q > max_child_q) max_child_q = q;
         current_util[index] = q + m_evaluator.GetMUtility(child, q);
       }
+      const size_t dpv_depth =
+          std::min(current_path.size() - 1, kMaxDpvDepth - 1);
+      max_q_stack[dpv_depth] = max_child_q;
+      draw_score_stack[dpv_depth] = draw_score;
       const float fpu =
           GetFpu(params_, node, is_root_node, draw_score, visited_pol);
       for (int i = 0; i < max_needed; i++) {
@@ -1703,7 +1719,11 @@ void SearchWorker::PickNodesToExtendTask(
         }
       }
 
-      const float cpuct = ComputeCpuct(params_, node->GetN(), is_root_node);
+      float cpuct = ComputeCpuct(params_, node->GetN(), is_root_node);
+      constexpr float kDpvInvTau = 2.0f;  // tau = 0.5 (0.0f = bit-exact master)
+      if (kDpvInvTau > 0.0f && dpv_stack[dpv_depth] > 0.0f) {
+        cpuct *= std::exp(-dpv_stack[dpv_depth] * kDpvInvTau);
+      }
       const float puct_mult =
           cpuct * std::sqrt(std::max(node->GetChildrenVisits(), 1u));
       int cache_filled_idx = -1;
@@ -1888,7 +1908,18 @@ void SearchWorker::PickNodesToExtendTask(
           }
           current_path.back() = idx;
           current_path.push_back(-1);
-          node = child.GetOrSpawnNode(/* parent */ node);
+          Node* child_node = child.GetOrSpawnNode(/* parent */ node);
+          const size_t parent_d =
+              std::min(current_path.size() - 2, kMaxDpvDepth - 1);
+          const size_t child_d = std::min(parent_d + 1, kMaxDpvDepth - 1);
+          float child_gap = 0.0f;
+          if (child_node->GetN() > 0 && max_q_stack[parent_d] > -1.5f) {
+            child_gap = std::max(
+                0.0f, max_q_stack[parent_d] -
+                          child_node->GetQ(draw_score_stack[parent_d]));
+          }
+          dpv_stack[child_d] = dpv_stack[parent_d] + child_gap;
+          node = child_node;
           found_child = true;
           break;
         }
