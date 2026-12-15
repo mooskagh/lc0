@@ -171,6 +171,12 @@ class Node {
   float GetWL() const { return wl_; }
   float GetD() const { return d_; }
   float GetM() const { return m_; }
+  float GetStdV() const {
+    if (n_ <= 1) return 0.0f;
+    const float mean_v = static_cast<float>(wl_);
+    return std::sqrt(
+        std::max(sum_v2_ / static_cast<float>(n_) - mean_v * mean_v, 0.0f));
+  }
 
   // Returns whether the node is known to be draw/lose/win.
   bool IsTerminal() const { return terminal_type_ != Terminal::NonTerminal; }
@@ -305,6 +311,8 @@ class Node {
   float d_ = 0.0f;
   // Estimated remaining plies.
   float m_ = 0.0f;
+  // Running sum of squared backed-up values for Neural PUCT Variant D (plus_std).
+  float sum_v2_ = 0.0f;
   // How many completed visits this node had.
   uint32_t n_ = 0;
   // (AKA virtual loss.) How many threads currently process this node (started
