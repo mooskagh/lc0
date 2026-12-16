@@ -1882,8 +1882,8 @@ void SearchWorker::PickNodesToExtendTask(
         float q = child->GetQ(draw_score);
         current_util[index] = q + m_evaluator.GetMUtility(child, q);
       }
-      const float fpu =
-          GetFpu(params_, node, is_root_node, draw_score, visited_pol);
+      float fpu = GetFpu(params_, node, is_root_node, draw_score, visited_pol);
+      if (node->GetN() >= 8) fpu -= 0.025f;
       ApplyResidualPuctToVisitedUtil(node, draw_score, visited_pol,
                                      current_util.data());
       for (int i = 0; i < max_needed; i++) {
