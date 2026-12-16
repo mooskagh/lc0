@@ -76,10 +76,11 @@ inline float FastTanhAccurate(float x) {
 
 // Distilled 8-term closed-form zero-mean residual delta_q (m3_pair8_tanh,
 // zero NN weights, zero extra Node memory) injected directly on visited
-// children when node->GetN() >= 8 inside dag-preview's PickNodesToExtendTask.
+// children whenever at least 2 children are visited (node->GetN() >= 2) inside
+// dag-preview's PickNodesToExtendTask.
 inline void ApplyPair8FormulaToVisitedUtil(Node* node, float draw_score,
                                            float* current_util) {
-  if (node->GetN() < 8) return;
+  if (node->GetN() < 2) return;
 
   std::array<int, 256> vis_idx;
   std::array<float, 256> vis_p;
