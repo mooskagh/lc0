@@ -93,7 +93,13 @@ inline void ApplyResidualPuctToVisitedUtil(Node* node, float draw_score,
   }
   if (num_visited < 2) return;
 
-  const float root_n_f = static_cast<float>(node->GetChildrenVisits());
+  constexpr float kMaxTrainN = 2000.0f;
+  const float root_n_raw = static_cast<float>(node->GetChildrenVisits());
+  const bool rescale_n = root_n_raw > kMaxTrainN;
+  const float n_ratio = rescale_n ? (kMaxTrainN / root_n_raw) : 1.0f;
+  const float root_n_f = rescale_n ? kMaxTrainN : root_n_raw;
+  const float eff_scale =
+      rescale_n ? (kResScale * std::sqrt(n_ratio)) : kResScale;
   const float root_q = -node->GetQ(-draw_score);
   const float root_d = node->GetD();
   const float vp_clamped = std::clamp(visited_pol, 0.0f, 1.0f);
@@ -126,7 +132,10 @@ inline void ApplyResidualPuctToVisitedUtil(Node* node, float draw_score,
   float dq_sum = 0.0f;
   float f[neural_puct_res_impl::kNumFeatures];
   for (int i = 0; i < num_visited; ++i) {
-    const float en_f = static_cast<float>(vis_n[i]);
+    const float en_f =
+        rescale_n ? std::max(1.0f, std::round(static_cast<float>(vis_n[i]) *
+                                              n_ratio))
+                  : static_cast<float>(vis_n[i]);
     const float q_eff = vis_q[i];
     const float d_eff = vis_d[i];
     const float prior = vis_p[i];
@@ -165,7 +174,7 @@ inline void ApplyResidualPuctToVisitedUtil(Node* node, float draw_score,
   }
   const float mean_dq = dq_sum / static_cast<float>(num_visited);
   for (int i = 0; i < num_visited; ++i) {
-    current_util[vis_idx[i]] += kResScale * (dq[i] - mean_dq);
+    current_util[vis_idx[i]] += eff_scale * (dq[i] - mean_dq);
   }
 }
 
