@@ -39,6 +39,7 @@
 #include <sstream>
 #include <thread>
 
+#include "search/dag_classic/neural_puct_res_variant.h"
 #include "search/dag_classic/node.h"
 #include "utils/fastmath.h"
 #include "utils/random.h"
@@ -49,6 +50,122 @@ namespace lczero {
 namespace dag_classic {
 
 namespace {
+namespace neural_puct_res_impl = lczero::neural_puct_res::res_mult_u_si_base;
+
+// Asymptotically consistent, strictly scale-invariant multiplicative U_puct
+// modulation on visited children when node->GetN() >= kMinRootN inside
+// dag-preview's exact PickNodesToExtendTask. Zero extra Node state, zero heap
+// allocs, bit-exact master when kResScale == 0.0f.
+inline void ApplyMultUToVisitedPuctMult(Node* node, float draw_score,
+                                        float visited_pol, float puct_mult,
+                                        float* current_puct_mult) {
+  constexpr float kResScale = 1.0f;
+  if (kResScale == 0.0f ||
+      static_cast<int32_t>(node->GetN()) < neural_puct_res_impl::kMinRootN) {
+    return;
+  }
+
+  const int num_edges = node->GetNumEdges();
+  const float root_n_f = static_cast<float>(node->GetChildrenVisits());
+  const float inv_rn_p1 = 1.0f / (root_n_f + 1.0f);
+
+  std::array<int, 256> vis_idx;
+  std::array<float, 256> vis_p;
+  std::array<float, 256> vis_vs;
+  std::array<float, 256> vis_u_si;
+  std::array<float, 256> vis_q;
+  std::array<float, 256> vis_d;
+
+  int num_visited = 0;
+  float u_si_sum = 0.0f;
+  float max_q = -1e9f;
+  float second_q = -1e9f;
+  for (Node* child : node->VisitedNodes()) {
+    const int idx = child->Index();
+    const float prior = child->GetP();
+    const float vs = static_cast<float>(child->GetN()) * inv_rn_p1;
+    const float u_si = prior / (vs + 1e-4f);
+    const float q = child->GetQ(draw_score);
+    vis_idx[num_visited] = idx;
+    vis_p[num_visited] = prior;
+    vis_vs[num_visited] = vs;
+    vis_u_si[num_visited] = u_si;
+    vis_q[num_visited] = q;
+    vis_d[num_visited] = child->GetD();
+    u_si_sum += u_si;
+    ++num_visited;
+    if (q > max_q) {
+      second_q = max_q;
+      max_q = q;
+    } else if (q > second_q) {
+      second_q = q;
+    }
+  }
+  if (num_visited < 2) return;
+
+  const float root_q = -node->GetQ(-draw_score);
+  const float root_d = node->GetD();
+  const float vp_clamped = std::clamp(visited_pol, 0.0f, 1.0f);
+  const float fpu_val = root_q - 0.330000013f * std::sqrt(vp_clamped);
+  const float log_ne =
+      std::log1p(std::max(static_cast<float>(num_edges), 1.0f)) / 5.0f;
+  const float u_si_bar = u_si_sum / static_cast<float>(num_visited);
+
+  float q1 = max_q;
+  float q2 = second_q;
+  const int num_unvisited = num_edges - num_visited;
+  for (int u = 0; u < std::min(num_unvisited, 2); ++u) {
+    if (fpu_val > q1) {
+      q2 = q1;
+      q1 = fpu_val;
+    } else if (fpu_val > q2) {
+      q2 = fpu_val;
+    }
+  }
+  if (num_edges < 2) q2 = q1;
+  const float leader_gap = std::clamp(q1 - q2, 0.0f, 2.0f);
+
+  std::array<float, 256> dq;
+  float dq_sum = 0.0f;
+  float f[neural_puct_res_impl::kNumFeatures];
+  for (int i = 0; i < num_visited; ++i) {
+    const float prior = vis_p[i];
+    const float vs = vis_vs[i];
+    const float q_eff = vis_q[i];
+    const float d_eff = vis_d[i];
+    const float non_draw = std::clamp(1.0f - d_eff, 0.0f, 1.0f);
+    int k = 0;
+    f[k++] = root_q;
+    f[k++] = root_d;
+    f[k++] = log_ne;
+    f[k++] = vp_clamped;
+    f[k++] = prior;
+    f[k++] = std::clamp(std::log(std::max(prior, 1e-6f)) / 10.0f, -2.0f, 0.0f);
+    f[k++] = vs;
+    f[k++] = std::clamp(std::log(vs + 1e-4f) / 10.0f, -2.0f, 0.0f);
+    f[k++] = q_eff;
+    f[k++] = d_eff;
+    f[k++] = q_eff - root_q;
+    f[k++] = std::clamp(q_eff - q1, -2.0f, 2.0f);
+    f[k++] = leader_gap;
+    f[k++] = (q_eff >= q1 - 1e-7f) ? 1.0f : 0.0f;
+    f[k++] = std::clamp(1.0f - q_eff * q_eff, 0.0f, 1.0f);
+    f[k++] = std::clamp(non_draw * non_draw - q_eff * q_eff, 0.0f, 1.0f);
+    f[k++] = non_draw;
+    f[k++] = std::clamp(
+        std::log((vis_u_si[i] + 1e-4f) / (u_si_bar + 1e-4f)) / 4.0f, -2.0f,
+        2.0f);
+    dq[i] = neural_puct_res_impl::PredictDeltaQSingleEdge(f);
+    dq_sum += dq[i];
+  }
+  const float mean_dq = dq_sum / static_cast<float>(num_visited);
+  for (int i = 0; i < num_visited; ++i) {
+    current_puct_mult[vis_idx[i]] =
+        puct_mult *
+        neural_puct_res_impl::ComputePMultiplier(dq[i] - mean_dq, kResScale);
+  }
+}
+
 // Maximum delay between outputting "uci info" when nothing interesting happens.
 const int kUciInfoMinimumFrequencyMs = 5000;
 
@@ -1774,6 +1891,11 @@ void SearchWorker::PickNodesToExtendTask(
           ComputeCpuct(params_, node->GetTotalVisits(), is_root_node);
       const float puct_mult =
           cpuct * std::sqrt(std::max(node->GetChildrenVisits(), 1u));
+      std::array<float, 256> current_puct_mult;
+      std::fill(current_puct_mult.begin(),
+                current_puct_mult.begin() + max_needed, puct_mult);
+      ApplyMultUToVisitedPuctMult(node, draw_score, visited_pol, puct_mult,
+                                  current_puct_mult.data());
       int cache_filled_idx = -1;
       int parent_max_limit = max_limit;
       int collision_left = cur_limit;
@@ -1799,8 +1921,9 @@ void SearchWorker::PickNodesToExtendTask(
           int nstarted = current_nstarted[idx];
           const float util = current_util[idx];
           if (idx > cache_filled_idx) {
-            current_score[idx] =
-                cur_iters[idx].GetP() * puct_mult / (1 + nstarted) + util;
+            current_score[idx] = cur_iters[idx].GetP() *
+                                     current_puct_mult[idx] / (1 + nstarted) +
+                                 util;
             cache_filled_idx++;
           }
           if (is_root_node) {
@@ -1848,7 +1971,8 @@ void SearchWorker::PickNodesToExtendTask(
           if (best_without_u < second_best) {
             const auto n1 = current_nstarted[best_idx] + 1;
             estimated_visits_to_change_best = static_cast<int>(
-                std::max(1.0f, std::min(cur_iters[best_idx].GetP() * puct_mult /
+                std::max(1.0f, std::min(cur_iters[best_idx].GetP() *
+                                                current_puct_mult[best_idx] /
                                                 (second_best - best_without_u) -
                                             n1 + 1,
                                         1e9f)));
@@ -1877,9 +2001,10 @@ void SearchWorker::PickNodesToExtendTask(
           Node* child_node = best_edge.GetOrSpawnNode(/* parent */ node);
           child_node->IncrementNInFlight(new_visits);
           current_nstarted[best_idx] += new_visits;
-          current_score[best_idx] = cur_iters[best_idx].GetP() * puct_mult /
-                                        (1 + current_nstarted[best_idx]) +
-                                    current_util[best_idx];
+          current_score[best_idx] =
+              cur_iters[best_idx].GetP() * current_puct_mult[best_idx] /
+                  (1 + current_nstarted[best_idx]) +
+              current_util[best_idx];
           continue;
         }
 
@@ -1900,9 +2025,10 @@ void SearchWorker::PickNodesToExtendTask(
             child_node->IncrementNInFlight(new_visits);
             current_nstarted[best_idx] += new_visits;
           }
-          current_score[best_idx] = cur_iters[best_idx].GetP() * puct_mult /
-                                        (1 + current_nstarted[best_idx]) +
-                                    current_util[best_idx];
+          current_score[best_idx] =
+              cur_iters[best_idx].GetP() * current_puct_mult[best_idx] /
+                  (1 + current_nstarted[best_idx]) +
+              current_util[best_idx];
         } else {
           // We found a collision. Remaining visits go here.
           visits_to_perform[best_idx] += cur_limit;
