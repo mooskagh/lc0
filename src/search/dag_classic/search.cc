@@ -50,7 +50,7 @@ namespace lczero {
 namespace dag_classic {
 
 namespace {
-namespace neural_puct_res_impl = lczero::neural_puct_res::res_zm_v2_base;
+namespace neural_puct_res_impl = lczero::neural_puct_res::res_zm_v2_ds32_base;
 
 // Add zero-mean-centered bounded signed NN residual delta_q directly to
 // current_util[idx] on visited children when node->GetN() >= kMinRootN inside
@@ -122,14 +122,13 @@ inline void ApplyResidualPuctToVisitedUtil(Node* node, float draw_score,
   if (num_edges < 2) unc_q2 = unc_q1;
   const float unc_leader_gap = std::clamp(unc_q1 - unc_q2, 0.0f, 2.0f);
 
-  std::array<float, 256> dq;
-  float dq_sum = 0.0f;
-  float f[neural_puct_res_impl::kNumFeatures];
+  std::array<float, 256 * neural_puct_res_impl::kNumFeatures> feats;
   for (int i = 0; i < num_visited; ++i) {
     const float en_f = static_cast<float>(vis_n[i]);
     const float q_eff = vis_q[i];
     const float d_eff = vis_d[i];
     const float prior = vis_p[i];
+    float* f = feats.data() + i * neural_puct_res_impl::kNumFeatures;
     int k = 0;
     f[k++] = root_q;
     f[k++] = root_d;
@@ -160,9 +159,12 @@ inline void ApplyResidualPuctToVisitedUtil(Node* node, float draw_score,
     f[k++] = std::clamp(q_eff - unc_q1, -2.0f, 2.0f);
     f[k++] = unc_leader_gap;
     f[k++] = (q_eff >= unc_q1 - 1e-7f) ? 1.0f : 0.0f;
-    dq[i] = neural_puct_res_impl::PredictDeltaQSingleEdge(f);
-    dq_sum += dq[i];
   }
+  std::array<float, 256> dq;
+  neural_puct_res_impl::PredictDeltaQFromFeatures(feats.data(), num_visited,
+                                                  dq.data());
+  float dq_sum = 0.0f;
+  for (int i = 0; i < num_visited; ++i) dq_sum += dq[i];
   const float mean_dq = dq_sum / static_cast<float>(num_visited);
   for (int i = 0; i < num_visited; ++i) {
     current_util[vis_idx[i]] += kResScale * (dq[i] - mean_dq);
