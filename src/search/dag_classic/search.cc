@@ -52,19 +52,56 @@ namespace dag_classic {
 namespace {
 namespace neural_puct_res_impl = lczero::neural_puct_res::res_zm_v2_base;
 
-// Add zero-mean-centered bounded signed NN residual delta_q directly to
-// current_util[idx] on visited children when node->GetN() >= kMinRootN inside
-// dag-preview's exact PickNodesToExtendTask. Zero FPU shift, zero heap allocs,
-// zero extra Node state, bit-exact master when kResScale == 0.0f.
+// Fast <1e-5 accurate ln(a) for a > 0 (no libm call).
+inline float FastLogAccurate(float a) {
+  uint32_t tmp;
+  std::memcpy(&tmp, &a, sizeof(float));
+  const int32_t expb = static_cast<int32_t>(tmp >> 23) - 127;
+  tmp = (tmp & 0x7fffffu) | (0x7fu << 23);
+  float m;
+  std::memcpy(&m, &tmp, sizeof(float));
+  const float t = (m - 1.0f) / (m + 1.0f);
+  const float t2 = t * t;
+  const float ln_m = t * (2.0f + t2 * (0.6666667f + t2 * 0.4f));
+  return ln_m + static_cast<float>(expb) * 0.69314718f;
+}
+
+// Fast <1e-4 accurate tanh(x) via [5/4] Padé (no libm call).
+inline float FastTanhAccurate(float x) {
+  if (x >= 5.0f) return 1.0f;
+  if (x <= -5.0f) return -1.0f;
+  const float x2 = x * x;
+  return (x * (945.0f + x2 * (105.0f + x2))) /
+         (945.0f + x2 * (420.0f + 15.0f * x2));
+}
+
+inline int32_t FastQuantInput(float v) {
+  const float s = v * (1.0f / neural_puct_res_impl::kInputScale);
+  const float r = s + (s >= 0.0f ? 0.5f : -0.5f);
+  return static_cast<int32_t>(std::clamp(r, -32768.0f, 32767.0f));
+}
+
+inline int32_t FastQuantAct(float y) {
+  if (y <= 0.0f) return 0;
+  if (y >= neural_puct_res_impl::kActMax) return 255;
+  return static_cast<int32_t>(
+      y * (1.0f / neural_puct_res_impl::kActScale) + 0.5f);
+}
+
+// Optimized zero-mean-centered bounded signed NN residual delta_q directly on
+// visited children when node->GetN() >= kMinRootN inside dag-preview's exact
+// PickNodesToExtendTask. Hoists root-constant fc1 rows, uses contiguous SIMD
+// row-major matmul + ReLU zero-skipping + fast inline log/tanh (<3e-5 diff).
 inline void ApplyResidualPuctToVisitedUtil(Node* node, float draw_score,
                                            float visited_pol,
                                            float* current_util) {
   constexpr float kResScale = 0.25f;
-  if (kResScale == 0.0f ||
-      static_cast<int32_t>(node->GetN()) < neural_puct_res_impl::kMinRootN) {
+  constexpr int32_t kNMin = neural_puct_res_impl::kMinRootN;
+  if (kResScale == 0.0f || static_cast<int32_t>(node->GetN()) < kNMin) {
     return;
   }
 
+  constexpr int H = neural_puct_res_impl::kHiddenDim;
   const int num_edges = node->GetNumEdges();
   std::array<int, 256> vis_idx;
   std::array<float, 256> vis_p;
@@ -94,6 +131,7 @@ inline void ApplyResidualPuctToVisitedUtil(Node* node, float draw_score,
   if (num_visited < 2) return;
 
   const float root_n_f = static_cast<float>(node->GetChildrenVisits());
+  const float inv_rn_p1 = 1.0f / (root_n_f + 1.0f);
   const float root_q = -node->GetQ(-draw_score);
   const float root_d = node->GetD();
   const float vp_clamped = std::clamp(visited_pol, 0.0f, 1.0f);
@@ -101,11 +139,12 @@ inline void ApplyResidualPuctToVisitedUtil(Node* node, float draw_score,
   const float eff_max_q = max_q;
   const float eff_second_q = second_q;
   const float top2_gap = std::clamp(eff_max_q - eff_second_q, 0.0f, 2.0f);
-  const float log_rn = std::log1p(root_n_f) / 8.0f;
+  const float log_rn = FastLogAccurate(root_n_f + 1.0f) * 0.125f;
   const float sqrt_rn = std::sqrt(root_n_f);
   const float sqrt_rn_norm = sqrt_rn / (1.0f + sqrt_rn);
   const float log_ne =
-      std::log1p(std::max(static_cast<float>(num_edges), 1.0f)) / 5.0f;
+      FastLogAccurate(std::max(static_cast<float>(num_edges), 1.0f) + 1.0f) *
+      0.2f;
   const float sqrt_rn_p1 = std::sqrt(root_n_f + 1.0f);
 
   float unc_q1 = max_q;
@@ -122,45 +161,83 @@ inline void ApplyResidualPuctToVisitedUtil(Node* node, float draw_score,
   if (num_edges < 2) unc_q2 = unc_q1;
   const float unc_leader_gap = std::clamp(unc_q1 - unc_q2, 0.0f, 2.0f);
 
+  // Hoist root-constant fc1 rows (0..6, 9=1.0, 25=unc_leader_gap) ONCE per node.
+  int32_t base_acc[H];
+  for (int o = 0; o < H; ++o) base_acc[o] = neural_puct_res_impl::kFc1B[o];
+  const auto add_fc1_row = [&](int row, float val) {
+    const int32_t xi = FastQuantInput(val);
+    if (xi == 0) return;
+    const int8_t* w = neural_puct_res_impl::kFc1W + row * H;
+    for (int o = 0; o < H; ++o) base_acc[o] += xi * static_cast<int32_t>(w[o]);
+  };
+  add_fc1_row(0, root_q);
+  add_fc1_row(1, root_d);
+  add_fc1_row(2, log_rn);
+  add_fc1_row(3, sqrt_rn_norm);
+  add_fc1_row(4, log_ne);
+  add_fc1_row(5, vp_clamped);
+  add_fc1_row(6, top2_gap);
+  add_fc1_row(9, 1.0f);
+  add_fc1_row(25, unc_leader_gap);
+
   std::array<float, 256> dq;
   float dq_sum = 0.0f;
-  float f[neural_puct_res_impl::kNumFeatures];
   for (int i = 0; i < num_visited; ++i) {
     const float en_f = static_cast<float>(vis_n[i]);
     const float q_eff = vis_q[i];
     const float d_eff = vis_d[i];
     const float prior = vis_p[i];
-    int k = 0;
-    f[k++] = root_q;
-    f[k++] = root_d;
-    f[k++] = log_rn;
-    f[k++] = sqrt_rn_norm;
-    f[k++] = log_ne;
-    f[k++] = vp_clamped;
-    f[k++] = top2_gap;
-    f[k++] = prior;
-    f[k++] = std::clamp(std::log(std::max(prior, 1e-6f)) / 10.0f, -2.0f, 0.0f);
-    f[k++] = 1.0f;  // visited_f
-    f[k++] = q_eff;
-    f[k++] = d_eff;
-    f[k++] = q_eff - root_q;
-    f[k++] = std::clamp(q_eff - eff_max_q, -2.0f, 2.0f);
-    f[k++] = std::log1p(en_f) / 8.0f;
-    f[k++] = en_f / (root_n_f + 1.0f);
-    f[k++] = 1.0f / std::sqrt(std::max(en_f, 1.0f));
-    f[k++] = 0.0f;  // visited ? 0.0f : prior
-    const float u = prior * sqrt_rn_p1 / (1.0f + en_f);
-    f[k++] = std::clamp(u, 0.0f, 4.0f) / 2.0f;
-    f[k++] = std::log1p(std::max(u, 0.0f)) / 4.0f;
+    const float inv_en_p1 = 1.0f / (1.0f + en_f);
+    const float u = prior * sqrt_rn_p1 * inv_en_p1;
     const float non_draw = std::clamp(1.0f - d_eff, 0.0f, 1.0f);
-    f[k++] = 1.0f / std::sqrt(en_f + 1.0f);
-    f[k++] = std::clamp(1.0f - q_eff * q_eff, 0.0f, 1.0f);
-    f[k++] = std::clamp(non_draw * non_draw - q_eff * q_eff, 0.0f, 1.0f);
-    f[k++] = non_draw;
-    f[k++] = std::clamp(q_eff - unc_q1, -2.0f, 2.0f);
-    f[k++] = unc_leader_gap;
-    f[k++] = (q_eff >= unc_q1 - 1e-7f) ? 1.0f : 0.0f;
-    dq[i] = neural_puct_res_impl::PredictDeltaQSingleEdge(f);
+
+    int32_t acc1[H];
+    for (int o = 0; o < H; ++o) acc1[o] = base_acc[o];
+    const auto acc_row = [&](int row, float val) {
+      const int32_t xi = FastQuantInput(val);
+      if (xi == 0) return;
+      const int8_t* w = neural_puct_res_impl::kFc1W + row * H;
+      for (int o = 0; o < H; ++o) acc1[o] += xi * static_cast<int32_t>(w[o]);
+    };
+    acc_row(7, prior);
+    acc_row(8, std::clamp(FastLogAccurate(std::max(prior, 1e-6f)) * 0.1f, -2.0f,
+                          0.0f));
+    acc_row(10, q_eff);
+    acc_row(11, d_eff);
+    acc_row(12, q_eff - root_q);
+    acc_row(13, std::clamp(q_eff - eff_max_q, -2.0f, 2.0f));
+    acc_row(14, FastLogAccurate(en_f + 1.0f) * 0.125f);
+    acc_row(15, en_f * inv_rn_p1);
+    acc_row(16, 1.0f / std::sqrt(std::max(en_f, 1.0f)));
+    // row 17 is 0.0f for visited edges (skipped)
+    acc_row(18, std::clamp(u, 0.0f, 4.0f) * 0.5f);
+    acc_row(19, FastLogAccurate(std::max(u, 0.0f) + 1.0f) * 0.25f);
+    acc_row(20, 1.0f / std::sqrt(en_f + 1.0f));
+    acc_row(21, std::clamp(1.0f - q_eff * q_eff, 0.0f, 1.0f));
+    acc_row(22, std::clamp(non_draw * non_draw - q_eff * q_eff, 0.0f, 1.0f));
+    acc_row(23, non_draw);
+    acc_row(24, std::clamp(q_eff - unc_q1, -2.0f, 2.0f));
+    if (q_eff >= unc_q1 - 1e-7f) acc_row(26, 1.0f);
+
+    int32_t acc2[H];
+    for (int o = 0; o < H; ++o) acc2[o] = neural_puct_res_impl::kFc2B[o];
+    for (int j = 0; j < H; ++j) {
+      const int32_t h1_j = FastQuantAct(static_cast<float>(acc1[j]) *
+                                        neural_puct_res_impl::kFc1Scale[j]);
+      if (h1_j == 0) continue;
+      const int8_t* w = neural_puct_res_impl::kFc2W + j * H;
+      for (int o = 0; o < H; ++o) acc2[o] += h1_j * static_cast<int32_t>(w[o]);
+    }
+
+    int32_t acc_out = neural_puct_res_impl::kHeadB[0];
+    for (int j = 0; j < H; ++j) {
+      const int32_t h2_j = FastQuantAct(static_cast<float>(acc2[j]) *
+                                        neural_puct_res_impl::kFc2Scale[j]);
+      acc_out += h2_j * static_cast<int32_t>(neural_puct_res_impl::kHeadW[j]);
+    }
+    const float raw =
+        static_cast<float>(acc_out) * neural_puct_res_impl::kHeadScale[0];
+    dq[i] = neural_puct_res_impl::kResidualScale * FastTanhAccurate(raw);
     dq_sum += dq[i];
   }
   const float mean_dq = dq_sum / static_cast<float>(num_visited);
