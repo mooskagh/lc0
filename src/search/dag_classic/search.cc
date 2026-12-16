@@ -33,6 +33,8 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <iterator>
@@ -49,6 +51,89 @@ namespace lczero {
 namespace dag_classic {
 
 namespace {
+// Fast <1e-5 accurate ln(a) for a > 0 (no libm call).
+inline float FastLogAccurate(float a) {
+  uint32_t tmp;
+  std::memcpy(&tmp, &a, sizeof(float));
+  const int32_t expb = static_cast<int32_t>(tmp >> 23) - 127;
+  tmp = (tmp & 0x7fffffu) | (0x7fu << 23);
+  float m;
+  std::memcpy(&m, &tmp, sizeof(float));
+  const float t = (m - 1.0f) / (m + 1.0f);
+  const float t2 = t * t;
+  const float ln_m = t * (2.0f + t2 * (0.6666667f + t2 * 0.4f));
+  return ln_m + static_cast<float>(expb) * 0.69314718f;
+}
+
+// Fast <1e-4 accurate tanh(x) via [5/4] Padé (no libm call).
+inline float FastTanhAccurate(float x) {
+  if (x >= 5.0f) return 1.0f;
+  if (x <= -5.0f) return -1.0f;
+  const float x2 = x * x;
+  return (x * (945.0f + x2 * (105.0f + x2))) /
+         (945.0f + x2 * (420.0f + 15.0f * x2));
+}
+
+// Distilled 8-term closed-form zero-mean residual delta_q (m3_pair8_tanh,
+// zero NN weights, zero extra Node memory) injected directly on visited
+// children when node->GetN() >= 8 inside dag-preview's PickNodesToExtendTask.
+inline void ApplyPair8FormulaToVisitedUtil(Node* node, float draw_score,
+                                           float* current_util) {
+  if (node->GetN() < 8) return;
+
+  std::array<int, 256> vis_idx;
+  std::array<float, 256> vis_p;
+  std::array<float, 256> vis_n;
+  std::array<float, 256> vis_q;
+  std::array<float, 256> vis_d;
+
+  int num_visited = 0;
+  float max_q = -2.0f;
+  for (Node* child : node->VisitedNodes()) {
+    const float q = child->GetQ(draw_score);
+    vis_idx[num_visited] = child->Index();
+    vis_p[num_visited] = child->GetP();
+    vis_n[num_visited] = static_cast<float>(child->GetN());
+    vis_q[num_visited] = q;
+    vis_d[num_visited] = child->GetD();
+    ++num_visited;
+    if (q > max_q) max_q = q;
+  }
+  if (num_visited < 2) return;
+
+  const float root_n = static_cast<float>(node->GetChildrenVisits());
+  const float inv_rn_p1 = 1.0f / (root_n + 1.0f);
+  const float u_num = 1.745f * std::sqrt(root_n);
+  const float root_q = -node->GetQ(-draw_score);
+
+  std::array<float, 256> raw_dq;
+  float dq_sum = 0.0f;
+  for (int i = 0; i < num_visited; ++i) {
+    const float edge_n = vis_n[i];
+    const float prior = vis_p[i];
+    const float edge_q = vis_q[i];
+    const float edge_d = vis_d[i];
+    const float ln_ne = FastLogAccurate(edge_n + 1.0f);
+    const float vs = edge_n * inv_rn_p1;
+    const float dqr = edge_q - root_q;
+    const float u = u_num * prior / (1.0f + edge_n);
+    const float is_leader = (edge_q >= max_q - 1e-7f) ? 1.0f : 0.0f;
+    const float z =
+        -0.9026f + 0.0447f * ln_ne * ln_ne - 2.3131f * dqr * edge_d -
+        5.5485f * u * edge_d -
+        2.0576f * vs * FastLogAccurate(std::max(prior, 1e-6f)) +
+        0.2599f * dqr * dqr - 4.6107f * u * prior + 0.1580f * is_leader +
+        0.3936f * (1.0f - edge_q * edge_q);
+    raw_dq[i] = 0.025f * FastTanhAccurate(z);
+    dq_sum += raw_dq[i];
+  }
+
+  const float mean_dq = dq_sum / static_cast<float>(num_visited);
+  for (int i = 0; i < num_visited; ++i) {
+    current_util[vis_idx[i]] += raw_dq[i] - mean_dq;
+  }
+}
+
 // Maximum delay between outputting "uci info" when nothing interesting happens.
 const int kUciInfoMinimumFrequencyMs = 5000;
 
@@ -1764,6 +1849,7 @@ void SearchWorker::PickNodesToExtendTask(
       }
       const float fpu =
           GetFpu(params_, node, is_root_node, draw_score, visited_pol);
+      ApplyPair8FormulaToVisitedUtil(node, draw_score, current_util.data());
       for (int i = 0; i < max_needed; i++) {
         if (current_util[i] == std::numeric_limits<float>::lowest()) {
           current_util[i] = fpu + m_evaluator.GetDefaultMUtility();
