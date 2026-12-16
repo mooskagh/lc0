@@ -76,10 +76,12 @@ inline float FastTanhAccurate(float x) {
 
 // Distilled 8-term closed-form zero-mean residual delta_q (m3_pair8_tanh,
 // zero NN weights, zero extra Node memory) injected directly on visited
-// children when node->GetN() >= 8 inside dag-preview's PickNodesToExtendTask.
+// children when node->GetN() >= n_min inside dag-preview's
+// PickNodesToExtendTask.
 inline void ApplyPair8FormulaToVisitedUtil(Node* node, float draw_score,
+                                           float res_scale, int n_min,
                                            float* current_util) {
-  if (node->GetN() < 8) return;
+  if (res_scale == 0.0f || static_cast<int>(node->GetN()) < n_min) return;
 
   std::array<int, 256> vis_idx;
   std::array<float, 256> vis_p;
@@ -106,6 +108,7 @@ inline void ApplyPair8FormulaToVisitedUtil(Node* node, float draw_score,
   const float u_num = 1.745f * std::sqrt(root_n);
   const float root_q = -node->GetQ(-draw_score);
 
+  const float dq_scale = 0.10f * res_scale;
   std::array<float, 256> raw_dq;
   float dq_sum = 0.0f;
   for (int i = 0; i < num_visited; ++i) {
@@ -124,7 +127,7 @@ inline void ApplyPair8FormulaToVisitedUtil(Node* node, float draw_score,
         2.0576f * vs * FastLogAccurate(std::max(prior, 1e-6f)) +
         0.2599f * dqr * dqr - 4.6107f * u * prior + 0.1580f * is_leader +
         0.3936f * (1.0f - edge_q * edge_q);
-    raw_dq[i] = 0.025f * FastTanhAccurate(z);
+    raw_dq[i] = dq_scale * FastTanhAccurate(z);
     dq_sum += raw_dq[i];
   }
 
@@ -1847,9 +1850,14 @@ void SearchWorker::PickNodesToExtendTask(
         float q = child->GetQ(draw_score);
         current_util[index] = q + m_evaluator.GetMUtility(child, q);
       }
-      const float fpu =
-          GetFpu(params_, node, is_root_node, draw_score, visited_pol);
-      ApplyPair8FormulaToVisitedUtil(node, draw_score, current_util.data());
+      float fpu = GetFpu(params_, node, is_root_node, draw_score, visited_pol);
+      const int residual_n_min = params_.GetResidualNMin();
+      if (static_cast<int>(node->GetN()) >= residual_n_min) {
+        fpu += params_.GetResidualFpuDelta();
+        ApplyPair8FormulaToVisitedUtil(node, draw_score,
+                                       params_.GetResidualScale(),
+                                       residual_n_min, current_util.data());
+      }
       for (int i = 0; i < max_needed; i++) {
         if (current_util[i] == std::numeric_limits<float>::lowest()) {
           current_util[i] = fpu + m_evaluator.GetDefaultMUtility();

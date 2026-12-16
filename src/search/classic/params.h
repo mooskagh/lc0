@@ -162,6 +162,9 @@ class BaseSearchParams {
   float GetGarbageCollectionDelay() const {
     return kGarbageCollectionDelay;
   }
+  float GetResidualScale() const { return kResidualScale; }
+  int GetResidualNMin() const { return kResidualNMin; }
+  float GetResidualFpuDelta() const { return kResidualFpuDelta; }
 
   // Search parameter IDs.
   static const OptionId kMiniBatchSizeId;
@@ -231,6 +234,9 @@ class BaseSearchParams {
   static const OptionId kUCIRatingAdvId;
   static const OptionId kSearchSpinBackoffId;
   static const OptionId kGarbageCollectionDelayId;
+  static const OptionId kResidualScaleId;
+  static const OptionId kResidualNMinId;
+  static const OptionId kResidualFpuDeltaId;
 
  protected:
   const OptionsDict& options_;
@@ -290,6 +296,9 @@ class BaseSearchParams {
   const float kMaxCollisionVisitsScalingPower;
   const bool kSearchSpinBackoff;
   const float kGarbageCollectionDelay;
+  const float kResidualScale;
+  const int kResidualNMin;
+  const float kResidualFpuDelta;
 };
 
 class SearchParams : public BaseSearchParams {

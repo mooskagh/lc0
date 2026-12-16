@@ -529,6 +529,15 @@ const OptionId BaseSearchParams::kGarbageCollectionDelayId{
     "garbage-collection-delay", "GarbageCollectionDelay",
     "The percentage of expected move time until garbage collection start. "
     "Delay lets search find transpositions to freed search tree branches."};
+const OptionId BaseSearchParams::kResidualScaleId{
+    "residual-scale", "ResidualScale",
+    "Scale factor for zero-mean PUCT residual formula on visited children."};
+const OptionId BaseSearchParams::kResidualNMinId{
+    "residual-n-min", "ResidualNMin",
+    "Minimum node visits N to activate PUCT residual formula and FPU delta."};
+const OptionId BaseSearchParams::kResidualFpuDeltaId{
+    "residual-fpu-delta", "ResidualFpuDelta",
+    "Additive FPU shift applied when node visits N >= ResidualNMin."};
 
 const OptionId SearchParams::kMaxPrefetchBatchId{
     "max-prefetch", "MaxPrefetch",
@@ -631,6 +640,9 @@ void BaseSearchParams::Populate(OptionsParser* options) {
   options->Add<FloatOption>(kUCIRatingAdvId, -10000.0f, 10000.0f) = 0.0f;
   options->Add<BoolOption>(kSearchSpinBackoffId) = false;
   options->Add<FloatOption>(kGarbageCollectionDelayId, 0.0f, 100.0f) = 10.0f;
+  options->Add<FloatOption>(kResidualScaleId, 0.0f, 2.0f) = 0.25f;
+  options->Add<IntOption>(kResidualNMinId, 1, 10000) = 8;
+  options->Add<FloatOption>(kResidualFpuDeltaId, -0.5f, 0.5f) = 0.0f;
 }
 
 void SearchParams::Populate(OptionsParser* options) {
@@ -725,7 +737,10 @@ BaseSearchParams::BaseSearchParams(const OptionsDict& options)
       kMaxCollisionVisitsScalingPower(
           options.Get<float>(kMaxCollisionVisitsScalingPowerId)),
       kSearchSpinBackoff(options_.Get<bool>(kSearchSpinBackoffId)),
-      kGarbageCollectionDelay(options_.Get<float>(kGarbageCollectionDelayId)) {}
+      kGarbageCollectionDelay(options_.Get<float>(kGarbageCollectionDelayId)),
+      kResidualScale(options_.Get<float>(kResidualScaleId)),
+      kResidualNMin(options_.Get<int>(kResidualNMinId)),
+      kResidualFpuDelta(options_.Get<float>(kResidualFpuDeltaId)) {}
 
 SearchParams::SearchParams(const OptionsDict& options)
     : BaseSearchParams(options),
