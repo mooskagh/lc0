@@ -48,16 +48,20 @@ namespace {
 //
 // When an edge enters an already-evaluated or diverged transposed child,
 // GetDivergentChildBackup refreshes the parent edge in place without an NN
-// evaluation. A two-fold draw is cached by the edge that reached it and reaches
-// ancestors only through the nodes' values.
+// evaluation. Repetition draws are path-dependent, so they blend as a single
+// incremental visit instead of retroactively replacing prior visits on a
+// shared edge.
 struct PuctDag : PuctPolicy<PuctDag> {
   static constexpr std::string_view kName = "puct-dag";
 
   // Sent to the parent during backprop: the node's current mean and bounds.
-  static BackupValue MakeCurrentBackup(const Node<PuctDag>& node) {
+  static BackupValue MakeCurrentBackup(const Node<PuctDag>& node,
+                                       bool is_repetition = false) {
     const ValueStats& stats = node.stats;
-    return {VisitValue{.q = stats.Q(), .d = stats.D(), .m = stats.M()}.Parent(),
-            stats.bounds.Parent()};
+    return {.value = VisitValue{.q = stats.Q(), .d = stats.D(), .m = stats.M()}
+                         .Parent(),
+            .bounds = stats.bounds.Parent(),
+            .is_repetition = is_repetition};
   }
 
   // Short-circuits descent at a transposed child whose stats or bounds have
@@ -95,27 +99,47 @@ struct PuctDag : PuctPolicy<PuctDag> {
   static BackupValue BackupLeaf(Node<PuctDag>& node,
                                 const BackupValue& backup) {
     BackupLeafNode(node, backup);
-    return MakeCurrentBackup(node);
+    return MakeCurrentBackup(node, backup.is_repetition);
   }
 
   // Folds `backup` into the node and the edge the visit took, and returns the
-  // node's current value and bounds. The node's mean swaps the edge's old
-  // contribution (n visits at its cached value) for the new one (n + 1 visits
-  // at the child's value).
+  // node's current value and bounds. For normal backups, the node's mean swaps
+  // the edge's old contribution (n visits at its cached value) for the new one
+  // (n + 1 visits at the child's value). Repetition draws are path-dependent
+  // (a shared edge may be a repetition on one history and not on another), so
+  // they blend as a single incremental visit instead of replacing prior edge
+  // visits, while keeping node.stats equal to the visit-weighted mean of its
+  // leaf eval and edges.
   static BackupValue BackupThroughEdge(Node<PuctDag>& node,
                                        TriedEdge<PuctDag>& edge,
                                        const BackupValue& backup) {
+    if (backup.is_repetition) {
+      node.stats.Add(backup.value);
+      edge.stats.Add(backup.value);
+      UpdateEdgeBounds(node, edge, edge.stats.bounds.Tighten(backup.bounds));
+      return MakeCurrentBackup(node);
+    }
     ValueStats& stats = node.stats;
     ValueStats& edge_stats = edge.stats;
     const VisitValue& value = backup.value;
-    const float n = static_cast<float>(edge_stats.visits++);
-    const float total = static_cast<float>(++stats.visits);
-    stats.q += ((n + 1.0f) * value.q - n * edge_stats.q - stats.q) / total;
-    stats.d += ((n + 1.0f) * value.d - n * edge_stats.d - stats.d) / total;
-    stats.m += ((n + 1.0f) * value.m - n * edge_stats.m - stats.m) / total;
-    // Against float drift.
-    stats.q = std::clamp(stats.q, -1.0f, 1.0f);
-    stats.d = std::clamp(stats.d, 0.0f, 1.0f);
+    const double n = static_cast<double>(edge_stats.visits++);
+    const double total = static_cast<double>(++stats.visits);
+    stats.q = std::clamp(
+        static_cast<float>(stats.q +
+                           (n * (static_cast<double>(value.q) - edge_stats.q) +
+                            (static_cast<double>(value.q) - stats.q)) /
+                               total),
+        -1.0f, 1.0f);
+    stats.d = std::clamp(
+        static_cast<float>(stats.d +
+                           (n * (static_cast<double>(value.d) - edge_stats.d) +
+                            (static_cast<double>(value.d) - stats.d)) /
+                               total),
+        0.0f, 1.0f);
+    stats.m = static_cast<float>(
+        stats.m + (n * (static_cast<double>(value.m) - edge_stats.m) +
+                   (static_cast<double>(value.m) - stats.m)) /
+                      total);
     edge_stats.q = value.q;
     edge_stats.d = value.d;
     edge_stats.m = value.m;

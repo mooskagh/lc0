@@ -1093,6 +1093,219 @@ TEST(Lc5PuctTest, RootSmartPruningSkipsEdgesThatCannotCatchBestMove) {
   }
 }
 
+TEST(Lc5PuctTest, PuctDagTwoFoldDoesNotOverwriteSharedEdge) {
+  // Under HistoryKeyLength=0, `parent` (WK=h1, BK=b8, Black to move, r50=3) is
+  // shared between a non-repetition line and a 4-ply loop from `root` where
+  // `parent -> ka8` is an in-search 2-fold repetition.
+  PositionHistory root_h;
+  root_h.Reset(Position::FromFen("k7/p7/P7/8/8/8/8/7K w - - 0 1"));
+  const Move w_kg1 = Move::White({kFileH, kRank1}, {kFileG, kRank1});
+  const Move b_kb8 = Move::White({kFileA, kRank1}, {kFileB, kRank1});
+  const Move w_kh1 = Move::White({kFileG, kRank1}, {kFileH, kRank1});
+  const Move b_ka8 = Move::White({kFileB, kRank1}, {kFileA, kRank1});
+
+  PositionHistory h = root_h;
+  const NodeKey root_key = MakeNodeKey(h, 0);
+  h.Append(w_kg1);
+  const NodeKey n1_key = MakeNodeKey(h, 0);
+  h.Append(b_kb8);
+  const NodeKey n2_key = MakeNodeKey(h, 0);
+  h.Append(w_kh1);
+  const NodeKey parent_key = MakeNodeKey(h, 0);
+
+  // Non-repetition origin at the exact same `parent_key` (r50=3, rep=0).
+  PositionHistory parent_nonrep_h;
+  parent_nonrep_h.Reset(Position::FromFen("1k6/p7/P7/8/8/8/8/7K b - - 3 2"));
+  ASSERT_EQ(MakeNodeKey(parent_nonrep_h, 0), parent_key);
+  PositionHistory child_nonrep_h = parent_nonrep_h;
+  child_nonrep_h.Append(b_ka8);
+  const NodeKey child_key = MakeNodeKey(child_nonrep_h, 0);
+
+  const VisitOrigin root_origin{.key = root_key, .history = root_h};
+  const VisitOrigin parent_origin{.key = parent_key,
+                                  .history = parent_nonrep_h};
+
+  auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/false,
+                                     /*history_key_length=*/0);
+  Metrics metrics;
+  ASSERT_TRUE(engine->InsertNode(
+      root_key, {.leaf = {.q = 0.0f}, .moves = {w_kg1}, .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(
+      n1_key, {.leaf = {.q = 0.0f}, .moves = {b_kb8}, .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(
+      n2_key, {.leaf = {.q = 0.0f}, .moves = {w_kh1}, .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(
+      parent_key, {.leaf = {.q = 0.0f}, .moves = {b_ka8}, .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(
+      child_key, {.leaf = {.q = -0.8f}, .moves = {w_kg1}, .priors = {1.0f}}));
+
+  // Build 10 visits on `parent -> b_ka8 -> child` at edge Q = +0.8
+  // (1 TT sync + 9 descents).
+  Visit sync = MakeVisit(parent_origin);
+  ASSERT_EQ(engine->RunVisit(sync, metrics, false),
+            SearchAlgorithm::RunResult::kCompleted);
+  for (int i = 0; i < 9; ++i) {
+    Visit v = MakeVisit(parent_origin);
+    ASSERT_EQ(engine->RunVisit(v, metrics, false),
+              SearchAlgorithm::RunResult::kNeedsMaterialization);
+    engine->BackupVisit(v, {.q = 0.8f}, metrics, TerminalKind::kNonTerminal);
+  }
+  ThinkingInfo info;
+  engine->FillThinkingInfo(parent_origin, info);
+  EXPECT_EQ(info.score, CentipawnsFromQ(8.0f / 11.0f));
+
+  // Warm up the untried edges along `root -> n1 -> n2 -> parent` (3 TT syncs)
+  // before the 4th visit descends into `parent -> b_ka8` and hits 2-fold.
+  for (int i = 0; i < 3; ++i) {
+    Visit warmup = MakeVisit(root_origin);
+    ASSERT_EQ(engine->RunVisit(warmup, metrics, false),
+              SearchAlgorithm::RunResult::kCompleted);
+  }
+  ASSERT_EQ(metrics.two_fold_visits.load(), 0u);
+
+  // One 2-fold repetition visit via `root -> ... -> parent -> b_ka8` must blend
+  // only 1 visit of draw (8/12), NOT overwrite all 10 prior visits to 0.
+  Visit rep_visit = MakeVisit(root_origin);
+  ASSERT_EQ(engine->RunVisit(rep_visit, metrics, false),
+            SearchAlgorithm::RunResult::kCompleted);
+  EXPECT_EQ(metrics.two_fold_visits.load(), 1u);
+  engine->FillThinkingInfo(parent_origin, info);
+  EXPECT_EQ(info.score, CentipawnsFromQ(8.0f / 12.0f));
+
+  // Non-repetition path descends cleanly (no GetDivergentChildBackup ping-pong)
+  // and heals the edge back to +0.8.
+  Visit heal = MakeVisit(parent_origin);
+  ASSERT_EQ(engine->RunVisit(heal, metrics, false),
+            SearchAlgorithm::RunResult::kNeedsMaterialization);
+  EXPECT_EQ(heal.path.size(), 2u);
+  engine->BackupVisit(heal, {.q = 0.8f}, metrics, TerminalKind::kNonTerminal);
+  engine->FillThinkingInfo(parent_origin, info);
+  EXPECT_EQ(info.score, CentipawnsFromQ((12.0f * 0.8f) / 13.0f));
+
+  // Repeated 2-fold visits (e.g. after tree reuse) still converge `parent`
+  // steadily toward 0.0 (after 1 divergence refresh of `n2 -> parent` from the
+  // heal above).
+  for (int i = 0; i < 21; ++i) {
+    Visit v = MakeVisit(root_origin);
+    ASSERT_EQ(engine->RunVisit(v, metrics, false),
+              SearchAlgorithm::RunResult::kCompleted);
+  }
+  EXPECT_EQ(metrics.two_fold_visits.load(), 21u);
+  engine->FillThinkingInfo(parent_origin, info);
+  EXPECT_EQ(info.score, CentipawnsFromQ((12.0f * 0.8f) / 33.0f));
+}
+
+TEST(Lc5PuctTest, PuctDagThreeFoldDoesNotOverwriteSharedEdge) {
+  // Under HistoryKeyLength=0, `parent` (WK=h1, BK=b7, Black to move, r50=7,
+  // rep=0) is shared between a non-repetition line (`parent -> kb7_a8 ->
+  // child_rep0`) and a 3-fold repetition line (`parent -> kb7_a8 ->
+  // child_rep2`).
+  PositionHistory root_h;
+  root_h.Reset(Position::FromFen("k7/p7/P7/8/8/8/8/7K w - - 0 1"));
+  const Move w_kg1 = Move::White({kFileH, kRank1}, {kFileG, kRank1});
+  const Move b_kb8 = Move::White({kFileA, kRank1}, {kFileB, kRank1});
+  const Move w_kh1 = Move::White({kFileG, kRank1}, {kFileH, kRank1});
+  const Move b_ka8 = Move::White({kFileB, kRank1}, {kFileA, kRank1});
+  const Move b_kb7 = Move::White({kFileA, kRank1}, {kFileB, kRank2});
+  const Move b_kb7_a8 = Move::White({kFileB, kRank2}, {kFileA, kRank1});
+
+  // Start the 3-fold search after the first full cycle (at r50=4, rep=1) so
+  // `parent` (BK=b7, never seen before) has rep=0 and `parent -> b_kb7_a8` hits
+  // a 3-fold repetition (`rep=2`) at ply 4.
+  PositionHistory base_h = root_h;
+  base_h.Append(w_kg1);
+  base_h.Append(b_kb8);
+  base_h.Append(w_kh1);
+  base_h.Append(b_ka8);  // rep=1, r50=4
+  ASSERT_EQ(base_h.Last().GetRepetitions(), 1);
+
+  PositionHistory h = base_h;
+  const NodeKey base_key = MakeNodeKey(h, 0);
+  h.Append(w_kg1);
+  const NodeKey n1_key = MakeNodeKey(h, 0);
+  h.Append(b_kb7);
+  const NodeKey n2_key = MakeNodeKey(h, 0);
+  h.Append(w_kh1);
+  ASSERT_EQ(h.Last().GetRepetitions(), 0);
+  const NodeKey parent_key = MakeNodeKey(h, 0);
+  h.Append(b_kb7_a8);  // rep=2, r50=8
+  ASSERT_EQ(h.Last().GetRepetitions(), 2);
+  const NodeKey child_rep2_key = MakeNodeKey(h, 0);
+
+  PositionHistory parent_nonrep_h;
+  parent_nonrep_h.Reset(Position::FromFen("8/pk6/P7/8/8/8/8/7K b - - 7 4"));
+  ASSERT_EQ(MakeNodeKey(parent_nonrep_h, 0), parent_key);
+  PositionHistory child_nonrep_h = parent_nonrep_h;
+  child_nonrep_h.Append(b_kb7_a8);
+  const NodeKey child_rep0_key = MakeNodeKey(child_nonrep_h, 0);
+  ASSERT_NE(child_rep0_key, child_rep2_key);
+
+  const VisitOrigin base_origin{.key = base_key, .history = base_h};
+  const VisitOrigin parent_origin{.key = parent_key,
+                                  .history = parent_nonrep_h};
+
+  auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/false,
+                                     /*history_key_length=*/0);
+  Metrics metrics;
+  ASSERT_TRUE(engine->InsertNode(
+      base_key, {.leaf = {.q = 0.0f}, .moves = {w_kg1}, .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(
+      n1_key, {.leaf = {.q = 0.0f}, .moves = {b_kb7}, .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(
+      n2_key, {.leaf = {.q = 0.0f}, .moves = {w_kh1}, .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(
+      parent_key,
+      {.leaf = {.q = 0.0f}, .moves = {b_kb7_a8}, .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(
+      child_rep0_key,
+      {.leaf = {.q = -0.8f}, .moves = {w_kg1}, .priors = {1.0f}}));
+
+  // Build 10 visits on `parent -> b_kb7_a8 -> child_rep0` at edge Q = +0.8.
+  Visit sync = MakeVisit(parent_origin);
+  ASSERT_EQ(engine->RunVisit(sync, metrics, false),
+            SearchAlgorithm::RunResult::kCompleted);
+  for (int i = 0; i < 9; ++i) {
+    Visit v = MakeVisit(parent_origin);
+    ASSERT_EQ(engine->RunVisit(v, metrics, false),
+              SearchAlgorithm::RunResult::kNeedsMaterialization);
+    engine->BackupVisit(v, {.q = 0.8f}, metrics, TerminalKind::kNonTerminal);
+  }
+  ThinkingInfo info;
+  engine->FillThinkingInfo(parent_origin, info);
+  EXPECT_EQ(info.score, CentipawnsFromQ(8.0f / 11.0f));
+
+  // Warm up the untried edges along `base -> n1 -> n2 -> parent` (3 TT syncs).
+  for (int i = 0; i < 3; ++i) {
+    Visit warmup = MakeVisit(base_origin);
+    ASSERT_EQ(engine->RunVisit(warmup, metrics, false),
+              SearchAlgorithm::RunResult::kCompleted);
+  }
+
+  // First 3-fold visit materializes `child_rep2` and backs up via BackupVisit
+  // with TerminalKind::kRepetition: blends 1 visit of draw (8/12).
+  Visit rep3_first = MakeVisit(base_origin);
+  ASSERT_EQ(engine->RunVisit(rep3_first, metrics, false),
+            SearchAlgorithm::RunResult::kNeedsMaterialization);
+  ASSERT_EQ(rep3_first.tip_node_key, child_rep2_key);
+  ASSERT_TRUE(engine->InsertNode(
+      child_rep2_key, {.terminal = TerminalKind::kRepetition,
+                       .leaf = TerminalValue(TerminalKind::kRepetition),
+                       .moves = {},
+                       .priors = {}}));
+  engine->BackupVisit(rep3_first, TerminalValue(TerminalKind::kRepetition),
+                      metrics, TerminalKind::kRepetition);
+  engine->FillThinkingInfo(parent_origin, info);
+  EXPECT_EQ(info.score, CentipawnsFromQ(8.0f / 12.0f));
+
+  // Second 3-fold visit hits the materialized terminal `child_rep2`
+  // (kNodeTerminal -> BackupLeaf): also blends 1 visit of draw (8/13).
+  Visit rep3_second = MakeVisit(base_origin);
+  ASSERT_EQ(engine->RunVisit(rep3_second, metrics, false),
+            SearchAlgorithm::RunResult::kCompleted);
+  engine->FillThinkingInfo(parent_origin, info);
+  EXPECT_EQ(info.score, CentipawnsFromQ(8.0f / 13.0f));
+}
+
 }  // namespace
 }  // namespace lczero::lc5
 

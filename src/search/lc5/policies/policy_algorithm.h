@@ -171,7 +171,7 @@ class PolicyAlgorithm final : public SearchAlgorithm {
                      typename GameGraph<P>::EvictScanResult scan,
                      Metrics* metrics);
   void Backup(const Visit& visit, const VisitValue& value, bool exact,
-              bool update_leaf, Metrics& metrics);
+              bool update_leaf, bool is_repetition, Metrics& metrics);
   void BackupPath(const Visit& visit, typename P::BackupValue backup,
                   size_t leaf_steps, Metrics& metrics);
 
@@ -231,7 +231,7 @@ SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(
       metrics.terminal_visits.fetch_add(1);
       metrics.two_fold_visits.fetch_add(1);
       Backup(visit, TerminalValue(TerminalKind::kRepetition), /*exact=*/false,
-             /*update_leaf=*/false, metrics);
+             /*update_leaf=*/false, /*is_repetition=*/true, metrics);
       return RunResult::kCompleted;
     }
     ++selection_steps;
@@ -246,12 +246,15 @@ SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(
       case SelectResult::kNodeTerminal:
         metrics.terminal_visits.fetch_add(1);
         Backup(visit, TerminalValue(selection.terminal),
-               IsExact(selection.terminal), /*update_leaf=*/true, metrics);
+               IsExact(selection.terminal), /*update_leaf=*/true,
+               /*is_repetition=*/selection.terminal ==
+                   TerminalKind::kRepetition,
+               metrics);
         return RunResult::kCompleted;
       case SelectResult::kNodeProven:
         metrics.proven_visits.fetch_add(1);
         Backup(visit, selection.value, /*exact=*/true, /*update_leaf=*/true,
-               metrics);
+               /*is_repetition=*/false, metrics);
         return RunResult::kCompleted;
       case SelectResult::kNodeDiverged:
         assert(!visit.path.empty());
@@ -272,7 +275,8 @@ void PolicyAlgorithm<P>::BackupVisit(const Visit& visit,
   if (terminal != TerminalKind::kNonTerminal) {
     metrics.terminal_visits.fetch_add(1);
   }
-  Backup(visit, value, IsExact(terminal), /*update_leaf=*/false, metrics);
+  Backup(visit, value, IsExact(terminal), /*update_leaf=*/false,
+         /*is_repetition=*/terminal == TerminalKind::kRepetition, metrics);
 }
 
 template <typename P>
@@ -410,8 +414,8 @@ size_t PolicyAlgorithm<P>::FinishEvict(
 template <typename P>
 void PolicyAlgorithm<P>::Backup(const Visit& visit, const VisitValue& value,
                                 bool exact, bool update_leaf,
-                                Metrics& metrics) {
-  const auto leaf = P::MakeLeafBackup(value, exact);
+                                bool is_repetition, Metrics& metrics) {
+  const auto leaf = P::MakeLeafBackup(value, exact, is_repetition);
   const auto backup = update_leaf ? graph_.BackupLeaf(visit.tip_node_key, leaf)
                                         .value_or(P::MakeStaleBackup(leaf))
                                   : P::MakeSkipBackup(leaf);
