@@ -50,7 +50,7 @@ namespace lczero {
 namespace dag_classic {
 
 namespace {
-namespace neural_puct_res_impl = lczero::neural_puct_res::res_zm_r4_1400_mlp32;
+namespace neural_puct_res_impl = lczero::neural_puct_res::res_zm_r4_3700_r3dg_mlp32;
 
 // Fast <1e-5 accurate ln(a) for a > 0 (no libm call).
 inline float FastLogAccurate(float a) {
