@@ -1564,10 +1564,18 @@ TEST(Lc5SearchTest, QueuedBacklogCannotComputeAgainAfterStop) {
     for (const auto& [id, calls] : backend.calls_by_evaluator) {
       EXPECT_EQ(calls, 1u);
     }
-    EXPECT_EQ(backend.inputs.load(), 16u * evaluators);
-    EXPECT_EQ(engine->GetGraphSize(), 1u + 16u * evaluators);
+    const size_t inputs = backend.inputs.load();
+    if (evaluators == 1) {
+      EXPECT_EQ(inputs, 16u);
+    } else {
+      // With multiple evaluators, the first evaluator may flush a partial
+      // batch while the backend is idle before the others collect full batches.
+      EXPECT_GT(inputs, 0u);
+      EXPECT_LE(inputs, 16u * evaluators);
+    }
+    EXPECT_EQ(engine->GetGraphSize(), 1u + inputs);
     // Authorized batches back up their visits; the queued backlog cancels.
-    EXPECT_EQ(engine->GetNodeSummary(root.key).visits, 1u + 16u * evaluators);
+    EXPECT_EQ(engine->GetNodeSummary(root.key).visits, 1u + inputs);
     ExpectLegalBestmove(responder, root);
     ExpectNoLeakedReservations(*engine);
   }

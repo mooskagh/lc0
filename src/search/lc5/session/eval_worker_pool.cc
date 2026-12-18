@@ -114,13 +114,21 @@ std::optional<EvalWorkerPool::Batch> EvalWorkerPool::CollectBatch() {
     // fragmenting an accumulated backlog into single-job batches.
     if (!queued_jobs_.TryPopIf(&job, fits)) {
       // Immediate-only batches return their jobs instead of waiting on
-      // producers that need those cache results. The oldest job's deadline is
-      // absolute; zero disables it, but dependency starvation still flushes.
-      if (used == 0 || IsStopping()) break;
+      // producers that need those cache results. With multiple eval threads,
+      // flush immediately whenever no eval thread is executing
+      // ComputeBlocking() so the backend does not sit idle (matching
+      // dag_classic's ThreadIdlingThreshold). The oldest job's deadline is
+      // absolute; zero disables it, but dependency starvation or an idle
+      // backend still flushes.
+      if (used == 0 || IsStopping() || IsBackendIdle()) break;
       queued_jobs_.NotifyPredicateChanged();
       if (!queued_jobs_.PopUntil(
               &job, deadline,
-              [&] { return IsStopping() || AreVisitWorkersStarved(); }, fits)) {
+              [&] {
+                return IsStopping() || AreVisitWorkersStarved() ||
+                       IsBackendIdle();
+              },
+              fits)) {
         batch.collection_timed_out =
             std::chrono::steady_clock::now() >= deadline;
         break;
@@ -165,7 +173,11 @@ void EvalWorkerPool::EvaluateBatch(Batch batch) {
     }
     context_.metrics.evaluation_batches.fetch_add(1);
     context_.metrics.nn_evaluations.fetch_add(used);
+    active_evals_count_.fetch_add(1);
     batch.computation->ComputeBlocking();
+    if (active_evals_count_.fetch_sub(1) == 1) {
+      queued_jobs_.NotifyPredicateChanged();
+    }
     for (auto& job : batch.jobs) {
       for (auto& materialization : job->materializations) {
         if (materialization.state == Materialization::State::kQueued) {

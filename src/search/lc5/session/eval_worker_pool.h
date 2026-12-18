@@ -107,6 +107,10 @@ class EvalWorkerPool {
   // Predicates.
   bool IsStopping() const { return context_.stopping.load(); }
   bool AreVisitWorkersStarved() const;
+  bool IsBackendIdle() const {
+    return context_.settings.eval_threads > 1 &&
+           active_evals_count_.load() == 0;
+  }
 
   const Context context_;
 
@@ -119,6 +123,8 @@ class EvalWorkerPool {
   // Number of visit workers currently active (not blocked waiting for jobs to
   // return).
   std::atomic<size_t> producing_workers_;
+  // Number of eval threads currently executing ComputeBlocking().
+  std::atomic<size_t> active_evals_count_{0};
 
   std::vector<std::thread> threads_;
 };
