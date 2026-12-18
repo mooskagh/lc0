@@ -103,6 +103,14 @@ struct VisitWorkerInbox {
     absl::MutexLock lock(mutex);
     completions.push_back(std::move(job));
   }
+  // Enqueues a batch of completed jobs from an evaluator thread in one lock.
+  void AddCompletions(std::vector<std::unique_ptr<AsyncJob>>& jobs) {
+    if (jobs.empty()) return;
+    absl::MutexLock lock(mutex);
+    completions.reserve(completions.size() + jobs.size());
+    for (auto& job : jobs) completions.push_back(std::move(job));
+    jobs.clear();
+  }
   // Signals the worker thread to exit once the session is drained.
   void Shutdown() {
     absl::MutexLock lock(mutex);

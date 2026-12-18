@@ -27,6 +27,7 @@
 
 #include "search/lc5/session/eval_worker_pool.h"
 
+#include <absl/algorithm/container.h>
 #include <absl/synchronization/mutex.h>
 
 #include <cassert>
@@ -175,7 +176,7 @@ void EvalWorkerPool::EvaluateBatch(Batch batch) {
   }
   // Destroy the computation while the jobs it references are still alive.
   batch.computation.reset();
-  for (auto& job : batch.jobs) SendJobCompletion(std::move(job));
+  SendJobCompletions(batch.jobs);
 }
 
 bool EvalWorkerPool::AreVisitWorkersStarved() const {
@@ -192,6 +193,32 @@ bool EvalWorkerPool::AreVisitWorkersStarved() const {
 void EvalWorkerPool::SendJobCompletion(std::unique_ptr<AsyncJob> job) {
   context_.visit_worker_inboxes[job->worker].AddCompletion(std::move(job));
   context_.metrics.inbox_notifications.fetch_add(1);
+}
+
+void EvalWorkerPool::SendJobCompletions(
+    std::vector<std::unique_ptr<AsyncJob>>& jobs) {
+  if (jobs.empty()) return;
+  const size_t worker_count = context_.visit_worker_inboxes.size();
+  if (worker_count == 1) {
+    assert(absl::c_all_of(
+        jobs, [](const std::unique_ptr<AsyncJob>& job) { return job->worker == 0; }));
+    context_.visit_worker_inboxes[0].AddCompletions(jobs);
+    context_.metrics.inbox_notifications.fetch_add(1);
+    return;
+  }
+  std::vector<std::vector<std::unique_ptr<AsyncJob>>> per_worker_jobs(
+      worker_count);
+  for (auto& job : jobs) {
+    const size_t worker_index = job->worker;
+    per_worker_jobs[worker_index].push_back(std::move(job));
+  }
+  jobs.clear();
+  for (size_t worker_index = 0; worker_index < worker_count; ++worker_index) {
+    if (per_worker_jobs[worker_index].empty()) continue;
+    context_.visit_worker_inboxes[worker_index].AddCompletions(
+        per_worker_jobs[worker_index]);
+    context_.metrics.inbox_notifications.fetch_add(1);
+  }
 }
 
 }  // namespace lczero::lc5

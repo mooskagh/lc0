@@ -102,6 +102,7 @@ class EvalWorkerPool {
   // the completed AsyncJobs to their visit workers' inboxes.
   void EvaluateBatch(Batch batch);
   void SendJobCompletion(std::unique_ptr<AsyncJob> job);
+  void SendJobCompletions(std::vector<std::unique_ptr<AsyncJob>>& jobs);
 
   // Predicates.
   bool IsStopping() const { return context_.stopping.load(); }
