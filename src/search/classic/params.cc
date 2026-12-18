@@ -529,6 +529,16 @@ const OptionId BaseSearchParams::kGarbageCollectionDelayId{
     "garbage-collection-delay", "GarbageCollectionDelay",
     "The percentage of expected move time until garbage collection start. "
     "Delay lets search find transpositions to freed search tree branches."};
+const OptionId BaseSearchParams::kEffDepthGammaId{
+    "effdepth-gamma", "EffDepthGamma",
+    "Discount factor gamma in [0, 0.99] for incremental effective depth "
+    "effdepth(node) = I(n>0) + gamma * sum_c P(c) * effdepth(c)."};
+const OptionId BaseSearchParams::kEffDepthPowerId{
+    "effdepth-power", "EffDepthPower",
+    "Power-law exponent p_ed for P_eff = P * (1 + effdepth)^(-p_ed)."};
+const OptionId BaseSearchParams::kEffDepthExpId{
+    "effdepth-exp", "EffDepthExp",
+    "Exponential damping k_exp for P_eff = P * exp(-k_exp * effdepth)."};
 
 const OptionId SearchParams::kMaxPrefetchBatchId{
     "max-prefetch", "MaxPrefetch",
@@ -631,6 +641,9 @@ void BaseSearchParams::Populate(OptionsParser* options) {
   options->Add<FloatOption>(kUCIRatingAdvId, -10000.0f, 10000.0f) = 0.0f;
   options->Add<BoolOption>(kSearchSpinBackoffId) = false;
   options->Add<FloatOption>(kGarbageCollectionDelayId, 0.0f, 100.0f) = 10.0f;
+  options->Add<FloatOption>(kEffDepthGammaId, 0.0f, 0.99f) = 0.894f;
+  options->Add<FloatOption>(kEffDepthPowerId, -1.0f, 2.0f) = 0.189f;
+  options->Add<FloatOption>(kEffDepthExpId, -1.0f, 2.0f) = 0.0f;
 }
 
 void SearchParams::Populate(OptionsParser* options) {
@@ -725,7 +738,10 @@ BaseSearchParams::BaseSearchParams(const OptionsDict& options)
       kMaxCollisionVisitsScalingPower(
           options.Get<float>(kMaxCollisionVisitsScalingPowerId)),
       kSearchSpinBackoff(options_.Get<bool>(kSearchSpinBackoffId)),
-      kGarbageCollectionDelay(options_.Get<float>(kGarbageCollectionDelayId)) {}
+      kGarbageCollectionDelay(options_.Get<float>(kGarbageCollectionDelayId)),
+      kEffDepthGamma(options_.Get<float>(kEffDepthGammaId)),
+      kEffDepthPower(options_.Get<float>(kEffDepthPowerId)),
+      kEffDepthExp(options_.Get<float>(kEffDepthExpId)) {}
 
 SearchParams::SearchParams(const OptionsDict& options)
     : BaseSearchParams(options),

@@ -162,6 +162,9 @@ class BaseSearchParams {
   float GetGarbageCollectionDelay() const {
     return kGarbageCollectionDelay;
   }
+  float GetEffDepthGamma() const { return kEffDepthGamma; }
+  float GetEffDepthPower() const { return kEffDepthPower; }
+  float GetEffDepthExp() const { return kEffDepthExp; }
 
   // Search parameter IDs.
   static const OptionId kMiniBatchSizeId;
@@ -231,6 +234,9 @@ class BaseSearchParams {
   static const OptionId kUCIRatingAdvId;
   static const OptionId kSearchSpinBackoffId;
   static const OptionId kGarbageCollectionDelayId;
+  static const OptionId kEffDepthGammaId;
+  static const OptionId kEffDepthPowerId;
+  static const OptionId kEffDepthExpId;
 
  protected:
   const OptionsDict& options_;
@@ -290,6 +296,9 @@ class BaseSearchParams {
   const float kMaxCollisionVisitsScalingPower;
   const bool kSearchSpinBackoff;
   const float kGarbageCollectionDelay;
+  const float kEffDepthGamma;
+  const float kEffDepthPower;
+  const float kEffDepthExp;
 };
 
 class SearchParams : public BaseSearchParams {

@@ -549,6 +549,8 @@ class LowNode {
   float GetWL() const { return wl_; }
   float GetD() const { return d_; }
   float GetM() const { return m_; }
+  float GetEffDepth() const { return effdepth_; }
+  void AddEffDepth(float delta) { effdepth_ += delta; }
 
   // Returns whether the node is known to be draw/loss/win.
   bool IsTerminal() const { return terminal_type_ != Terminal::NonTerminal; }
@@ -646,6 +648,8 @@ class LowNode {
   // 4 byte fields.
   // Estimated remaining plies.
   float m_ = 0.0f;
+  // Incremental effective depth: I(n > 0) + gamma * sum_c P(c) * effdepth(c).
+  float effdepth_ = 0.0f;
   // How many completed visits this node had.
   uint32_t n_ = 0;
 

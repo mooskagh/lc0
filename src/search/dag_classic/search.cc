@@ -1774,6 +1774,11 @@ void SearchWorker::PickNodesToExtendTask(
           ComputeCpuct(params_, node->GetTotalVisits(), is_root_node);
       const float puct_mult =
           cpuct * std::sqrt(std::max(node->GetChildrenVisits(), 1u));
+      const float effdepth_power = params_.GetEffDepthPower();
+      const float effdepth_exp = params_.GetEffDepthExp();
+      const bool use_effdepth =
+          (effdepth_power != 0.0f || effdepth_exp != 0.0f);
+      std::array<float, 256> current_eff_p;
       int cache_filled_idx = -1;
       int parent_max_limit = max_limit;
       int collision_left = cur_limit;
@@ -1795,12 +1800,26 @@ void SearchWorker::PickNodesToExtendTask(
             }
             current_nstarted[idx] = cur_iters[idx].GetNStarted();
             visits_to_perform[idx] = CurrentPath(0, 0, 0, 0, idx);
+            float p_eff = cur_iters[idx].GetP();
+            if (use_effdepth && cur_iters[idx].HasNode()) {
+              const auto& cln = cur_iters[idx].node()->GetLowNode();
+              const float ed = cln ? cln->GetEffDepth() : 0.0f;
+              if (ed > 0.0f) {
+                if (effdepth_power != 0.0f) {
+                  p_eff *= std::exp(-effdepth_power * std::log1p(ed));
+                }
+                if (effdepth_exp != 0.0f) {
+                  p_eff *= std::exp(-effdepth_exp * ed);
+                }
+              }
+            }
+            current_eff_p[idx] = p_eff;
           }
           int nstarted = current_nstarted[idx];
           const float util = current_util[idx];
           if (idx > cache_filled_idx) {
             current_score[idx] =
-                cur_iters[idx].GetP() * puct_mult / (1 + nstarted) + util;
+                current_eff_p[idx] * puct_mult / (1 + nstarted) + util;
             cache_filled_idx++;
           }
           if (is_root_node) {
@@ -1848,7 +1867,7 @@ void SearchWorker::PickNodesToExtendTask(
           if (best_without_u < second_best) {
             const auto n1 = current_nstarted[best_idx] + 1;
             estimated_visits_to_change_best = static_cast<int>(
-                std::max(1.0f, std::min(cur_iters[best_idx].GetP() * puct_mult /
+                std::max(1.0f, std::min(current_eff_p[best_idx] * puct_mult /
                                                 (second_best - best_without_u) -
                                             n1 + 1,
                                         1e9f)));
@@ -1877,7 +1896,7 @@ void SearchWorker::PickNodesToExtendTask(
           Node* child_node = best_edge.GetOrSpawnNode(/* parent */ node);
           child_node->IncrementNInFlight(new_visits);
           current_nstarted[best_idx] += new_visits;
-          current_score[best_idx] = cur_iters[best_idx].GetP() * puct_mult /
+          current_score[best_idx] = current_eff_p[best_idx] * puct_mult /
                                         (1 + current_nstarted[best_idx]) +
                                     current_util[best_idx];
           continue;
@@ -1900,7 +1919,7 @@ void SearchWorker::PickNodesToExtendTask(
             child_node->IncrementNInFlight(new_visits);
             current_nstarted[best_idx] += new_visits;
           }
-          current_score[best_idx] = cur_iters[best_idx].GetP() * puct_mult /
+          current_score[best_idx] = current_eff_p[best_idx] * puct_mult /
                                         (1 + current_nstarted[best_idx]) +
                                     current_util[best_idx];
         } else {
@@ -2269,6 +2288,22 @@ void SearchWorker::DoBackupUpdateSingleNode(
   float d_delta = 0.0f;
   float m_delta = 0.0f;
 
+  // Incremental effdepth backup: effdepth(u) = I(n>0) + gamma * sum_c P(c)*ed(c).
+  const bool use_effdepth =
+      (params_.GetEffDepthPower() != 0.0f || params_.GetEffDepthExp() != 0.0f);
+  const float effdepth_gamma = params_.GetEffDepthGamma();
+  float ed_delta = 0.0f;
+  if (use_effdepth) {
+    if (nl && nl->GetN() == 0) {
+      nl->AddEffDepth(1.0f);
+      ed_delta = 1.0f;
+    } else if (!nl && n->GetN() == 0) {
+      ed_delta = 1.0f;
+    } else if (n->GetN() == 0 && nl && nl->GetN() > 0) {
+      ed_delta = nl->GetEffDepth();
+    }
+  }
+
   // Update the low node at the start of the backup path first, but only visit
   // it the first time that backup sees it.
   if (nl && nl->GetN() == 0) {
@@ -2315,6 +2350,10 @@ void SearchWorker::DoBackupUpdateSingleNode(
     if (++it == path.crend()) break;
     auto [p, pr, pm] = *it;
     const auto& pl = p->GetLowNode();
+    if (ed_delta >= 1e-6f) {
+      ed_delta *= effdepth_gamma * n->GetP();
+      if (ed_delta >= 1e-6f) pl->AddEffDepth(ed_delta);
+    }
 
     assert(!p->IsTerminal() ||
            (p->IsTerminal() && pl->IsTerminal() && p->GetWL() == -pl->GetWL() &&
