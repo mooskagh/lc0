@@ -162,6 +162,9 @@ class BaseSearchParams {
   float GetGarbageCollectionDelay() const {
     return kGarbageCollectionDelay;
   }
+  float GetPosteriorAlpha() const { return kPosteriorAlpha; }
+  float GetPosteriorWeight() const { return kPosteriorWeight; }
+  float GetPosteriorSigmaC() const { return kPosteriorSigmaC; }
 
   // Search parameter IDs.
   static const OptionId kMiniBatchSizeId;
@@ -231,6 +234,9 @@ class BaseSearchParams {
   static const OptionId kUCIRatingAdvId;
   static const OptionId kSearchSpinBackoffId;
   static const OptionId kGarbageCollectionDelayId;
+  static const OptionId kPosteriorAlphaId;
+  static const OptionId kPosteriorWeightId;
+  static const OptionId kPosteriorSigmaCId;
 
  protected:
   const OptionsDict& options_;
@@ -290,6 +296,9 @@ class BaseSearchParams {
   const float kMaxCollisionVisitsScalingPower;
   const bool kSearchSpinBackoff;
   const float kGarbageCollectionDelay;
+  const float kPosteriorAlpha;
+  const float kPosteriorWeight;
+  const float kPosteriorSigmaC;
 };
 
 class SearchParams : public BaseSearchParams {

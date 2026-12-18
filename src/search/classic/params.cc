@@ -529,6 +529,18 @@ const OptionId BaseSearchParams::kGarbageCollectionDelayId{
     "garbage-collection-delay", "GarbageCollectionDelay",
     "The percentage of expected move time until garbage collection start. "
     "Delay lets search find transpositions to freed search tree branches."};
+const OptionId BaseSearchParams::kPosteriorAlphaId{
+    "posterior-alpha", "PosteriorAlpha",
+    "Scale factor for QuantPosteriorMLP signed Q* bias correction delta_q on "
+    "visited children."};
+const OptionId BaseSearchParams::kPosteriorWeightId{
+    "posterior-weight", "PosteriorWeight",
+    "Blend weight w in [0, 1] replacing U_puct with posterior sigma_q "
+    "exploration on visited children."};
+const OptionId BaseSearchParams::kPosteriorSigmaCId{
+    "posterior-sigma-c", "PosteriorSigmaC",
+    "Exploration multiplier c_s on QuantPosteriorMLP sigma_q for visited "
+    "children."};
 
 const OptionId SearchParams::kMaxPrefetchBatchId{
     "max-prefetch", "MaxPrefetch",
@@ -631,6 +643,9 @@ void BaseSearchParams::Populate(OptionsParser* options) {
   options->Add<FloatOption>(kUCIRatingAdvId, -10000.0f, 10000.0f) = 0.0f;
   options->Add<BoolOption>(kSearchSpinBackoffId) = false;
   options->Add<FloatOption>(kGarbageCollectionDelayId, 0.0f, 100.0f) = 10.0f;
+  options->Add<FloatOption>(kPosteriorAlphaId, 0.0f, 2.0f) = 0.5f;
+  options->Add<FloatOption>(kPosteriorWeightId, 0.0f, 1.0f) = 0.5f;
+  options->Add<FloatOption>(kPosteriorSigmaCId, 0.0f, 4.0f) = 1.0f;
 }
 
 void SearchParams::Populate(OptionsParser* options) {
@@ -725,7 +740,10 @@ BaseSearchParams::BaseSearchParams(const OptionsDict& options)
       kMaxCollisionVisitsScalingPower(
           options.Get<float>(kMaxCollisionVisitsScalingPowerId)),
       kSearchSpinBackoff(options_.Get<bool>(kSearchSpinBackoffId)),
-      kGarbageCollectionDelay(options_.Get<float>(kGarbageCollectionDelayId)) {}
+      kGarbageCollectionDelay(options_.Get<float>(kGarbageCollectionDelayId)),
+      kPosteriorAlpha(options_.Get<float>(kPosteriorAlphaId)),
+      kPosteriorWeight(options_.Get<float>(kPosteriorWeightId)),
+      kPosteriorSigmaC(options_.Get<float>(kPosteriorSigmaCId)) {}
 
 SearchParams::SearchParams(const OptionsDict& options)
     : BaseSearchParams(options),

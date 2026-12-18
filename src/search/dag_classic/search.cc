@@ -33,6 +33,8 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <iterator>
@@ -40,6 +42,7 @@
 #include <thread>
 
 #include "search/dag_classic/node.h"
+#include "search/dag_classic/posterior_qstar_mlp32_qat.h"
 #include "utils/fastmath.h"
 #include "utils/random.h"
 #include "utils/spinhelper.h"
@@ -49,6 +52,151 @@ namespace lczero {
 namespace dag_classic {
 
 namespace {
+namespace posterior_qstar_impl =
+    lczero::neural_puct_posterior::posterior_qstar_mlp32_qat;
+
+// Fast <1e-5 accurate ln(a) for a > 0 (no libm call).
+inline float FastLogAccurate(float a) {
+  uint32_t tmp;
+  std::memcpy(&tmp, &a, sizeof(float));
+  const int32_t expb = static_cast<int32_t>(tmp >> 23) - 127;
+  tmp = (tmp & 0x7fffffu) | (0x7fu << 23);
+  float m;
+  std::memcpy(&m, &tmp, sizeof(float));
+  const float t = (m - 1.0f) / (m + 1.0f);
+  const float t2 = t * t;
+  const float ln_m = t * (2.0f + t2 * (0.6666667f + t2 * 0.4f));
+  return ln_m + static_cast<float>(expb) * 0.69314718f;
+}
+
+// Evaluates QuantPosteriorMLP (27->32->32->2 int8 QAT, pure Q* Gaussian NLL)
+// on visited children when node->GetN() >= 8. Adds alpha * delta_q to
+// current_util[idx] and stores w * c_s * sigma_q * sqrt(edge_n + 1) in
+// posterior_sigma_num[idx] (0.0f for unvisited edges).
+inline bool ApplyPosteriorQStarToVisited(Node* node, float draw_score,
+                                         float visited_pol, float alpha,
+                                         float w, float c_s,
+                                         float* current_util,
+                                         float* posterior_sigma_num) {
+  if (static_cast<int32_t>(node->GetN()) < posterior_qstar_impl::kMinRootN ||
+      (alpha == 0.0f && w == 0.0f)) {
+    return false;
+  }
+
+  const int num_edges = node->GetNumEdges();
+  std::array<int, 256> vis_idx;
+  std::array<float, 256> vis_p;
+  std::array<int32_t, 256> vis_n;
+  std::array<float, 256> vis_q;
+  std::array<float, 256> vis_d;
+
+  int num_visited = 0;
+  float max_q = -2.0f;
+  float second_q = -2.0f;
+  for (Node* child : node->VisitedNodes()) {
+    const float q = child->GetQ(draw_score);
+    vis_idx[num_visited] = child->Index();
+    vis_p[num_visited] = child->GetP();
+    vis_n[num_visited] = static_cast<int32_t>(child->GetN());
+    vis_q[num_visited] = q;
+    vis_d[num_visited] = child->GetD();
+    ++num_visited;
+    if (q > max_q) {
+      second_q = max_q;
+      max_q = q;
+    } else if (q > second_q) {
+      second_q = q;
+    }
+  }
+  if (num_visited == 0) return false;
+
+  if (w > 0.0f) {
+    for (int i = 0; i < num_edges; ++i) posterior_sigma_num[i] = 0.0f;
+  }
+
+  const float root_n_f = static_cast<float>(node->GetChildrenVisits());
+  const float inv_rn_p1 = 1.0f / (root_n_f + 1.0f);
+  const float root_q = -node->GetQ(-draw_score);
+  const float root_d = node->GetD();
+  const float vp_clamped = std::clamp(visited_pol, 0.0f, 1.0f);
+  const float fpu_val =
+      root_q - posterior_qstar_impl::kFeatureFpuReduction * std::sqrt(vp_clamped);
+  const float eff_max_q = max_q;
+  const float eff_second_q = (num_visited >= 2) ? second_q : eff_max_q;
+  const float top2_gap = std::clamp(eff_max_q - eff_second_q, 0.0f, 2.0f);
+  const float log_rn = FastLogAccurate(root_n_f + 1.0f) * 0.125f;
+  const float sqrt_rn = std::sqrt(root_n_f);
+  const float sqrt_rn_norm = sqrt_rn / (1.0f + sqrt_rn);
+  const float log_ne =
+      FastLogAccurate(std::max(static_cast<float>(num_edges), 1.0f) + 1.0f) *
+      0.2f;
+  const float sqrt_rn_p1 = std::sqrt(root_n_f + 1.0f);
+
+  float unc_q1 = max_q;
+  float unc_q2 = (num_visited >= 2) ? second_q : -1e9f;
+  const int num_unvisited = num_edges - num_visited;
+  for (int u = 0; u < std::min(num_unvisited, 2); ++u) {
+    if (fpu_val > unc_q1) {
+      unc_q2 = unc_q1;
+      unc_q1 = fpu_val;
+    } else if (fpu_val > unc_q2) {
+      unc_q2 = fpu_val;
+    }
+  }
+  if (num_edges < 2) unc_q2 = unc_q1;
+  const float unc_leader_gap = std::clamp(unc_q1 - unc_q2, 0.0f, 2.0f);
+
+  float root_feats[posterior_qstar_impl::kNumRootPrefixFeatures] = {
+      root_q, root_d, log_rn, sqrt_rn_norm, log_ne, vp_clamped, top2_gap};
+  int32_t root_pre[posterior_qstar_impl::kHiddenDim];
+  posterior_qstar_impl::PrecomputeRoot(root_feats, root_pre);
+
+  float edge_feats[posterior_qstar_impl::kNumFeatures];
+  const float wc = w * c_s;
+  for (int i = 0; i < num_visited; ++i) {
+    const float prior = vis_p[i];
+    const float en_f = static_cast<float>(vis_n[i]);
+    const float q_eff = vis_q[i];
+    const float d_eff = vis_d[i];
+    const float u = prior * sqrt_rn_p1 / (1.0f + en_f);
+    const float non_draw = std::clamp(1.0f - d_eff, 0.0f, 1.0f);
+
+    edge_feats[7] = prior;
+    edge_feats[8] =
+        std::clamp(FastLogAccurate(std::max(prior, 1e-6f)) * 0.1f, -2.0f, 0.0f);
+    edge_feats[9] = 1.0f;
+    edge_feats[10] = q_eff;
+    edge_feats[11] = d_eff;
+    edge_feats[12] = q_eff - root_q;
+    edge_feats[13] = std::clamp(q_eff - eff_max_q, -2.0f, 2.0f);
+    edge_feats[14] = FastLogAccurate(en_f + 1.0f) * 0.125f;
+    edge_feats[15] = en_f * inv_rn_p1;
+    edge_feats[16] = 1.0f / std::sqrt(std::max(en_f, 1.0f));
+    edge_feats[17] = 0.0f;
+    edge_feats[18] = std::clamp(u, 0.0f, 4.0f) * 0.5f;
+    edge_feats[19] = FastLogAccurate(std::max(u, 0.0f) + 1.0f) * 0.25f;
+    edge_feats[20] = 1.0f / std::sqrt(en_f + 1.0f);
+    edge_feats[21] = std::clamp(1.0f - q_eff * q_eff, 0.0f, 1.0f);
+    edge_feats[22] =
+        std::clamp(non_draw * non_draw - q_eff * q_eff, 0.0f, 1.0f);
+    edge_feats[23] = non_draw;
+    edge_feats[24] = std::clamp(q_eff - unc_q1, -2.0f, 2.0f);
+    edge_feats[25] = unc_leader_gap;
+    edge_feats[26] = (q_eff >= unc_q1 - 1e-7f) ? 1.0f : 0.0f;
+
+    float delta_q = 0.0f;
+    float sigma_q = 0.0f;
+    posterior_qstar_impl::EvalEdge(root_pre, edge_feats, &delta_q, &sigma_q);
+
+    const int idx = vis_idx[i];
+    if (alpha > 0.0f) current_util[idx] += alpha * delta_q;
+    if (w > 0.0f) {
+      posterior_sigma_num[idx] = wc * sigma_q * std::sqrt(en_f + 1.0f);
+    }
+  }
+  return w > 0.0f;
+}
+
 // Maximum delay between outputting "uci info" when nothing interesting happens.
 const int kUciInfoMinimumFrequencyMs = 5000;
 
@@ -1764,6 +1912,14 @@ void SearchWorker::PickNodesToExtendTask(
       }
       const float fpu =
           GetFpu(params_, node, is_root_node, draw_score, visited_pol);
+      const float posterior_alpha = params_.GetPosteriorAlpha();
+      const float posterior_w = params_.GetPosteriorWeight();
+      const float posterior_c_s = params_.GetPosteriorSigmaC();
+      std::array<float, 256> posterior_sigma_num;
+      const bool use_posterior_sigma = ApplyPosteriorQStarToVisited(
+          node, draw_score, visited_pol, posterior_alpha, posterior_w,
+          posterior_c_s, current_util.data(), posterior_sigma_num.data());
+      const float one_minus_posterior_w = 1.0f - posterior_w;
       for (int i = 0; i < max_needed; i++) {
         if (current_util[i] == std::numeric_limits<float>::lowest()) {
           current_util[i] = fpu + m_evaluator.GetDefaultMUtility();
@@ -1774,6 +1930,18 @@ void SearchWorker::PickNodesToExtendTask(
           ComputeCpuct(params_, node->GetTotalVisits(), is_root_node);
       const float puct_mult =
           cpuct * std::sqrt(std::max(node->GetChildrenVisits(), 1u));
+      const auto compute_edge_score = [&](int idx, int nstarted) -> float {
+        const float util = current_util[idx];
+        const float u_puct =
+            cur_iters[idx].GetP() * puct_mult / (1 + nstarted);
+        if (use_posterior_sigma && posterior_sigma_num[idx] > 0.0f) {
+          return one_minus_posterior_w * u_puct +
+                 posterior_sigma_num[idx] /
+                     std::sqrt(static_cast<float>(1 + nstarted)) +
+                 util;
+        }
+        return u_puct + util;
+      };
       int cache_filled_idx = -1;
       int parent_max_limit = max_limit;
       int collision_left = cur_limit;
@@ -1799,8 +1967,7 @@ void SearchWorker::PickNodesToExtendTask(
           int nstarted = current_nstarted[idx];
           const float util = current_util[idx];
           if (idx > cache_filled_idx) {
-            current_score[idx] =
-                cur_iters[idx].GetP() * puct_mult / (1 + nstarted) + util;
+            current_score[idx] = compute_edge_score(idx, nstarted);
             cache_filled_idx++;
           }
           if (is_root_node) {
@@ -1847,11 +2014,22 @@ void SearchWorker::PickNodesToExtendTask(
           int estimated_visits_to_change_best = std::numeric_limits<int>::max();
           if (best_without_u < second_best) {
             const auto n1 = current_nstarted[best_idx] + 1;
-            estimated_visits_to_change_best = static_cast<int>(
-                std::max(1.0f, std::min(cur_iters[best_idx].GetP() * puct_mult /
-                                                (second_best - best_without_u) -
-                                            n1 + 1,
-                                        1e9f)));
+            const float gap = second_best - best_without_u;
+            if (use_posterior_sigma && posterior_sigma_num[best_idx] > 0.0f) {
+              const float a =
+                  one_minus_posterior_w * cur_iters[best_idx].GetP() * puct_mult;
+              const float b = posterior_sigma_num[best_idx];
+              const float y =
+                  (b + std::sqrt(b * b + 4.0f * gap * a)) / (2.0f * gap);
+              estimated_visits_to_change_best = static_cast<int>(
+                  std::max(1.0f, std::min(y * y - n1 + 1.0f, 1e9f)));
+            } else {
+              estimated_visits_to_change_best = static_cast<int>(
+                  std::max(1.0f, std::min(cur_iters[best_idx].GetP() *
+                                                  puct_mult / gap -
+                                              n1 + 1,
+                                          1e9f)));
+            }
           }
           second_best_edge.Reset();
           max_limit = std::min(max_limit, estimated_visits_to_change_best);
@@ -1877,9 +2055,8 @@ void SearchWorker::PickNodesToExtendTask(
           Node* child_node = best_edge.GetOrSpawnNode(/* parent */ node);
           child_node->IncrementNInFlight(new_visits);
           current_nstarted[best_idx] += new_visits;
-          current_score[best_idx] = cur_iters[best_idx].GetP() * puct_mult /
-                                        (1 + current_nstarted[best_idx]) +
-                                    current_util[best_idx];
+          current_score[best_idx] =
+              compute_edge_score(best_idx, current_nstarted[best_idx]);
           continue;
         }
 
@@ -1900,9 +2077,8 @@ void SearchWorker::PickNodesToExtendTask(
             child_node->IncrementNInFlight(new_visits);
             current_nstarted[best_idx] += new_visits;
           }
-          current_score[best_idx] = cur_iters[best_idx].GetP() * puct_mult /
-                                        (1 + current_nstarted[best_idx]) +
-                                    current_util[best_idx];
+          current_score[best_idx] =
+              compute_edge_score(best_idx, current_nstarted[best_idx]);
         } else {
           // We found a collision. Remaining visits go here.
           visits_to_perform[best_idx] += cur_limit;
