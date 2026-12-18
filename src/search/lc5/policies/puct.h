@@ -202,15 +202,16 @@ size_t PuctPolicy<Self>::PickEdgeToVisit(const Node<Self>& node,
   assert(!node.edges.empty());
   const NodeStats& stats = node.stats;
 
-  // Started visits (completed plus in flight) count in the parent's totals,
-  // sqrt(N) and the FPU visited policy, as well as in the edge's own U.
-  // Only tried edges have been started, so the sums only need that prefix.
-  uint64_t children_visits_started = 0;
+  // Completed visits count in the parent's totals, sqrt(N) and the FPU visited
+  // policy; in-flight visits apply virtual loss only through each edge's own
+  // denominator (1 + VisitsStarted()), matching dag_classic. Only tried edges
+  // can have completed visits, so the sums only need that prefix.
+  uint64_t children_visits = 0;
   float visited_policy = 0.0f;
   for (size_t i = 0; i < node.tried.size(); ++i) {
-    const uint32_t n = node.tried[i].VisitsStarted();
-    children_visits_started += n;
-    if (n > 0) visited_policy += node.edges[i].prior;
+    const uint32_t visits = node.tried[i].stats.visits;
+    children_visits += visits;
+    if (visits > 0) visited_policy += node.edges[i].prior;
   }
 
   const float cpuct =
@@ -219,7 +220,7 @@ size_t PuctPolicy<Self>::PickEdgeToVisit(const Node<Self>& node,
           std::log((stats.visits + params.cpuct_base) / params.cpuct_base);
   const float puct_mult =
       cpuct * std::sqrt(static_cast<float>(
-                  std::max<uint64_t>(1, children_visits_started)));
+                  std::max<uint64_t>(1, children_visits)));
   const float fpu =
       params.fpu_strategy == FpuStrategy::kAbsolute
           ? params.fpu_value

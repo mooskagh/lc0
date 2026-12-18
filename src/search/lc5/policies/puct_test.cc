@@ -192,16 +192,31 @@ TEST(Lc5PuctTest, InFlightEdgeLosesUrgency) {
   EXPECT_EQ(TestPolicy::PickEdgeToVisit(node, TestParams()), 1u);
 }
 
-TEST(Lc5PuctTest, InFlightCountsInTotals) {
+TEST(Lc5PuctTest, InFlightExcludedFromTotalsAndVisitedPolicy) {
+  // Completed-only totals: sqrt(N) = 1, so edge A scores 0.25 + 0.5 / 5 = 0.35
+  // and edge B scores 0.3 * 1 = 0.3. (Counting in-flight in sqrt(N) would give
+  // sqrt(4) = 2: A = 0.45 vs B = 0.6.)
   Tried tried = MakeTried(1, 0.25f);
   tried.in_flight = 3;
   const Node node{.stats = {.visits = 2},
                   .edges = {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.3f)},
                   .tried = {tried}};
-  // Started totals: sqrt(N) = 2, edge A scores 0.25 + 0.5 * 2 / 5 = 0.45 and
-  // edge B 0.3 * 2 = 0.6. (Counting only completed visits, sqrt(N) = 1 would
-  // pick A: 0.35 against 0.3.)
-  EXPECT_EQ(TestPolicy::PickEdgeToVisit(node, TestParams()), 1u);
+  EXPECT_EQ(TestPolicy::PickEdgeToVisit(node, TestParams()), 0u);
+
+  // Completed-only visited_policy for FPU reduction: edge A has 0 completed
+  // visits and 1 in flight, edge B has 1 completed visit (q = -0.15).
+  // With completed-only visited_policy = 0.16, fpu = -0.5 * 0.4 = -0.20, so
+  // A scores -0.20 + 0.64 / 2 = 0.12 > C (0.0) > B (-0.07). (Including A's
+  // in-flight prior would give visited_policy = 0.80, fpu = -0.447, picking B.)
+  auto fpu_params = TestParams();
+  fpu_params.fpu_strategy = FpuStrategy::kReduction;
+  fpu_params.fpu_value = 0.5f;
+  const Node fpu_node{
+      .stats = {.visits = 2, .q = 0.0f},
+      .edges = {MakeEdge(kFileA, 0.64f), MakeEdge(kFileB, 0.16f),
+                MakeEdge(kFileC, 0.20f)},
+      .tried = {Tried{.in_flight = 1}, MakeTried(1, -0.15f)}};
+  EXPECT_EQ(TestPolicy::PickEdgeToVisit(fpu_node, fpu_params), 0u);
 }
 
 TEST(Lc5PuctTest, MovesLeftPrefersShorterWinsAndLongerLosses) {
