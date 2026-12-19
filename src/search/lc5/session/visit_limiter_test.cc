@@ -127,11 +127,11 @@ TEST(Lc5VisitLimiterTest, WaiterLimitPausesCollisionsWithoutStarvingLeaves) {
   active_waiters_count.store(3);
   EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 0u);
 
-  // On large trees, waiter_limit is capped at max_active_visits (64).
+  // Even on large trees, waiter_limit is capped at 4.
   metrics.visits_completed.store(10000);
-  active_waiters_count.store(63);
+  active_waiters_count.store(3);
   EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 1u);
-  active_waiters_count.store(64);
+  active_waiters_count.store(4);
   EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 0u);
   active_waiters_count.store(0);
   limiter.ReleaseVisits(12);
