@@ -431,7 +431,7 @@ void GiveExtraVisit(SearchAlgorithm& engine, const VisitOrigin& origin,
   Visit visit{
       .id = {}, .tip_node_history = origin.history, .tip_node_key = origin.key};
   Metrics ignored;
-  ASSERT_EQ(engine.RunVisit(visit, ignored, false),
+  ASSERT_EQ(engine.RunVisit(visit, ignored),
             SearchAlgorithm::RunResult::kNeedsMaterialization);
   engine.BackupVisit(visit, child_value, ignored, TerminalKind::kNonTerminal);
 }
@@ -741,7 +741,7 @@ TEST(Lc5SearchTest, WaitersDrainAndCountOnce) {
   }
 }
 
-TEST(Lc5SearchTest, WaiterReselectsAfterOwnerBackup) {
+TEST(Lc5SearchTest, WaiterCancelsAndReadmitsFromRootAfterOwnerBackup) {
   const auto root = Origin();
   const auto moves = root.history.Last().GetBoard().GenerateLegalMoves();
   for (const int threads : {1, 2}) {
@@ -767,11 +767,10 @@ TEST(Lc5SearchTest, WaiterReselectsAfterOwnerBackup) {
       session.Wait();
       ExpectIdleFinalOutput(responder, 3);
       const auto& final = responder.thinking.back();
-      // Owner + waiter on moves[0], then waiter suspends once more on moves[1]
-      // (reselected) or on moves[0]'s child.
+      // Owner + colliding waiter on moves[0] (waiter cancels and refunds its
+      // node budget), then a fresh root visit suspends on moves[1] or on
+      // moves[0]'s child.
       EXPECT_EQ(CommentMetric(final, "suspended"), 3u);
-      EXPECT_EQ(CommentMetric(final, "reselected"),
-                child_bad_for_root ? 1u : 0u);
       const NodeSummary stats = engine->GetNodeSummary(root.key);
       ASSERT_TRUE(stats.materialized);
       EXPECT_EQ(stats.visits, 3u);
@@ -888,7 +887,7 @@ TEST(Lc5SearchTest, TwoFoldDrawBacksUpToRoot) {
               .tip_node_history = origins.front().history,
               .tip_node_key = origins.front().key,
               .path = {}};
-  ASSERT_EQ(engine->RunVisit(visit, metrics, false),
+  ASSERT_EQ(engine->RunVisit(visit, metrics),
             SearchAlgorithm::RunResult::kNeedsMaterialization);
   ASSERT_EQ(visit.path.size(), kNodes);
   EXPECT_EQ(visit.tip_node_key, cur.key);

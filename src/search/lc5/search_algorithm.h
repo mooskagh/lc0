@@ -73,10 +73,9 @@ class SearchAlgorithm {
   virtual void Clear() = 0;
 
   // Advances `visit` until it completes (backed up and unreserved) or pauses at
-  // a missing `tip_node_key`. If `reselect_at_parent`, reselects at its parent.
+  // a missing `tip_node_key`.
   enum class RunResult { kCompleted, kNeedsMaterialization };
-  virtual RunResult RunVisit(Visit& visit, Metrics& metrics,
-                             bool reselect_at_parent) = 0;
+  virtual RunResult RunVisit(Visit& visit, Metrics& metrics) = 0;
   // Backs up `value` from `visit.tip_node_key` to root after InsertNode,
   // releasing all edge reservations.
   virtual void BackupVisit(const Visit& visit, const VisitValue& value,

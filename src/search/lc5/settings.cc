@@ -54,8 +54,8 @@ const OptionId kMaxBatchDelay{"max-batch-delay-ms", "MaxBatchDelayMs",
 const OptionId kActiveVisitsRatio{
     "active-visits-ratio", "ActiveVisitsRatio",
     "Collision waiters on in-flight materializations are limited to 1 plus "
-    "this fraction of the root's visits past 28, capped at min(4, "
-    "MaxActiveVisits); 0 disables the limit."};
+    "sqrt((root_visits - 28) * this), clamped to MaxActiveVisits; 0 disables "
+    "the limit."};
 const OptionId kGraphNodeLimit{
     "lc5-graph-node-limit", "Lc5GraphNodeLimit",
     "Lc5 graph nodes kept in RAM. Above it, stale and low-visit nodes are "

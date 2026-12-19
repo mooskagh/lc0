@@ -49,8 +49,6 @@ struct Metrics {
   std::atomic<uint64_t> visits_suspended{0};
   // Suspended visits that continued selecting below the now-materialized node.
   std::atomic<uint64_t> visits_resumed{0};
-  // Waiters that switched edges at their node's parent.
-  std::atomic<uint64_t> visits_reselected{0};
   std::atomic<uint64_t> terminal_visits{0};
   // Visits that backed up a proven node's value (StickyEndgames).
   std::atomic<uint64_t> proven_visits{0};

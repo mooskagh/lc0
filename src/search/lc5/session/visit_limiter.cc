@@ -55,22 +55,21 @@ void VisitLimiter::Stop() {
 
 size_t VisitLimiter::GetCurrentAllowedWaiters() const {
   if (config_.collision_waiter_ratio <= 0.0f) return config_.max_active_visits;
-  constexpr size_t kMaxWaiters = 4;
   const uint64_t tree_visits =
       config_.root_visits_at_start + metrics_.visits_completed.load();
   if (tree_visits <= kWaiterScalingStartVisits) return 1;
   const double limit =
-      1.0 +
-      std::round(static_cast<double>(tree_visits - kWaiterScalingStartVisits) *
-                 static_cast<double>(config_.collision_waiter_ratio));
-  return static_cast<size_t>(std::min<double>(
-      std::min(config_.max_active_visits, kMaxWaiters), limit));
+      1.0 + std::round(std::sqrt(
+                static_cast<double>(tree_visits - kWaiterScalingStartVisits) *
+                static_cast<double>(config_.collision_waiter_ratio)));
+  return static_cast<size_t>(
+      std::min<double>(config_.max_active_visits, limit));
 }
 
 size_t VisitLimiter::TryAcquireVisits(size_t worker, size_t count) {
   absl::MutexLock lock(mutex_);
   worker_waiting_[worker] = false;
-  if (IsAdmissionClosedLocked() || count == 0) return 0;
+  if (IsStopping() || count == 0) return 0;
 
   const size_t active_visits = active_visits_.load();
   const size_t available_visit_slots =
@@ -86,7 +85,10 @@ size_t VisitLimiter::TryAcquireVisits(size_t worker, size_t count) {
                                  std::max<size_t>(1, config_.workers))
                        : 0;
   }
-  const uint64_t remaining_budget = node_limit_.load() - total_admitted_count_;
+  const uint64_t node_limit = node_limit_.load();
+  const uint64_t remaining_budget =
+      total_admitted_count_ < node_limit ? node_limit - total_admitted_count_
+                                         : 0;
   const size_t granted = static_cast<size_t>(std::min<uint64_t>(
       {count, available_visit_slots, waiter_slack, remaining_budget}));
 
@@ -95,18 +97,23 @@ size_t VisitLimiter::TryAcquireVisits(size_t worker, size_t count) {
     total_admitted_count_ += granted;
     metrics_.visits_admitted.fetch_add(granted);
     RaiseHighWater(metrics_.active_visits_high_water, new_active);
-  } else if (!IsAdmissionClosedLocked()) {
-    // Shares the mutex with the capacity check in TakeWorkersToWake, so
-    // it cannot miss a release.
+  } else {
+    // Shares the mutex with the capacity and budget checks in
+    // TakeWorkersToWake, so it cannot miss a release or cancellation refund.
     worker_waiting_[worker] = true;
   }
   return granted;
 }
 
-void VisitLimiter::ReleaseVisits(size_t count) {
+void VisitLimiter::ReleaseVisits(size_t count, bool is_completed) {
   const size_t prev = active_visits_.fetch_sub(count);
   assert(prev >= count);
   (void)prev;
+  if (!is_completed) {
+    absl::MutexLock lock(mutex_);
+    assert(total_admitted_count_ >= count);
+    total_admitted_count_ -= count;
+  }
 }
 
 std::vector<size_t> VisitLimiter::TakeWorkersToWake() {
@@ -119,7 +126,9 @@ std::vector<size_t> VisitLimiter::TakeWorkersToWake() {
     return {};
   }
 
-  size_t max_to_wake = config_.max_active_visits - active_visits;
+  size_t max_to_wake = static_cast<size_t>(
+      std::min<uint64_t>(config_.max_active_visits - active_visits,
+                         node_limit_.load() - total_admitted_count_));
   if (config_.collision_waiter_ratio > 0.0f) {
     max_to_wake = std::min(max_to_wake, waiter_limit - active_waiters_count);
   }

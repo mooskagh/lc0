@@ -248,7 +248,12 @@ size_t PuctPolicy<Self>::PickEdgeToVisit(const Node<Self>& node,
     const float prior = node.edges[i].prior;
     if (i >= node.tried.size()) return fpu + puct_mult * prior;
     const auto& tried = node.tried[i];
-    return utility(tried) + puct_mult * prior / (1.0f + tried.VisitsStarted());
+    // Cap virtual loss at 1 on unvisited edges so hot unvisited leaves attract
+    // collisions instead of spilling in-flight visits wide into weak siblings.
+    const uint32_t visits_started =
+        tried.stats.visits == 0 ? std::min<uint32_t>(tried.in_flight, 1)
+                                : tried.VisitsStarted();
+    return utility(tried) + puct_mult * prior / (1.0f + visits_started);
   };
 
   // Per-edge root smart pruning: skip edges that cannot catch the current best

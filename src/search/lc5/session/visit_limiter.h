@@ -70,8 +70,9 @@ class VisitLimiter {
   // in-flight or waiter limit, marks `worker` as waiting for TakeWorkersToWake.
   size_t TryAcquireVisits(size_t worker, size_t count);
   // Returns `count` in-flight visit permits previously granted by
-  // TryAcquireVisits.
-  void ReleaseVisits(size_t count);
+  // TryAcquireVisits. Cancelled visits (`!is_completed`) also refund the
+  // session's node budget.
+  void ReleaseVisits(size_t count, bool is_completed = true);
   // Returns waiting workers to wake (up to the available capacity, round-robin)
   // and clears their waiting flag.
   std::vector<size_t> TakeWorkersToWake();

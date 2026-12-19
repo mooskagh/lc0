@@ -123,12 +123,6 @@ class GameGraph {
           std::nullopt,
       uint64_t remaining_playouts = std::numeric_limits<uint64_t>::max());
 
-  // Releases `move` (in_flight -= 1) and selects and reserves an edge
-  // (in_flight += 1); returns the selected move.
-  Move ReselectAndReserveEdge(
-      NodeKey key, Move move, const typename P::Params& params,
-      uint64_t remaining_playouts = std::numeric_limits<uint64_t>::max());
-
   // Updates a leaf node (no outgoing edge reservation); returns the backup
   // value for the parent, or nullopt if the node is absent.
   std::optional<BackupValue> BackupLeaf(NodeKey key, BackupValue backup);
@@ -358,18 +352,6 @@ SelectResult<P> GameGraph<P>::SelectAndReserveEdge(
           .edge_stats = node->tried[index].in_flight == 1
                             ? std::optional(node->tried[index].stats)
                             : std::nullopt};
-}
-
-template <typename P>
-Move GameGraph<P>::ReselectAndReserveEdge(NodeKey key, Move move,
-                                          const typename P::Params& params,
-                                          uint64_t remaining_playouts) {
-  auto& shard = ShardFor(key);
-  absl::MutexLock lock(shard.mutex);
-  Node& node = FindOrAssert(shard.nodes, key);
-  ReleaseEdgeLocked(shard, node, GetEdgeIndex(node, move));
-  return ReserveEdgeLocked(
-      shard, node, P::PickEdgeToVisit(node, params, remaining_playouts));
 }
 
 template <typename P>

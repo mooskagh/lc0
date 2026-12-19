@@ -114,7 +114,7 @@ void VisitWorker::AdmitNewRootVisits() {
     assert(visit != nullptr);
     visit->tip_node_history = context_.root.history;
     visit->tip_node_key = context_.root.key;
-    ready_visits_.push_back({.id = visit->id});
+    ready_visits_.push_back(visit->id);
   }
   active_visits_ += granted;
   RaiseHighWater(context_.metrics.visits_ready_high_water,
@@ -161,10 +161,7 @@ void VisitWorker::HandleWakeup(const VisitWakeup& wakeup) {
     return;
   }
   context_.metrics.visits_resumed.fetch_add(1);
-  ready_visits_.push_back(
-      {.id = wakeup.id,
-       .reselect_at_parent =
-           wakeup.kind == VisitWakeup::Kind::kReselectAndDescend});
+  ready_visits_.push_back(wakeup.id);
 }
 
 void VisitWorker::RunBlocking() {
@@ -184,9 +181,9 @@ void VisitWorker::RunBlocking() {
         AdmitNewRootVisits();
       }
       if (ready_visits_.empty() || (!stopping && i == kVisitsPerPass)) break;
-      const QueuedVisit queued = ready_visits_.front();
+      const VisitId visit_id = ready_visits_.front();
       ready_visits_.pop_front();
-      AdvanceVisit(queued);
+      AdvanceVisit(visit_id);
     }
     SendJobs();  // Dispatch queued store loads and NN evals as AsyncJobs.
     for (size_t i = 0; i < context_.visit_worker_inboxes.size(); ++i) {
@@ -254,16 +251,14 @@ bool VisitWorker::HasReadyWork() const {
          (CanSendJob() && HasQueuedIo());
 }
 
-void VisitWorker::AdvanceVisit(QueuedVisit queued) {
-  Visit& visit = context_.visit_pool.Get(queued.id);
+void VisitWorker::AdvanceVisit(VisitId visit_id) {
+  Visit& visit = context_.visit_pool.Get(visit_id);
   for (;;) {
     if (IsStopping()) {
       CancelVisit(visit);
       return;
     }
-    if (context_.algorithm.RunVisit(
-            visit, context_.metrics,
-            std::exchange(queued.reselect_at_parent, false)) ==
+    if (context_.algorithm.RunVisit(visit, context_.metrics) ==
         SearchAlgorithm::RunResult::kCompleted) {
       ReleaseVisit(visit.id, /*completed=*/true);
       return;
@@ -285,7 +280,7 @@ void VisitWorker::ReleaseVisit(VisitId id, bool completed) {
   // or stop, so both the next acquirer and the controller's final info see the
   // released slot.
   context_.visit_pool.Release(id);
-  context_.limiter.ReleaseVisits(1);
+  context_.limiter.ReleaseVisits(1, completed);
   if (completed) {
     const uint64_t count = context_.metrics.visits_completed.fetch_add(1) + 1;
     if (count >= context_.limiter.node_limit()) {
@@ -375,11 +370,11 @@ void VisitWorker::PublishMaterialization(NodeKey key, NodeEval eval) {
   } else {
     context_.metrics.publications_rejected.fetch_add(1);
   }
-  // The owner backs up the new leaf value; waiters reselect and descend. A
-  // rejected publication resumes descending for everyone.
-  const auto wake = [&](MaterializationTable::Waiter waiter, bool owner) {
+  // The owner backs up the new leaf value; colliding waiters (and rejected
+  // publications) cancel so they release virtual loss and re-admit from root.
+  const auto wake = [&](MaterializationTable::Waiter waiter, bool is_owner) {
     DeliverWakeup(
-        accepted && owner
+        accepted && is_owner
             ? VisitWakeup{.id = waiter.id,
                           .worker = waiter.worker,
                           .kind = VisitWakeup::Kind::kBackup,
@@ -387,7 +382,7 @@ void VisitWorker::PublishMaterialization(NodeKey key, NodeEval eval) {
                           .value = eval.leaf}
             : VisitWakeup{.id = waiter.id,
                           .worker = waiter.worker,
-                          .kind = VisitWakeup::Kind::kReselectAndDescend});
+                          .kind = VisitWakeup::Kind::kCancel});
   };
   // Wake the owner first so ProcessInbox backs it up before any waiter resumes.
   wake(waiters.owner, true);

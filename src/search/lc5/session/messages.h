@@ -50,15 +50,13 @@ namespace lczero::lc5 {
 // waiting on node materialization.
 struct VisitWakeup {
   enum class Kind : uint8_t {
-    kReselectAndDescend,  // Sibling evaluated leaf; reselect at parent,
-                          // descend.
-    kRestored,            // Node restored from the store; descend below it.
-    kBackup,              // Materialization finished; back up `value`.
-    kCancel,  // Materialization cancelled on stop; cancel the visit.
+    kRestored,  // Node restored from the store; descend below it.
+    kBackup,    // Materialization finished; back up `value`.
+    kCancel,    // Collision or stop; cancel the visit.
   };
   VisitId id;     // The visit to continue.
   size_t worker;  // Owning visit worker (the only thread that may mutate it).
-  Kind kind = Kind::kReselectAndDescend;
+  Kind kind = Kind::kCancel;
   TerminalKind terminal = TerminalKind::kNonTerminal;  // For kBackup.
   VisitValue value{};                                  // For kBackup.
 };

@@ -63,9 +63,17 @@ TEST(Lc5VisitLimiterTest, AdmissionClosesOnBudgetAndOnStop) {
   EXPECT_EQ(limiter.TryAcquireVisits(0, 1), 1u);
   const size_t granted = limiter.TryAcquireVisits(0, 3);
   EXPECT_EQ(granted, 1u);
-  // The budget is spent, so the worker does not wait for capacity.
-  limiter.ReleaseVisits(granted);
+  // The budget is spent: completing a visit does not reopen admission.
+  limiter.ReleaseVisits(granted, /*is_completed=*/true);
   EXPECT_TRUE(limiter.TakeWorkersToWake().empty());
+
+  // A worker blocked on a spent budget wakes if an in-flight visit cancels and
+  // refunds its budget.
+  EXPECT_EQ(limiter.TryAcquireVisits(0, 1), 0u);
+  limiter.ReleaseVisits(1, /*is_completed=*/false);
+  EXPECT_EQ(limiter.TakeWorkersToWake(), (std::vector<size_t>{0}));
+  EXPECT_EQ(limiter.TryAcquireVisits(0, 1), 1u);
+  limiter.ReleaseVisits(1, /*is_completed=*/true);
 
   VisitLimiter stopped(TestConfig(1, 4), metrics, active_waiters_count);
   stopped.Stop();
@@ -119,19 +127,19 @@ TEST(Lc5VisitLimiterTest, WaiterLimitPausesCollisionsWithoutStarvingLeaves) {
   EXPECT_EQ(limiter.TakeWorkersToWake(), (std::vector<size_t>{1}));
   EXPECT_TRUE(limiter.TakeWorkersToWake().empty());
 
-  // Once the tree grows to 228 visits, waiter_limit = 1 + (228 - 28) * 0.01 =
-  // 3, so 2 active waiters still allow admission while the 3rd pauses it.
-  metrics.visits_completed.store(228);
+  // Sublinear scaling: at tree = 428, waiter_limit = 1 + round(sqrt(400 *
+  // 0.01)) = 3, so 2 active waiters still allow admission while the 3rd pauses.
+  metrics.visits_completed.store(428);
   active_waiters_count.store(2);
   EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 1u);
   active_waiters_count.store(3);
   EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 0u);
 
-  // Even on large trees, waiter_limit is capped at 4.
-  metrics.visits_completed.store(10000);
-  active_waiters_count.store(3);
+  // At tree = 10028, waiter_limit = 1 + round(sqrt(10000 * 0.01)) = 11.
+  metrics.visits_completed.store(10028);
+  active_waiters_count.store(10);
   EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 1u);
-  active_waiters_count.store(4);
+  active_waiters_count.store(11);
   EXPECT_EQ(limiter.TryAcquireVisits(0, 32), 0u);
   active_waiters_count.store(0);
   limiter.ReleaseVisits(12);

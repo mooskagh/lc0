@@ -469,44 +469,6 @@ TEST(Lc5GraphTest, FirstUntriedEdgeCompetesWithTriedOnes) {
   }
 }
 
-TEST(Lc5GraphTest, ReselectionMovesOnlyTheWaitersReservation) {
-  Graph graph;
-  const NodeEval eval{
-      .moves = {M(kFileA, kFileA), M(kFileB, kFileB), M(kFileC, kFileC)},
-      .priors = {0.8f, 0.1f, 0.1f}};
-  const Move a = eval.moves[0];
-  const Move b = eval.moves[1];
-  const auto params = TestParams();
-
-  // Good child: owner backs up 0.9 on A, and the waiter keeps edge A (N = 1,
-  // A scores 0.9 + 0.8 / 2 = 1.3 against B's 0.1).
-  const NodeKey good{456};
-  graph.InsertNode(good, eval);
-  ASSERT_EQ(graph.SelectAndReserveEdge(good, params, false).move, a);
-  ASSERT_EQ(graph.SelectAndReserveEdge(good, params, false).move, a);
-  graph.BackupThroughEdge(good, a, {.value = {.q = 0.9f}});
-  EXPECT_EQ(graph.ReselectAndReserveEdge(good, a, params), a);
-  auto node = graph.SnapshotNode(good);
-  EXPECT_EQ(node->tried.size(), 1u);
-  EXPECT_EQ(TriedAt(*node, 0).stats.visits, 1u);
-  EXPECT_EQ(TriedAt(*node, 0).in_flight, 1u);
-
-  // Bad child: owner backs up -0.9 on A, and the waiter moves to edge B (N = 1,
-  // A scores -0.9 + 0.8 / 2 = -0.5 against B's 0.1).
-  const NodeKey bad{457};
-  graph.InsertNode(bad, eval);
-  ASSERT_EQ(graph.SelectAndReserveEdge(bad, params, false).move, a);
-  ASSERT_EQ(graph.SelectAndReserveEdge(bad, params, false).move, a);
-  graph.BackupThroughEdge(bad, a, {.value = {.q = -0.9f}});
-  EXPECT_EQ(graph.ReselectAndReserveEdge(bad, a, params), b);
-  node = graph.SnapshotNode(bad);
-  EXPECT_EQ(node->tried.size(), 2u);
-  EXPECT_EQ(TriedAt(*node, 0).stats.visits, 1u);
-  EXPECT_EQ(TriedAt(*node, 0).in_flight, 0u);
-  EXPECT_EQ(TriedAt(*node, 1).stats.visits, 0u);
-  EXPECT_EQ(TriedAt(*node, 1).in_flight, 1u);
-}
-
 TEST(Lc5GraphTest, IncomingParentsKeepIndependentEdgeStatistics) {
   Graph graph;
   Move move = M(kFileC, kFileC);

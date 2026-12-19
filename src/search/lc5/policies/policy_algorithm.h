@@ -118,8 +118,7 @@ class PolicyAlgorithm final : public SearchAlgorithm {
     remaining_playouts_.store(kUnlimitedPlayouts, std::memory_order_relaxed);
   }
 
-  RunResult RunVisit(Visit& visit, Metrics& metrics,
-                     bool reselect_at_parent) override;
+  RunResult RunVisit(Visit& visit, Metrics& metrics) override;
   void BackupVisit(const Visit& visit, const VisitValue& value,
                    Metrics& metrics, TerminalKind terminal) override;
   void CancelVisit(const Visit& visit) override;
@@ -184,8 +183,8 @@ class PolicyAlgorithm final : public SearchAlgorithm {
 };
 
 template <typename P>
-SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(
-    Visit& visit, Metrics& metrics, bool reselect_at_parent) {
+SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(Visit& visit,
+                                                        Metrics& metrics) {
   const auto step_edge = [&](Move move) {
     visit.path.push_back({.key = visit.tip_node_key, .move = move});
     visit.tip_node_history.Append(move);
@@ -196,22 +195,6 @@ SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(
     return is_root ? remaining_playouts_.load(std::memory_order_relaxed)
                    : kUnlimitedPlayouts;
   };
-  // At the origin there is no parent edge to reselect.
-  if (reselect_at_parent && !visit.path.empty()) {
-    const PathStep parent = visit.path.back();
-    // The leaf's owner has already backed up, so the parent edge holds its
-    // value.
-    const Move reselected = graph_.ReselectAndReserveEdge(
-        parent.key, parent.move, params_,
-        remaining_playouts(visit.path.size() == 1));
-    if (reselected != parent.move) {
-      metrics.visits_reselected.fetch_add(1);
-      visit.tip_node_key = parent.key;
-      visit.path.pop_back();
-      visit.tip_node_history.Pop();
-      step_edge(reselected);
-    }
-  }
   size_t selection_steps = 0;
   const absl::Cleanup flush_metrics = [&] {
     RaiseHighWater(metrics.max_selected_depth, visit.path.size() + 1);
