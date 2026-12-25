@@ -49,14 +49,16 @@ Move M(File from, File to) {
 
 struct TestPolicy : PuctPolicy<TestPolicy> {
   static BackupValue BackupLeaf(Node<TestPolicy>& node,
-                                const BackupValue& backup) {
+                                const BackupValue& backup,
+                                const Params& /*params*/) {
     BackupLeafNode(node, backup);
     return {backup.value.Parent(), node.stats.bounds.Parent()};
   }
 
   static BackupValue BackupThroughEdge(Node<TestPolicy>& node,
                                        TriedEdge<TestPolicy>& edge,
-                                       const BackupValue& backup) {
+                                       const BackupValue& backup,
+                                       const Params& /*params*/) {
     node.stats.Add(backup.value);
     edge.stats.Add(backup.value);
     UpdateEdgeBounds(node, edge, backup.bounds);
@@ -79,7 +81,8 @@ TestPolicy::Params TestParams() {
           .cpuct_base = 100.0f,
           .cpuct_factor = 0.0f,
           .fpu_strategy = FpuStrategy::kAbsolute,
-          .fpu_value = 0.0f};
+          .fpu_value = 0.0f,
+          .sticky_endgames = false};
 }
 
 TEST(Lc5GraphTest, PackedPriorRoundsMonotonically) {
@@ -881,7 +884,8 @@ TEST(Lc5GraphTest, NonPrefixEdgeReservationExpandsTriedCleanly) {
     }
     static BackupValue BackupThroughEdge(Node<NonPrefixPolicy>& node,
                                          TriedEdge<NonPrefixPolicy>& edge,
-                                         const BackupValue& backup) {
+                                         const BackupValue& backup,
+                                         const Params& /*params*/) {
       node.stats.Add(backup.value);
       edge.stats.Add(backup.value);
       return {backup.value.Parent(), node.stats.bounds.Parent()};
