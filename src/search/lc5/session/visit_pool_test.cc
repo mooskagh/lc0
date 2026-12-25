@@ -77,15 +77,21 @@ TEST(Lc5VisitPoolTest, InitializesAndResetsVisit) {
     EXPECT_EQ(visit->tip_node_history.GetLength(), 0);
     EXPECT_EQ(visit->tip_node_key, NodeKey{});
     EXPECT_TRUE(visit->path.empty());
+    EXPECT_FALSE(visit->first_two_fold_step_index.has_value());
+    EXPECT_EQ(visit->two_fold_cycle_plies, 0);
     visit->tip_node_history.Reset(ChessBoard::kStartposBoard, 0, 0);
     visit->tip_node_key = NodeKey{42};
     visit->path.push_back({.key = NodeKey{7}, .move = Move{}});
+    visit->first_two_fold_step_index = 4;
+    visit->two_fold_cycle_plies = 4;
     pool.Release(visit->id);
     // The slot's mutable fields are reset, while its fixed id stays intact.
     EXPECT_EQ(visit->id.value, 0u);
     EXPECT_EQ(visit->tip_node_history.GetLength(), 0);
     EXPECT_EQ(visit->tip_node_key, NodeKey{});
     EXPECT_TRUE(visit->path.empty());
+    EXPECT_FALSE(visit->first_two_fold_step_index.has_value());
+    EXPECT_EQ(visit->two_fold_cycle_plies, 0);
     EXPECT_EQ(pool.active(), 0u);
   }
 }

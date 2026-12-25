@@ -171,7 +171,7 @@ class PolicyAlgorithm final : public SearchAlgorithm {
                      typename GameGraph<P>::EvictScanResult scan,
                      Metrics* metrics);
   void Backup(const Visit& visit, const VisitValue& value, bool exact,
-              bool update_leaf, Metrics& metrics);
+              bool update_leaf, bool is_repetition, Metrics& metrics);
   void BackupPath(const Visit& visit, typename P::BackupValue backup,
                   size_t leaf_steps, Metrics& metrics);
 
@@ -209,6 +209,11 @@ SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(
       visit.tip_node_key = parent.key;
       visit.path.pop_back();
       visit.tip_node_history.Pop();
+      if (visit.first_two_fold_step_index &&
+          *visit.first_two_fold_step_index > visit.path.size()) {
+        visit.first_two_fold_step_index.reset();
+        visit.two_fold_cycle_plies = 0;
+      }
       step_edge(reselected);
     }
   }
@@ -221,18 +226,23 @@ SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(
   };
   std::optional<typename P::EdgeStats> incoming_edge_stats;
   for (;;) {
-    // Score an in-search two-fold repetition as a draw without touching its
-    // graph node, since repetition depends on the search path rather than the
-    // node.
+    // Record the first in-search two-fold repetition and continue descending to
+    // a real leaf so the subtree below it still deepens; BackupPath substitutes
+    // a path-local draw when stepping past this node.
     const Position& pos = visit.tip_node_history.Last();
     const int search_plies = static_cast<int>(visit.path.size());
-    if (pos.GetRepetitions() == 1 && search_plies >= 4 &&
+    if (!visit.first_two_fold_step_index && pos.GetRepetitions() == 1 &&
+        search_plies >= 4 &&
         search_plies >= pos.GetPliesSincePrevRepetition()) {
-      metrics.terminal_visits.fetch_add(1);
-      metrics.two_fold_visits.fetch_add(1);
-      Backup(visit, TerminalValue(TerminalKind::kRepetition), /*exact=*/false,
-             /*update_leaf=*/false, metrics);
-      return RunResult::kCompleted;
+      visit.first_two_fold_step_index = visit.path.size();
+      visit.two_fold_cycle_plies = pos.GetPliesSincePrevRepetition();
+    }
+    // Suppress divergence short-circuit at the first two-fold node: BackupPath
+    // substitutes a draw into its incoming edge regardless of the child's own
+    // stats, so short-circuiting here would spin without descending.
+    if (visit.first_two_fold_step_index &&
+        visit.path.size() == *visit.first_two_fold_step_index) {
+      incoming_edge_stats.reset();
     }
     ++selection_steps;
     // Keep selecting at the origin even when proven so its PV still deepens.
@@ -245,13 +255,16 @@ SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(
         return RunResult::kNeedsMaterialization;
       case SelectResult::kNodeTerminal:
         metrics.terminal_visits.fetch_add(1);
-        Backup(visit, TerminalValue(selection.terminal),
-               IsExact(selection.terminal), /*update_leaf=*/true, metrics);
+        Backup(
+            visit, TerminalValue(selection.terminal),
+            IsExact(selection.terminal), /*update_leaf=*/true,
+            /*is_repetition=*/selection.terminal == TerminalKind::kRepetition,
+            metrics);
         return RunResult::kCompleted;
       case SelectResult::kNodeProven:
         metrics.proven_visits.fetch_add(1);
         Backup(visit, selection.value, /*exact=*/true, /*update_leaf=*/true,
-               metrics);
+               /*is_repetition=*/false, metrics);
         return RunResult::kCompleted;
       case SelectResult::kNodeDiverged:
         assert(!visit.path.empty());
@@ -272,7 +285,8 @@ void PolicyAlgorithm<P>::BackupVisit(const Visit& visit,
   if (terminal != TerminalKind::kNonTerminal) {
     metrics.terminal_visits.fetch_add(1);
   }
-  Backup(visit, value, IsExact(terminal), /*update_leaf=*/false, metrics);
+  Backup(visit, value, IsExact(terminal), /*update_leaf=*/false,
+         /*is_repetition=*/terminal == TerminalKind::kRepetition, metrics);
 }
 
 template <typename P>
@@ -410,8 +424,8 @@ size_t PolicyAlgorithm<P>::FinishEvict(
 template <typename P>
 void PolicyAlgorithm<P>::Backup(const Visit& visit, const VisitValue& value,
                                 bool exact, bool update_leaf,
-                                Metrics& metrics) {
-  const auto leaf = P::MakeLeafBackup(value, exact);
+                                bool is_repetition, Metrics& metrics) {
+  const auto leaf = P::MakeLeafBackup(value, exact, is_repetition);
   const auto backup = update_leaf ? graph_.BackupLeaf(visit.tip_node_key, leaf)
                                         .value_or(P::MakeStaleBackup(leaf))
                                   : P::MakeSkipBackup(leaf);
@@ -424,8 +438,16 @@ void PolicyAlgorithm<P>::BackupPath(const Visit& visit,
                                     size_t leaf_steps, Metrics& metrics) {
   RaiseHighWater(metrics.max_depth, visit.path.size() + 1);
   metrics.backup_node_steps.fetch_add(visit.path.size() + leaf_steps);
-  for (auto it = visit.path.rbegin(); it != visit.path.rend(); ++it) {
-    backup = graph_.BackupThroughEdge(it->key, it->move, backup);
+  for (size_t step_index = visit.path.size(); step_index-- > 0;) {
+    if (visit.first_two_fold_step_index &&
+        step_index + 1 == *visit.first_two_fold_step_index &&
+        !(params_.sticky_endgames && backup.bounds.Proven())) {
+      metrics.two_fold_visits.fetch_add(1);
+      backup = P::MakeRepetitionBackup(
+          static_cast<float>(visit.two_fold_cycle_plies) + 1.0f);
+    }
+    const PathStep& step = visit.path[step_index];
+    backup = graph_.BackupThroughEdge(step.key, step.move, backup);
   }
 }
 

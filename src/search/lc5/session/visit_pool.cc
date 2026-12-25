@@ -63,6 +63,8 @@ void VisitPool::Release(VisitId id) {
   visit.tip_node_history = {};
   visit.tip_node_key = {};
   visit.path.clear();
+  visit.first_two_fold_step_index.reset();
+  visit.two_fold_cycle_plies = 0;
   // Publish only after resetting the visit.
   absl::MutexLock lock(mutex_);
   free_indices_.push_back(id.value);

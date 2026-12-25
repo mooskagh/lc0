@@ -106,8 +106,9 @@ struct PuctPolicy {
   using NodeStats = ValueStats;
   using EdgeStats = ValueStats;
   struct BackupValue {
-    VisitValue value;
+    VisitValue value{};
     GameResultBounds bounds = {};
+    bool is_repetition = false;
   };
 
   // Seeds a newly materialized node's statistics and bounds from `eval`.
@@ -119,20 +120,35 @@ struct PuctPolicy {
   }
 
   // Starts backprop from a leaf; `exact` (non-repetition terminals, proven
-  // nodes) sets proven bounds.
-  static BackupValue MakeLeafBackup(const VisitValue& value, bool exact) {
-    return {value, exact ? GameResultBounds::Exact(value.q, value.m)
-                         : GameResultBounds{}};
+  // nodes) sets proven bounds. `is_repetition` marks a path-dependent
+  // repetition draw so DAG policies do not overwrite shared edge stats.
+  static BackupValue MakeLeafBackup(const VisitValue& value, bool exact,
+                                    bool is_repetition = false) {
+    return {.value = value,
+            .bounds = exact ? GameResultBounds::Exact(value.q, value.m)
+                            : GameResultBounds{},
+            .is_repetition = is_repetition};
   }
-  // Sent to the parent during backprop when skipping a node update (an
-  // in-search repetition leaf, or a leaf already counted at install).
+  // Sent to the parent during backprop when skipping a node update (e.g. a
+  // leaf already counted at install).
   static BackupValue MakeSkipBackup(const BackupValue& backup) {
-    return {backup.value.Parent(), backup.bounds.Parent()};
+    return {.value = backup.value.Parent(),
+            .bounds = backup.bounds.Parent(),
+            .is_repetition = backup.is_repetition};
   }
   // Sent to the parent during backprop when a node is missing from the graph
   // (evicted before backup): forwards the flipped value without bounds.
   static BackupValue MakeStaleBackup(const BackupValue& backup) {
-    return {backup.value.Parent(), GameResultBounds{}};
+    return {.value = backup.value.Parent(),
+            .bounds = GameResultBounds{},
+            .is_repetition = backup.is_repetition};
+  }
+  // Parent-frame draw backup substituted when stepping past an in-search
+  // two-fold repetition.
+  static BackupValue MakeRepetitionBackup(float parent_moves_left) {
+    return {.value = {.q = 0.0f, .d = 1.0f, .m = parent_moves_left},
+            .bounds = {},
+            .is_repetition = true};
   }
 
   // The edge index to visit next; `node` is materialized, non-terminal, with
