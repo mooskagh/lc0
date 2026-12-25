@@ -27,6 +27,7 @@
 
 #pragma once
 
+#include <absl/container/flat_hash_set.h>
 #include <absl/types/span.h>
 
 #include <atomic>
@@ -36,6 +37,7 @@
 
 #include "chess/callbacks.h"
 #include "neural/backend.h"
+#include "search/lc5/batch_gather.h"
 #include "search/lc5/graph/key.h"
 #include "search/lc5/graph/node_eval.h"
 #include "search/lc5/metrics.h"
@@ -83,6 +85,24 @@ class SearchAlgorithm {
                            Metrics& metrics, TerminalKind terminal) = 0;
   // Releases all edge reservations on `visit.path` without committing a visit.
   virtual void CancelVisit(const Visit& visit) = 0;
+
+  // Gathers up to `config.target_batch_size` unmaterialized leaves into
+  // `batch_out` using multivisit DFS with ancestor collision upsizing, inline
+  // out-of-order completions, and batch-scoped collision cancellation before
+  // returning. `scratch_history` is reused across calls via Trim().
+  virtual void GatherBatch(const VisitOrigin& root,
+                           const BatchGatherConfig& config, Backend* backend,
+                           PositionHistory& scratch_history,
+                           absl::flat_hash_set<NodeKey>& in_flight_keys,
+                           GatheredBatch& batch_out, Metrics& metrics) = 0;
+  // Backs up `value` along `path` after InsertNode (O(1) per ply via
+  // edge_index), releasing all edge reservations.
+  virtual void BackupPath(absl::Span<const PathStep> path,
+                          const VisitValue& value, Metrics& metrics,
+                          TerminalKind terminal) = 0;
+  // Releases all edge reservations on `path` (O(1) per ply via edge_index)
+  // without committing a visit.
+  virtual void CancelPath(absl::Span<const PathStep> path) = 0;
 
   // Fills score, WDL, and PV in `info`.
   virtual void FillThinkingInfo(const VisitOrigin& root,

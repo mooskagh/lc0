@@ -27,17 +27,11 @@
 
 #include "search/lc5/session/eval_worker_pool.h"
 
-#include <absl/synchronization/mutex.h>
-
-#include <cassert>
-#include <chrono>
 #include <utility>
 
 namespace lczero::lc5 {
 
-EvalWorkerPool::EvalWorkerPool(const Context& context)
-    : context_(context),
-      producing_workers_(context.visit_worker_inboxes.size()) {}
+EvalWorkerPool::EvalWorkerPool(const Context& context) : context_(context) {}
 
 void EvalWorkerPool::Start() {
   for (int i = 0; i < context_.settings.eval_threads; ++i) {
@@ -46,152 +40,74 @@ void EvalWorkerPool::Start() {
 }
 
 void EvalWorkerPool::Join() {
-  queued_jobs_.Close();
+  queued_batches_.Close();
   for (auto& thread : threads_) {
     if (thread.joinable()) thread.join();
   }
 }
 
-bool EvalWorkerPool::TryEvaluateCached(Materialization& materialization) {
-  auto cached = context_.backend.GetCachedEvaluation(
-      EvalPosition{.pos = materialization.history.GetPositions(),
-                   .legal_moves = materialization.eval.moves});
-  if (!cached) return false;
-  assert(cached->p.size() == materialization.eval.moves.size());
-  materialization.eval.leaf = {.q = cached->q, .d = cached->d, .m = cached->m};
-  materialization.eval.priors = std::move(cached->p);
-  context_.metrics.cache_hits.fetch_add(1);
-  return true;
-}
-
-void EvalWorkerPool::PushJob(std::unique_ptr<AsyncJob> job) {
-  queued_jobs_.Push(std::move(job));
-  RaiseHighWater(context_.metrics.ready_eval_high_water, queued_jobs_.Size());
-}
-
-void EvalWorkerPool::OnProducerActive() {
-  // Only disables the starvation predicate, so it needs no handshake.
-  producing_workers_.fetch_add(1);
-}
-
-void EvalWorkerPool::OnProducerBlocked() {
-  if (producing_workers_.fetch_sub(1) == 1) {
-    queued_jobs_.NotifyPredicateChanged();
-  }
+void EvalWorkerPool::PushBatch(std::unique_ptr<GatheredBatch> batch) {
+  pending_or_active_eval_batches_count_.fetch_add(1, std::memory_order_relaxed);
+  queued_batches_.Push(std::move(batch));
+  RaiseHighWater(context_.metrics.ready_eval_high_water,
+                 queued_batches_.Size());
 }
 
 void EvalWorkerPool::RunBlocking() {
-  while (auto batch = CollectBatch()) EvaluateBatch(std::move(*batch));
+  std::unique_ptr<GatheredBatch> batch;
+  while (queued_batches_.Pop(&batch)) {
+    EvaluateBatch(std::move(batch));
+  }
 }
 
-std::optional<EvalWorkerPool::Batch> EvalWorkerPool::CollectBatch() {
-  std::unique_ptr<AsyncJob> job;
-  for (;;) {
-    if (!queued_jobs_.Pop(&job)) return std::nullopt;
-    if (!IsStopping()) break;
-    SendJobCompletion(std::move(job));
-  }
-  jobs_in_collection_.fetch_add(1);
-  const size_t target = context_.settings.minibatch_size;
-  const auto deadline =
-      context_.settings.max_batch_delay_ms == 0
-          ? std::chrono::steady_clock::time_point::max()
-          : job->queued_at +
-                std::chrono::milliseconds(context_.settings.max_batch_delay_ms);
-  Batch batch{.computation = context_.backend.CreateComputation()};
-  for (;;) {
-    AddJobInputs(*batch.computation, *job);
-    batch.jobs.push_back(std::move(job));
-    const size_t used = batch.computation->UsedBatchSize();
-    if (used >= target || IsStopping()) break;
-    // A whole job's size bounds its uncached inputs and must fit before
-    // AddInput. A job that doesn't fit stays queued and starts a later batch.
-    const auto fits = [&](const std::unique_ptr<AsyncJob>& next) {
-      return used + next->materializations.size() <= target;
-    };
-    // Consume already-ready jobs first, even past the deadline, rather than
-    // fragmenting an accumulated backlog into single-job batches.
-    if (!queued_jobs_.TryPopIf(&job, fits)) {
-      // Immediate-only batches return their jobs instead of waiting on
-      // producers that need those cache results. The oldest job's deadline is
-      // absolute; zero disables it, but dependency starvation still flushes.
-      if (used == 0 || IsStopping()) break;
-      queued_jobs_.NotifyPredicateChanged();
-      if (!queued_jobs_.PopUntil(
-              &job, deadline,
-              [&] { return IsStopping() || AreVisitWorkersStarved(); }, fits)) {
-        batch.collection_timed_out =
-            std::chrono::steady_clock::now() >= deadline;
-        break;
+void EvalWorkerPool::EvaluateBatch(std::unique_ptr<GatheredBatch> batch) {
+  if (!IsStopping()) {
+    // Store-miss follow-up batches arrive without a pre-populated computation;
+    // create the computation and enqueue inputs here.
+    if (!batch->computation) {
+      batch->computation = context_.backend.CreateComputation();
+      for (auto& leaf : batch->leaves) {
+        if (IsStopping()) break;
+        if (leaf.state != GatheredLeaf::State::kPending) continue;
+        const auto add_result = batch->computation->AddInput(
+            EvalPosition{.pos = leaf.recent_position_span(),
+                         .legal_moves = leaf.eval.moves},
+            EvalResultPtr{.q = &leaf.eval.leaf.q,
+                          .d = &leaf.eval.leaf.d,
+                          .m = &leaf.eval.leaf.m,
+                          .p = leaf.eval.priors});
+        if (add_result == BackendComputation::FETCHED_IMMEDIATELY) {
+          leaf.state = GatheredLeaf::State::kEvaluated;
+          context_.metrics.cache_hits.fetch_add(1, std::memory_order_relaxed);
+        } else {
+          leaf.state = GatheredLeaf::State::kQueued;
+        }
       }
     }
-    jobs_in_collection_.fetch_add(1);
-  }
-  // Decreasing jobs_in_collection_ only disables the starvation predicate; the
-  // increment before PopUntil above is the enabling handshake.
-  jobs_in_collection_.fetch_sub(batch.jobs.size());
-  return batch;
-}
 
-void EvalWorkerPool::AddJobInputs(BackendComputation& computation,
-                                  AsyncJob& job) {
-  for (auto& materialization : job.materializations) {
-    if (IsStopping()) break;
-    auto& eval = materialization.eval;
-    const auto result = computation.AddInput(
-        EvalPosition{.pos = materialization.history.GetPositions(),
-                     .legal_moves = eval.moves},
-        EvalResultPtr{.q = &eval.leaf.q,
-                      .d = &eval.leaf.d,
-                      .m = &eval.leaf.m,
-                      .p = eval.priors});
-    if (result == BackendComputation::FETCHED_IMMEDIATELY) {
-      materialization.state = Materialization::State::kEvaluated;
-      context_.metrics.cache_hits.fetch_add(1);
-    } else {
-      materialization.state = Materialization::State::kQueued;
-    }
-  }
-}
-
-void EvalWorkerPool::EvaluateBatch(Batch batch) {
-  const size_t used = batch.computation->UsedBatchSize();
-  if (used > 0 && !IsStopping()) {
-    if (used < static_cast<size_t>(context_.settings.minibatch_size)) {
-      (batch.collection_timed_out ? context_.metrics.partial_timeout_flushes
-                                  : context_.metrics.partial_starvation_flushes)
-          .fetch_add(1);
-    }
-    context_.metrics.evaluation_batches.fetch_add(1);
-    context_.metrics.nn_evaluations.fetch_add(used);
-    batch.computation->ComputeBlocking();
-    for (auto& job : batch.jobs) {
-      for (auto& materialization : job->materializations) {
-        if (materialization.state == Materialization::State::kQueued) {
-          materialization.state = Materialization::State::kEvaluated;
+    const size_t used =
+        batch->computation ? batch->computation->UsedBatchSize() : 0;
+    if (used > 0 && !IsStopping()) {
+      if (used < static_cast<size_t>(context_.settings.minibatch_size)) {
+        context_.metrics.partial_starvation_flushes.fetch_add(
+            1, std::memory_order_relaxed);
+      }
+      context_.metrics.evaluation_batches.fetch_add(1,
+                                                    std::memory_order_relaxed);
+      context_.metrics.nn_evaluations.fetch_add(used,
+                                                std::memory_order_relaxed);
+      batch->computation->ComputeBlocking();
+      for (auto& leaf : batch->leaves) {
+        if (leaf.state == GatheredLeaf::State::kQueued) {
+          leaf.state = GatheredLeaf::State::kEvaluated;
         }
       }
     }
   }
-  // Destroy the computation while the jobs it references are still alive.
-  batch.computation.reset();
-  for (auto& job : batch.jobs) SendJobCompletion(std::move(job));
-}
-
-bool EvalWorkerPool::AreVisitWorkersStarved() const {
-  // Executing eval/store jobs or returned completions can still unblock a visit
-  // worker. Only flush early when no visit worker is active and every in-flight
-  // job is sitting in batch collection; the deadline bounds any other wait.
-  if (producing_workers_.load() != 0) return false;
-  // Zero disables the timeout, so flush as soon as all visit workers are
-  // blocked rather than risking an unbounded wait.
-  return context_.settings.max_batch_delay_ms == 0 ||
-         context_.jobs_in_flight.load() <= jobs_in_collection_.load();
-}
-
-void EvalWorkerPool::SendJobCompletion(std::unique_ptr<AsyncJob> job) {
-  context_.visit_worker_inboxes[job->worker].AddCompletion(std::move(job));
-  context_.metrics.inbox_notifications.fetch_add(1);
+  pending_or_active_eval_batches_count_.fetch_sub(1, std::memory_order_relaxed);
+  // Destroy the computation while the batch's leaves are still alive.
+  batch->computation.reset();
+  context_.completed_batches.Push(std::move(batch));
 }
 
 }  // namespace lczero::lc5

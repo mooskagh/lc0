@@ -42,7 +42,8 @@ struct VisitId {
 
 struct PathStep {
   NodeKey key;
-  Move move;  // Reserved outgoing edge from `key`.
+  Move move;                // Reserved outgoing edge from `key`.
+  uint16_t edge_index = 0;  // Index of `move` in `node.edges`.
 };
 
 // Where a visit starts selecting.
