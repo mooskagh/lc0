@@ -101,6 +101,10 @@ struct Metrics {
   // Materialization results that were not installed because the node was no
   // longer materializing under that materialization_id.
   std::atomic<uint64_t> publications_rejected{0};
+  // Bundled batch-gatherer collision and out-of-order statistics.
+  std::atomic<uint64_t> collision_events{0};
+  std::atomic<uint64_t> collision_visits{0};
+  std::atomic<uint64_t> out_of_order_visits{0};
 
   std::string Format(size_t graph_size, size_t active, size_t ready_eval) const;
 };

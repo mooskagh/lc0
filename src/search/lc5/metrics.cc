@@ -48,7 +48,9 @@ std::string Metrics::Format(size_t graph_size, size_t active,
       << " ready_eval=" << ready_eval << " graph=" << graph_size
       << " inbox=" << inbox_notifications.load()
       << " io_high=" << io_jobs_high_water.load()
-      << " rejected=" << publications_rejected.load();
+      << " rejected=" << publications_rejected.load()
+      << " col_events=" << collision_events.load()
+      << " col_visits=" << collision_visits.load();
   return out.str();
 }
 

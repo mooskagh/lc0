@@ -1093,6 +1093,309 @@ TEST(Lc5PuctTest, RootSmartPruningSkipsEdgesThatCannotCatchBestMove) {
   }
 }
 
+TEST(Lc5PuctTest, CalculateCollisionsLeftMatchesDagClassicCurve) {
+  BatchGatherConfig config{};
+  EXPECT_EQ(CalculateCollisionsLeft(0, config), 1);
+  EXPECT_EQ(CalculateCollisionsLeft(28, config), 1);
+  EXPECT_EQ(CalculateCollisionsLeft(145000, config), 80000);
+  EXPECT_EQ(CalculateCollisionsLeft(500000, config), 80000);
+  // At N=50,000, ((50000 - 28) / (145000 - 28))^1.25 * 79999 + 1 ~= 21107.
+  const int at_50k = CalculateCollisionsLeft(50000, config);
+  EXPECT_GT(at_50k, 20000);
+  EXPECT_LT(at_50k, 22500);
+  // Scaling end == 0 disables scaling and returns max_collision_visits.
+  config.max_collision_visits_scaling_end = 0;
+  EXPECT_EQ(CalculateCollisionsLeft(1, config), 80000);
+}
+
+TEST(Lc5PuctTest, PickEdgesForBatchCapsUnvisitedInFlightAndUsesCompletedStats) {
+  auto params = TestParams();
+  params.cpuct = 1.0f;
+  params.fpu_strategy = FpuStrategy::kReduction;
+  params.fpu_value = 0.5f;
+
+  // Dominant unvisited edge (0.9) vs weak sibling (0.05) and visited edge (0.05).
+  Node node{
+      .stats = {.visits = 2, .q = 0.0f},
+      .edges = {MakeEdge(kFileA, 0.90f), MakeEdge(kFileB, 0.05f),
+                MakeEdge(kFileC, 0.05f)},
+      .tried = {}};
+
+  // Round 1: distributing 20 visits claims edge 0 with in_flight == 1 and
+  // absorbs all 20 visits onto edge 0 (1 leaf + 19 collisions) without
+  // spraying into weak siblings 1 or 2.
+  std::vector<TestPolicy::BatchEdgePick> picks;
+  int max_limit = 500;
+  TestPolicy::PickEdgesForBatch(node, params, /*visits_to_distribute=*/20,
+                                max_limit,
+                                std::numeric_limits<uint64_t>::max(), picks);
+  ASSERT_EQ(picks.size(), 1u);
+  EXPECT_EQ(picks[0].edge_index, 0u);
+  EXPECT_EQ(picks[0].visit_count, 20);
+  EXPECT_TRUE(picks[0].is_stop_picking);
+  EXPECT_TRUE(picks[0].is_visit_child);
+  EXPECT_EQ(node.tried[0].in_flight, 1u);
+  EXPECT_EQ(node.in_flight, 1u);
+
+  // Round 2: edge 0 already has in_flight == 1 (unvisited). All 20 visits
+  // become a pure collision (in_flight stays 1), and max_limit is restored to
+  // parent_max_limit (500) so ancestor upsizing can jump past this branch.
+  max_limit = 500;
+  TestPolicy::PickEdgesForBatch(node, params, /*visits_to_distribute=*/20,
+                                max_limit,
+                                std::numeric_limits<uint64_t>::max(), picks);
+  ASSERT_EQ(picks.size(), 1u);
+  EXPECT_EQ(picks[0].edge_index, 0u);
+  EXPECT_EQ(picks[0].visit_count, 20);
+  EXPECT_TRUE(picks[0].is_stop_picking);
+  EXPECT_FALSE(picks[0].is_visit_child);
+  EXPECT_EQ(node.tried[0].in_flight, 1u);
+  EXPECT_EQ(node.in_flight, 1u);
+  EXPECT_EQ(max_limit, 500);
+}
+
+TEST(Lc5PuctTest, GatherBatchUpsizesAncestorCollisionsAndCancelsBeforeReturn) {
+  const VisitOrigin root = StartOrigin();
+  const auto root_legal = root.history.Last().GetBoard().GenerateLegalMoves();
+  const Move move_a = root_legal[0];
+  const Move move_b = root_legal[1];
+
+  VisitOrigin child_a = root;
+  child_a.history.Append(move_a);
+  child_a.key = MakeNodeKey(child_a.history, 7);
+  auto child_a_legal = child_a.history.Last().GetBoard().GenerateLegalMoves();
+  absl::c_sort(child_a_legal,
+               [](Move a, Move b) { return a.raw_data() < b.raw_data(); });
+  const Move reply_0 = child_a_legal[0];
+  const Move reply_1 = child_a_legal[1];
+
+  auto engine = MakeConfiguredEngine("puct-dag");
+  Metrics metrics;
+  ASSERT_TRUE(engine->InsertNode(
+      root.key, {.moves = {move_a, move_b}, .priors = {0.8f, 0.2f}}));
+  // Build move_a up to 40 visits so switching from move_a to move_b at root
+  // requires ancestor collision upsizing (estimated_visits_to_change_best > 1).
+  for (int i = 0; i < 40; ++i) {
+    Visit v = MakeVisit(root);
+    ASSERT_EQ(engine->RunVisit(v, metrics, false),
+              SearchAlgorithm::RunResult::kNeedsMaterialization);
+    engine->BackupVisit(v, {.q = -0.1f}, metrics, TerminalKind::kNonTerminal);
+  }
+  ASSERT_TRUE(engine->InsertNode(
+      child_a.key,
+      {.leaf = {.q = -0.1f},
+       .moves = {reply_0, reply_1},
+       .priors = {0.95f, 0.05f}}));
+
+  PositionHistory scratch = root.history;
+  absl::flat_hash_set<NodeKey> in_flight_keys;
+  GatheredBatch batch;
+  BatchGatherConfig config{
+      .target_batch_size = 2,
+      .max_out_of_order_count = 10,
+      .visit_budget_remaining = 100,
+      .remaining_playouts = 1000,
+      .max_collision_visits = 1000,
+      .max_collision_visits_scaling_start = 28,
+      .max_collision_visits_scaling_end = 0,
+      .max_collision_visits_scaling_power = 1.25f,
+  };
+
+  engine->GatherBatch(root, config, /*backend=*/nullptr, scratch,
+                      in_flight_keys, batch, metrics);
+
+  // Leaf 0 is child_a -> reply_0; ancestor collision upsizing then diverts at
+  // root to move_b for leaf 1 WITHOUT spraying into child_a -> reply_1.
+  ASSERT_EQ(batch.leaves.size(), 2u);
+  EXPECT_EQ(batch.leaves[0].path.size(), 2u);
+  EXPECT_EQ(batch.leaves[0].path[0].move, move_a);
+  EXPECT_EQ(batch.leaves[0].path[1].move, reply_0);
+  EXPECT_EQ(batch.leaves[1].path.size(), 1u);
+  EXPECT_EQ(batch.leaves[1].path[0].move, move_b);
+  EXPECT_GT(batch.collision_events_count, 0u);
+  EXPECT_GT(batch.collision_visits_count, 0u);
+
+  // CancelCollisions already ran before GatherBatch returned, so cancelling
+  // only the 2 real leaves must leave zero leaked in_flight reservations
+  // (allowing child_a to be evicted cleanly).
+  for (const auto& leaf : batch.leaves) {
+    engine->CancelPath(leaf.path);
+  }
+  EXPECT_EQ(engine->Evict(nullptr, 10, root.key, nullptr), 1u);
+}
+
+TEST(Lc5PuctTest, GatherBatchRespectsOutOfOrderEvalCap) {
+  auto engine = MakeConfiguredEngine("puct-dag");
+  PositionHistory history;
+  history.Reset(Position::FromFen("7k/6Q1/5K2/8/8/8/8/8 b - - 0 1"));
+  const VisitOrigin root{.key = MakeNodeKey(history, 7), .history = history};
+
+  PositionHistory scratch = root.history;
+  absl::flat_hash_set<NodeKey> in_flight_keys;
+  GatheredBatch batch;
+  Metrics metrics;
+  const BatchGatherConfig config{
+      .target_batch_size = 4,
+      .max_out_of_order_count = 5,
+      .visit_budget_remaining = 1000,
+      .remaining_playouts = 1000,
+  };
+
+  engine->GatherBatch(root, config, /*backend=*/nullptr, scratch,
+                      in_flight_keys, batch, metrics);
+
+  EXPECT_TRUE(batch.leaves.empty());
+  EXPECT_EQ(batch.out_of_order_completed_count, 5u);
+  EXPECT_EQ(engine->GetNodeSummary(root.key).visits, 5u);
+  EXPECT_TRUE(in_flight_keys.empty());
+}
+
+TEST(Lc5PuctTest, GatherBatchWorksWithMinimalPickEdgeToVisitPolicy) {
+  // A minimal experimental policy that implements only PickEdgeToVisit +
+  // BackupLeaf/BackupThroughEdge (no PickEdgesForBatch, no BatchEdgePick) works
+  // end-to-end inside PolicyAlgorithm::GatherBatch via GameGraph's generic
+  // PickEdgeToVisit fallback, capping unvisited in_flight at 1 and cancelling
+  // collisions cleanly before returning.
+  struct MinimalFallbackPolicy {
+    using Params = PuctParams;
+    using NodeStats = ValueStats;
+    using EdgeStats = ValueStats;
+    struct BackupValue {
+      VisitValue value{};
+      GameResultBounds bounds = {};
+    };
+
+    static void PopulateOptions(OptionsParser*) {}
+    static Params ReadParams(const OptionsDict&, const BackendAttributes&) {
+      return {};
+    }
+    static void InitNodeStats(lc5::Node<MinimalFallbackPolicy>& node,
+                              const NodeEval& eval) {
+      node.stats.Add(eval.leaf);
+    }
+    static BackupValue MakeLeafBackup(const VisitValue& value, bool exact) {
+      return {value, exact ? GameResultBounds::Exact(value.q, value.m)
+                           : GameResultBounds{}};
+    }
+    static BackupValue MakeSkipBackup(const BackupValue& backup) {
+      return {backup.value.Parent(), backup.bounds.Parent()};
+    }
+    static BackupValue MakeStaleBackup(const BackupValue& backup) {
+      return {backup.value.Parent(), GameResultBounds{}};
+    }
+    static std::optional<VisitValue> GetProvenNodeValue(
+        const lc5::Node<MinimalFallbackPolicy>&, const Params&) {
+      return std::nullopt;
+    }
+    static std::optional<BackupValue> GetDivergentChildBackup(
+        const lc5::Node<MinimalFallbackPolicy>&, const EdgeStats&,
+        const Params&) {
+      return std::nullopt;
+    }
+    static bool IsNodeDecided(const lc5::Node<MinimalFallbackPolicy>&,
+                              const Params&) {
+      return false;
+    }
+    static Move GetBestMove(const lc5::Node<MinimalFallbackPolicy>& node,
+                            const Params&) {
+      return node.edges[0].move;
+    }
+    static void FillThinkingInfo(const lc5::Node<MinimalFallbackPolicy>&,
+                                 const Params&, ThinkingInfo&) {}
+    static BackupValue BackupLeaf(lc5::Node<MinimalFallbackPolicy>& node,
+                                  const BackupValue& backup) {
+      node.stats.Add(backup.value);
+      return {backup.value.Parent(), node.stats.bounds.Parent()};
+    }
+    static BackupValue BackupThroughEdge(lc5::Node<MinimalFallbackPolicy>& node,
+                                         TriedEdge<MinimalFallbackPolicy>& edge,
+                                         const BackupValue& backup) {
+      node.stats.Add(backup.value);
+      edge.stats.Add(backup.value);
+      return {backup.value.Parent(), node.stats.bounds.Parent()};
+    }
+    // Picks the legal edge with fewest started visits (spreading across edges
+    // as in_flight increases, while always revisiting edge 0 once all edges
+    // have 1 started visit).
+    static size_t PickEdgeToVisit(const lc5::Node<MinimalFallbackPolicy>& node,
+                                  const Params&, uint64_t) {
+      size_t best_edge_index = 0;
+      uint32_t best_started_count = std::numeric_limits<uint32_t>::max();
+      for (size_t i = 0; i < node.edges.size(); ++i) {
+        const uint32_t started_count =
+            i < node.tried.size() ? node.tried[i].VisitsStarted() : 0u;
+        if (started_count < best_started_count) {
+          best_started_count = started_count;
+          best_edge_index = i;
+        }
+      }
+      return best_edge_index;
+    }
+  };
+  static_assert(!HasPickEdgesForBatch<MinimalFallbackPolicy>);
+
+  PolicyAlgorithm<MinimalFallbackPolicy> engine;
+  const VisitOrigin root = StartOrigin();
+  const Move move_a = Move::White({kFileE, kRank2}, {kFileE, kRank4});
+  const Move move_b = Move::White({kFileD, kRank2}, {kFileD, kRank4});
+  ASSERT_TRUE(engine.InsertNode(
+      root.key, {.leaf = {.q = 0.0f},
+                 .moves = {move_a, move_b},
+                 .priors = {0.6f, 0.4f}}));
+
+  // Round 1: Both unvisited edges are claimed (1 leaf each, in_flight capped at
+  // 1); any remaining visits collide and cancel cleanly before GatherBatch
+  // returns.
+  PositionHistory scratch = root.history;
+  absl::flat_hash_set<NodeKey> in_flight_keys;
+  GatheredBatch batch1;
+  Metrics metrics;
+  const BatchGatherConfig config{
+      .target_batch_size = 4,
+      .max_out_of_order_count = 8,
+      .visit_budget_remaining = 100,
+      .remaining_playouts = 100,
+      .max_collision_visits = 4,
+      .max_collision_visits_scaling_end = 0,
+  };
+  engine.GatherBatch(root, config, /*backend=*/nullptr, scratch, in_flight_keys,
+                     batch1, metrics);
+
+  ASSERT_EQ(batch1.leaves.size(), 2u);
+  EXPECT_EQ(batch1.leaves[0].path.size(), 1u);
+  EXPECT_EQ(batch1.leaves[1].path.size(), 1u);
+  EXPECT_NE(batch1.leaves[0].key, batch1.leaves[1].key);
+  EXPECT_GT(batch1.collision_events_count, 0u);
+
+  // Materialize and back up both children (with 1 legal move each).
+  for (const auto& leaf : batch1.leaves) {
+    const auto legal =
+        leaf.recent_position_span().back().GetBoard().GenerateLegalMoves();
+    ASSERT_FALSE(legal.empty());
+    ASSERT_TRUE(engine.InsertNode(
+        leaf.key, {.leaf = {.q = -0.2f}, .moves = {legal[0]}, .priors = {1.0f}}));
+    in_flight_keys.erase(leaf.key);
+    engine.BackupPath(leaf.path, {.q = -0.2f}, metrics,
+                      TerminalKind::kNonTerminal);
+  }
+  EXPECT_EQ(engine.GetNodeSummary(root.key).visits, 3u);
+
+  // Round 2: Both root edges are now visited, so the fallback spreads visits
+  // into both children's grandchildren without leaking any reservations.
+  GatheredBatch batch2;
+  engine.GatherBatch(root, config, /*backend=*/nullptr, scratch, in_flight_keys,
+                     batch2, metrics);
+  ASSERT_EQ(batch2.leaves.size(), 2u);
+  EXPECT_EQ(batch2.leaves[0].path.size(), 2u);
+  EXPECT_EQ(batch2.leaves[1].path.size(), 2u);
+  for (const auto& leaf : batch2.leaves) {
+    in_flight_keys.erase(leaf.key);
+    engine.CancelPath(leaf.path);
+  }
+  // Zero leaked reservations: both materialized children can be evicted cleanly.
+  EXPECT_EQ(engine.Evict(nullptr, 10, root.key, nullptr), 2u);
+}
+
 }  // namespace
 }  // namespace lczero::lc5
 

@@ -125,6 +125,7 @@ struct PuctDag : PuctPolicy<PuctDag> {
 };
 static_assert(sizeof(TriedEdge<PuctDag>) <= 24);
 static_assert(sizeof(Node<PuctDag>) == 64);
+static_assert(HasPickEdgesForBatch<PuctDag>);
 
 }  // namespace
 

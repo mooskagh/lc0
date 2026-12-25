@@ -250,9 +250,6 @@ if get_option('lc5')
     'src/search/lc5/policies/registry.cc',
     'src/search/lc5/session/eval_worker_pool.cc',
     'src/search/lc5/session/search_session.cc',
-    'src/search/lc5/session/visit_limiter.cc',
-    'src/search/lc5/session/visit_pool.cc',
-    'src/search/lc5/session/visit_worker.cc',
     'src/search/lc5/settings.cc',
     'src/search/lc5/time_manager.cc',
   ]
@@ -1234,32 +1231,6 @@ if get_option('gtest')
     include_directories: includes, link_with: lc0_lib, dependencies: [gtest, gmock]),
     args: '--gtest_output=xml:engine_test.xml', timeout: 90)
   if get_option('lc5')
-    test('Lc5VisitPool',
-      executable('lc5_visit_test',
-        'src/search/lc5/session/visit_pool_test.cc',
-        'src/search/lc5/session/visit_pool.cc',
-        pb_files,
-        include_directories: includes, link_with: lc0_lib,
-        dependencies: [gtest, absl_flat_hash_map_dep, absl_synchronization_dep]),
-      args: '--gtest_output=xml:lc5_visit_test.xml', timeout: 90)
-
-    test('Lc5MaterializationTable',
-      executable('lc5_materialization_table_test',
-        'src/search/lc5/session/materialization_table_test.cc',
-        pb_files,
-        include_directories: includes, link_with: lc0_lib,
-        dependencies: [gtest, absl_flat_hash_map_dep, absl_synchronization_dep]),
-      args: '--gtest_output=xml:lc5_materialization_table_test.xml', timeout: 90)
-
-    test('Lc5VisitLimiter',
-      executable('lc5_visit_limiter_test',
-        'src/search/lc5/session/visit_limiter_test.cc',
-        'src/search/lc5/session/visit_limiter.cc',
-        pb_files,
-        include_directories: includes, link_with: lc0_lib,
-        dependencies: [gtest, absl_flat_hash_map_dep, absl_synchronization_dep]),
-      args: '--gtest_output=xml:lc5_visit_limiter_test.xml', timeout: 90)
-
     test('Lc5Graph',
       executable('lc5_graph_test',
         'src/search/lc5/graph/graph_test.cc',
@@ -1274,9 +1245,6 @@ if get_option('gtest')
         'src/search/lc5/search_test.cc',
         'src/search/lc5/session/eval_worker_pool.cc',
         'src/search/lc5/session/search_session.cc',
-        'src/search/lc5/session/visit_limiter.cc',
-        'src/search/lc5/session/visit_pool.cc',
-        'src/search/lc5/session/visit_worker.cc',
         'src/search/lc5/engine.cc',
         'src/search/lc5/eviction_worker.cc',
         'src/search/lc5/store/memory_node_store.cc',

@@ -53,9 +53,24 @@ const OptionId kMaxBatchDelay{"max-batch-delay-ms", "MaxBatchDelayMs",
                               "Maximum Lc5 partial-batch delay in ms."};
 const OptionId kActiveVisitsRatio{
     "active-visits-ratio", "ActiveVisitsRatio",
-    "Collision waiters on in-flight materializations are limited to 1 plus "
-    "this fraction of the root's visits past 28, capped at min(4, "
-    "MaxActiveVisits); 0 disables the limit."};
+    "Legacy option retained for CLI compatibility."};
+const OptionId kMaxCollisionVisits{
+    "max-collision-visits", "MaxCollisionVisits",
+    "Total allowed node collision visits per gathered batch."};
+const OptionId kMaxCollisionVisitsScalingStart{
+    "max-collision-visits-scaling-start", "MaxCollisionVisitsScalingStart",
+    "Tree size where max collision visits starts scaling up from 1."};
+const OptionId kMaxCollisionVisitsScalingEnd{
+    "max-collision-visits-scaling-end", "MaxCollisionVisitsScalingEnd",
+    "Tree size where max collision visits reaches MaxCollisionVisits. Set to 0 "
+    "to disable scaling."};
+const OptionId kMaxCollisionVisitsScalingPower{
+    "max-collision-visits-scaling-power", "MaxCollisionVisitsScalingPower",
+    "Power applied to the collision scaling interpolation curve."};
+const OptionId kMaxOutOfOrderEvalsFactor{
+    "max-out-of-order-evals-factor", "MaxOutOfOrderEvalsFactor",
+    "Maximum out-of-order completions per batch as a multiple of "
+    "MinibatchSize."};
 const OptionId kGraphNodeLimit{
     "lc5-graph-node-limit", "Lc5GraphNodeLimit",
     "Lc5 graph nodes kept in RAM. Above it, stale and low-visit nodes are "
@@ -93,6 +108,13 @@ void Settings::Populate(OptionsParser* options) {
   options->Add<IntOption>(kHistoryKeyLength, 0, 7) = 0;
   options->Add<IntOption>(kMaxBatchDelay, 0, 100) = 20;
   options->Add<FloatOption>(kActiveVisitsRatio, 0.0f, 100.0f) = 0.001f;
+  options->Add<IntOption>(kMaxCollisionVisits, 1, 100'000'000) = 80'000;
+  options->Add<IntOption>(kMaxCollisionVisitsScalingStart, 1, 100'000) = 28;
+  options->Add<IntOption>(kMaxCollisionVisitsScalingEnd, 0, 100'000'000) =
+      145'000;
+  options->Add<FloatOption>(kMaxCollisionVisitsScalingPower, 0.01f, 100.0f) =
+      1.25f;
+  options->Add<FloatOption>(kMaxOutOfOrderEvalsFactor, 0.0f, 100.0f) = 2.4f;
   options->Add<IntOption>(kGraphNodeLimit, 0, 2'000'000'000) = 10'000'000;
   options->Add<FloatOption>(kEvictionMinRecall, 0.5f, 1.0f) = 0.9999f;
   options->Add<ChoiceOption>(kNodeStore,
@@ -109,6 +131,15 @@ Settings::Settings(const OptionsDict& options)
                   .max_active_visits = options.Get<int>(kMaxActiveVisits),
                   .max_batch_delay_ms = options.Get<int>(kMaxBatchDelay),
                   .active_visits_ratio = options.Get<float>(kActiveVisitsRatio),
+                  .max_collision_visits = options.Get<int>(kMaxCollisionVisits),
+                  .max_collision_visits_scaling_start =
+                      options.Get<int>(kMaxCollisionVisitsScalingStart),
+                  .max_collision_visits_scaling_end =
+                      options.Get<int>(kMaxCollisionVisitsScalingEnd),
+                  .max_collision_visits_scaling_power =
+                      options.Get<float>(kMaxCollisionVisitsScalingPower),
+                  .max_out_of_order_evals_factor =
+                      options.Get<float>(kMaxOutOfOrderEvalsFactor),
                   .graph_node_limit =
                       static_cast<size_t>(options.Get<int>(kGraphNodeLimit)),
                   .eviction_min_recall =
@@ -127,8 +158,13 @@ Settings::Resolved Settings::Resolve(const BackendAttributes& backend) const {
     throw Exception("Lc5 MinibatchSize exceeds backend maximum batch size");
   }
   if (resolved.eval_threads == 0) {
-    resolved.eval_threads =
-        std::clamp(backend.suggested_num_search_threads, 1, 128);
+    int default_eval_threads = backend.suggested_num_search_threads;
+    if (!backend.runs_on_cpu && resolved.threads != 1) {
+      // Overlap H2D/D2H/softmax on a second evaluator thread on GPU backends
+      // even when single compute stream reports suggested_num_search_threads=1.
+      default_eval_threads = std::max(2, default_eval_threads);
+    }
+    resolved.eval_threads = std::clamp(default_eval_threads, 1, 128);
   }
   if (resolved.minibatch_size == 0) {
     resolved.minibatch_size =

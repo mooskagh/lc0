@@ -31,92 +31,49 @@
 #include <absl/time/time.h>
 
 #include <chrono>
-#include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
+#include <utility>
 #include <vector>
 
-#include "chess/position.h"
-#include "search/lc5/graph/key.h"
-#include "search/lc5/graph/node_eval.h"
-#include "search/lc5/graph/value.h"
-#include "search/lc5/visit.h"
+#include "search/lc5/batch_gather.h"
 
 namespace lczero::lc5 {
 
-// Inter-thread messages and signaling primitives for SearchSession.
-
-// Notification sent to a visit worker to resume or cancel a visit that was
-// waiting on node materialization.
-struct VisitWakeup {
-  enum class Kind : uint8_t {
-    kReselectAndDescend,  // Sibling evaluated leaf; reselect at parent,
-                          // descend.
-    kRestored,            // Node restored from the store; descend below it.
-    kBackup,              // Materialization finished; back up `value`.
-    kCancel,  // Materialization cancelled on stop; cancel the visit.
-  };
-  VisitId id;     // The visit to continue.
-  size_t worker;  // Owning visit worker (the only thread that may mutate it).
-  Kind kind = Kind::kReselectAndDescend;
-  TerminalKind terminal = TerminalKind::kNonTerminal;  // For kBackup.
-  VisitValue value{};                                  // For kBackup.
-};
-
-// Request and result data for populating a single graph node, either from the
-// node store or via NN evaluation.
-struct Materialization {
-  enum class State : uint8_t {
-    kPending,    // Not yet processed, or abandoned on stop.
-    kStoreHit,   // `record` was loaded from the store.
-    kStoreMiss,  // Not in the store; needs NN evaluation.
-    kQueued,     // Added to an NN computation that has not run yet.
-    kEvaluated,  // `eval` holds the NN evaluation.
-  };
-  NodeKey key;              // The node to materialize.
-  PositionHistory history;  // Position at the node (for terminals and NN).
-  NodeEval eval{};          // Legal moves, filled with priors and value.
-  std::vector<uint8_t> record{};  // Serialized node data on kStoreHit.
-  State state = State::kPending;
-};
-
-// A batch of node materializations sent by a visit worker to a store or
-// evaluator thread and returned to the worker's inbox upon completion.
-// `materializations` must not be reallocated between AddInput and FinishJob.
-struct AsyncJob {
-  size_t worker;  // Owning visit worker whose inbox receives the completed job.
-  // Timestamp when queued; batch deadlines are measured from the first job.
-  std::chrono::steady_clock::time_point queued_at;
-  std::vector<Materialization> materializations;
-  size_t items() const { return materializations.size(); }
-};
-
-// Per-visit-worker message queue for completed `AsyncJob`s, `VisitWakeup`s,
-// and control signals. Locking and unlocking `mutex` wakes the worker if its
-// wait condition becomes true.
-struct VisitWorkerInbox {
-  // Forces the worker to re-evaluate its wait condition after external state
-  // (such as stop) changes.
-  void Wake() { absl::MutexLock lock(mutex); }
-  // Enqueues a completed job from a store or evaluator thread.
-  void AddCompletion(std::unique_ptr<AsyncJob> job) {
-    absl::MutexLock lock(mutex);
-    completions.push_back(std::move(job));
-  }
-  // Signals the worker thread to exit once the session is drained.
-  void Shutdown() {
-    absl::MutexLock lock(mutex);
-    shutdown = true;
+// Thread-safe FIFO for completed GatheredBatches returned from EvalWorkerPool
+// and StoreWorkers back to the gatherer thread.
+class BatchCompletionQueue {
+ public:
+  void Push(std::unique_ptr<GatheredBatch> batch) {
+    absl::MutexLock lock(mutex_);
+    batches_.push_back(std::move(batch));
   }
 
-  absl::Mutex mutex;
-  // Wakeups for visits owned by this worker.
-  std::vector<VisitWakeup> wakeups ABSL_GUARDED_BY(mutex);
-  // Completed jobs returned from the store or evaluator.
-  std::vector<std::unique_ptr<AsyncJob>> completions ABSL_GUARDED_BY(mutex);
-  // True when capacity was freed and the worker may admit new visits.
-  bool admission_ready ABSL_GUARDED_BY(mutex) = false;
-  bool shutdown ABSL_GUARDED_BY(mutex) = false;
+  void DrainReady(std::vector<std::unique_ptr<GatheredBatch>>& out) {
+    absl::MutexLock lock(mutex_);
+    while (!batches_.empty()) {
+      out.push_back(std::move(batches_.front()));
+      batches_.pop_front();
+    }
+  }
+
+  void WaitAndDrain(std::vector<std::unique_ptr<GatheredBatch>>& out) {
+    absl::MutexLock lock(mutex_);
+    const auto is_ready = [&] {
+      mutex_.AssertReaderHeld();
+      return !batches_.empty();
+    };
+    mutex_.Await(absl::Condition(&is_ready));
+    while (!batches_.empty()) {
+      out.push_back(std::move(batches_.front()));
+      batches_.pop_front();
+    }
+  }
+
+ private:
+  absl::Mutex mutex_;
+  std::deque<std::unique_ptr<GatheredBatch>> batches_ ABSL_GUARDED_BY(mutex_);
 };
 
 // Generation-counted signal used by workers to wake the controller thread.

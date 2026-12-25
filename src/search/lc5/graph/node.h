@@ -52,9 +52,10 @@ static_assert(sizeof(LegalEdge) == 4);
 template <typename P>
 struct TriedEdge {
   typename P::EdgeStats stats{};
-  uint16_t in_flight = 0;  // Virtual loss; bounded by kMaxActiveVisitsLimit.
-  static_assert(kMaxActiveVisitsLimit <=
-                std::numeric_limits<decltype(in_flight)>::max());
+  // Virtual loss (real in-flight leaves plus temporary gather-time collision
+  // visits, which can reach MaxCollisionVisits). Fits in existing 4-byte
+  // padding of TriedEdge<PuctDag> (sizeof remains 24).
+  uint32_t in_flight = 0;
 
   uint32_t VisitsStarted() const { return stats.visits + in_flight; }
 };

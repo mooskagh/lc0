@@ -47,6 +47,13 @@ class Settings {
     int max_batch_delay_ms;     // Longest wait to fill a partial batch.
     // Collision waiters <= 1 + this * max(0, tree visits - 28).
     float active_visits_ratio;
+    // Bundled BatchGatherer collision scaling and OOO budget (matching
+    // dag_classic defaults).
+    int max_collision_visits;
+    int max_collision_visits_scaling_start;
+    int max_collision_visits_scaling_end;
+    float max_collision_visits_scaling_power;
+    float max_out_of_order_evals_factor;
     // Graph nodes kept in RAM; 0 means unlimited.
     size_t graph_node_limit;
     // Minimum live-node recall to maintain during proactive idle eviction below
