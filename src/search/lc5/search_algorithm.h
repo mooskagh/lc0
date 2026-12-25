@@ -96,10 +96,15 @@ class SearchAlgorithm {
                            absl::flat_hash_set<NodeKey>& in_flight_keys,
                            GatheredBatch& batch_out, Metrics& metrics) = 0;
   // Backs up `value` along `path` after InsertNode (O(1) per ply via
-  // edge_index), releasing all edge reservations.
-  virtual void BackupPath(absl::Span<const PathStep> path,
-                          const VisitValue& value, Metrics& metrics,
-                          TerminalKind terminal) = 0;
+  // edge_index), releasing all edge reservations. When
+  // `first_two_fold_step_index` is set, real values back up below that ply and
+  // a path-local repetition draw is substituted above it (unless proven under
+  // StickyEndgames).
+  virtual void BackupPath(
+      absl::Span<const PathStep> path, const VisitValue& value,
+      Metrics& metrics, TerminalKind terminal,
+      std::optional<size_t> first_two_fold_step_index = std::nullopt,
+      int two_fold_cycle_plies = 0) = 0;
   // Releases all edge reservations on `path` (O(1) per ply via edge_index)
   // without committing a visit.
   virtual void CancelPath(absl::Span<const PathStep> path) = 0;

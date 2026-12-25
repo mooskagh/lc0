@@ -39,6 +39,7 @@
 #include <optional>
 #include <span>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "chess/callbacks.h"
@@ -82,7 +83,7 @@ struct PuctParams {
   MovesLeft moves_left = {};
   // Use proven bounds in selection, the move choice, early stopping and
   // mate scores. Bounds are tracked either way.
-  bool sticky_endgames = false;
+  bool sticky_endgames = true;
 
   static void Populate(OptionsParser* options);
   // Moves-left stays off if the backend has no moves-left head.
@@ -108,8 +109,10 @@ struct PuctPolicy {
   using NodeStats = ValueStats;
   using EdgeStats = ValueStats;
   struct BackupValue {
-    VisitValue value;
+    VisitValue value{};
     GameResultBounds bounds = {};
+    uint32_t child_visits_count = 0;
+    bool is_repetition = false;
   };
 
   // Seeds a newly materialized node's statistics and bounds from `eval`.
@@ -121,20 +124,39 @@ struct PuctPolicy {
   }
 
   // Starts backprop from a leaf; `exact` (non-repetition terminals, proven
-  // nodes) sets proven bounds.
-  static BackupValue MakeLeafBackup(const VisitValue& value, bool exact) {
-    return {value, exact ? GameResultBounds::Exact(value.q, value.m)
-                         : GameResultBounds{}};
+  // nodes) sets proven bounds. `is_repetition` marks a path-dependent
+  // repetition draw so DAG policies do not overwrite shared edge stats.
+  static BackupValue MakeLeafBackup(const VisitValue& value, bool exact,
+                                    bool is_repetition = false) {
+    return {.value = value,
+            .bounds = exact ? GameResultBounds::Exact(value.q, value.m)
+                            : GameResultBounds{},
+            .child_visits_count = is_repetition ? 0u : 1u,
+            .is_repetition = is_repetition};
   }
-  // Sent to the parent during backprop when skipping a node update (an
-  // in-search repetition leaf, or a leaf already counted at install).
+  // Sent to the parent during backprop when skipping a node update (e.g. a
+  // leaf already counted at install).
   static BackupValue MakeSkipBackup(const BackupValue& backup) {
-    return {backup.value.Parent(), backup.bounds.Parent()};
+    return {.value = backup.value.Parent(),
+            .bounds = backup.bounds.Parent(),
+            .child_visits_count = 0,
+            .is_repetition = backup.is_repetition};
   }
   // Sent to the parent during backprop when a node is missing from the graph
   // (evicted before backup): forwards the flipped value without bounds.
   static BackupValue MakeStaleBackup(const BackupValue& backup) {
-    return {backup.value.Parent(), GameResultBounds{}};
+    return {.value = backup.value.Parent(),
+            .bounds = GameResultBounds{},
+            .child_visits_count = 0,
+            .is_repetition = backup.is_repetition};
+  }
+  // Parent-frame draw backup substituted when stepping past an in-search
+  // two-fold repetition.
+  static BackupValue MakeRepetitionBackup(float parent_moves_left) {
+    return {.value = {.q = 0.0f, .d = 1.0f, .m = parent_moves_left},
+            .bounds = {},
+            .child_visits_count = 0,
+            .is_repetition = true};
   }
 
   // The edge index to visit next; `node` is materialized, non-terminal, with
@@ -194,6 +216,10 @@ struct PuctPolicy {
   static Move GetBestMove(const Node<Self>& node, const Params& params) {
     return node.edges[GetBestMoveIndex(node, params)].move;
   }
+  // Top two contending edge visit counts for smart pruning; excludes proven
+  // losses when StickyEndgames is enabled and the node is not decided.
+  static std::pair<uint64_t, uint64_t> GetTopEdgeVisits(const Node<Self>& node,
+                                                        const Params& params);
   // Fills the score and WDL of `info` if the node has visits; with
   // StickyEndgames, a proven win or loss as a mate score instead.
   static void FillThinkingInfo(const Node<Self>& node, const Params& params,
@@ -232,15 +258,23 @@ size_t PuctPolicy<Self>::PickEdgeToVisit(const Node<Self>& node,
   assert(!node.edges.empty());
   const NodeStats& stats = node.stats;
 
+  const auto is_proven_loss = [&](const TriedEdge<Self>& tried) {
+    return params.sticky_endgames && tried.stats.bounds.Proven() &&
+           tried.stats.bounds.lower == -1;
+  };
+
   // Started visits (completed plus in flight) count in the parent's totals,
   // sqrt(N) and the FPU visited policy, as well as in the edge's own U.
-  // Only tried edges have been started, so the sums only need that prefix.
+  // Proven losses contribute zero policy so they neither depress FPU nor
+  // receive exploration visits (matching dag_classic's SetP(0)).
   uint64_t children_visits_started = 0;
   float visited_policy = 0.0f;
   for (size_t i = 0; i < node.tried.size(); ++i) {
     const uint32_t n = node.tried[i].VisitsStarted();
     children_visits_started += n;
-    if (n > 0) visited_policy += node.edges[i].prior;
+    if (n > 0 && !is_proven_loss(node.tried[i])) {
+      visited_policy += node.edges[i].prior;
+    }
   }
 
   const float cpuct =
@@ -278,7 +312,9 @@ size_t PuctPolicy<Self>::PickEdgeToVisit(const Node<Self>& node,
     const float prior = node.edges[i].prior;
     if (i >= node.tried.size()) return fpu + puct_mult * prior;
     const auto& tried = node.tried[i];
-    return utility(tried) + puct_mult * prior / (1.0f + tried.VisitsStarted());
+    const float effective_prior = is_proven_loss(tried) ? 0.0f : prior;
+    return utility(tried) +
+           puct_mult * effective_prior / (1.0f + tried.VisitsStarted());
   };
 
   // Per-edge root smart pruning: skip edges that cannot catch the current best
@@ -297,16 +333,23 @@ size_t PuctPolicy<Self>::PickEdgeToVisit(const Node<Self>& node,
 
   const auto pick_best = [&](size_t count) {
     size_t best = node.edges.size();
+    bool is_best_non_loss = false;
     float best_score = -std::numeric_limits<float>::infinity();
     for (size_t i = 0; i < count; ++i) {
       if (min_visits > 0 &&
           (i >= node.tried.size() || node.tried[i].stats.visits < min_visits)) {
         continue;
       }
-      // Ties keep the lower index, which PreferOnTie prefers.
-      if (const float s = score(i);
-          best == node.edges.size() || s > best_score) {
+      const bool is_non_loss =
+          i >= node.tried.size() || !is_proven_loss(node.tried[i]);
+      if (is_best_non_loss && !is_non_loss) continue;
+      // Non-losing edges strictly outrank proven losses even when reduction FPU
+      // dips below -1; ties keep the lower index, which PreferOnTie prefers.
+      if (const float s = score(i); best == node.edges.size() ||
+                                    (is_non_loss && !is_best_non_loss) ||
+                                    s > best_score) {
         best = i;
+        is_best_non_loss = is_non_loss;
         best_score = s;
       }
     }
@@ -336,15 +379,23 @@ void PuctPolicy<Self>::PickEdgesForBatch(
 
   const NodeStats& stats = node.stats;
 
+  const auto is_proven_loss = [&](const TriedEdge<Self>& tried) {
+    return params.sticky_endgames && tried.stats.bounds.Proven() &&
+           tried.stats.bounds.lower == -1;
+  };
+
   // Match dag_classic: use completed visits only for `puct_mult` and
-  // `visited_policy`. Safe because unvisited edges cap `in_flight` at 1.
+  // `visited_policy`, and exclude proven losses from `visited_policy` and
+  // exploration prior (SetP(0)).
   uint64_t completed_children_visits = 0;
   float visited_policy = 0.0f;
   for (size_t i = 0; i < node.tried.size(); ++i) {
     const uint32_t visits = node.tried[i].stats.visits;
     if (visits > 0) {
       completed_children_visits += visits;
-      visited_policy += static_cast<float>(node.edges[i].prior);
+      if (!is_proven_loss(node.tried[i])) {
+        visited_policy += static_cast<float>(node.edges[i].prior);
+      }
     }
   }
 
@@ -393,6 +444,8 @@ void PuctPolicy<Self>::PickEdgesForBatch(
 
   std::array<float, kMaxEdges> edge_util;
   std::array<float, kMaxEdges> edge_score;
+  std::array<float, kMaxEdges> edge_effective_prior;
+  std::array<bool, kMaxEdges> edge_is_non_loss;
   std::array<uint32_t, kMaxEdges> edge_n_started;
   std::array<int, kMaxEdges> picked_visits;
   std::array<bool, kMaxEdges> picked_is_stop;
@@ -411,11 +464,19 @@ void PuctPolicy<Self>::PickEdgesForBatch(
   const int initial_limit = visits_to_distribute;
   int cur_limit = visits_to_distribute;
 
+  const auto is_better_candidate = [](bool cand_non_loss, float cand_score,
+                                      bool cur_non_loss, float cur_score) {
+    if (cand_non_loss != cur_non_loss) return cand_non_loss;
+    return cand_score > cur_score;
+  };
+
   while (cur_limit > 0) {
     float best_score = -std::numeric_limits<float>::infinity();
+    bool is_best_non_loss = false;
     size_t best_index = edge_count;
     float best_without_u = -std::numeric_limits<float>::infinity();
     float second_best_score = -std::numeric_limits<float>::infinity();
+    bool is_second_best_non_loss = false;
     size_t second_best_index = edge_count;
     int untried_zero_seen_count = 0;
 
@@ -424,15 +485,21 @@ void PuctPolicy<Self>::PickEdgesForBatch(
         const float prior = static_cast<float>(node.edges[i].prior);
         if (i < initial_tried_count) {
           const auto& tried = node.tried[i];
+          const bool is_loss = is_proven_loss(tried);
+          edge_is_non_loss[i] = !is_loss;
+          edge_effective_prior[i] = is_loss ? 0.0f : prior;
           edge_util[i] = edge_utility(tried);
           edge_n_started[i] = tried.VisitsStarted();
         } else {
+          edge_is_non_loss[i] = true;
+          edge_effective_prior[i] = prior;
           edge_util[i] = fpu;
           edge_n_started[i] = 0;
         }
         edge_score[i] =
             edge_util[i] +
-            puct_mult * prior / (1.0f + static_cast<float>(edge_n_started[i]));
+            puct_mult * edge_effective_prior[i] /
+                (1.0f + static_cast<float>(edge_n_started[i]));
         picked_visits[i] = 0;
         picked_is_stop[i] = false;
         picked_is_visit_child[i] = false;
@@ -445,15 +512,24 @@ void PuctPolicy<Self>::PickEdgesForBatch(
         continue;
       }
 
+      const bool is_non_loss = edge_is_non_loss[i];
       const float score = edge_score[i];
-      if (best_index == edge_count || score > best_score) {
+      if (best_index == edge_count ||
+          is_better_candidate(is_non_loss, score, is_best_non_loss,
+                              best_score)) {
         second_best_score = best_score;
+        is_second_best_non_loss = is_best_non_loss;
         second_best_index = best_index;
         best_score = score;
+        is_best_non_loss = is_non_loss;
         best_index = i;
         best_without_u = edge_util[i];
-      } else if (second_best_index == edge_count || score > second_best_score) {
+      } else if (second_best_index == edge_count ||
+                 is_better_candidate(is_non_loss, score,
+                                     is_second_best_non_loss,
+                                     second_best_score)) {
         second_best_score = score;
+        is_second_best_non_loss = is_non_loss;
         second_best_index = i;
       }
 
@@ -466,11 +542,12 @@ void PuctPolicy<Self>::PickEdgesForBatch(
     assert(best_index < edge_count);
 
     int new_visits = cur_limit;
-    if (second_best_index < edge_count) {
+    if (second_best_index < edge_count &&
+        is_best_non_loss == is_second_best_non_loss) {
       int estimated_visits_to_change_best = std::numeric_limits<int>::max();
       if (best_without_u < second_best_score) {
         const float n1 = static_cast<float>(edge_n_started[best_index]) + 1.0f;
-        const float prior = static_cast<float>(node.edges[best_index].prior);
+        const float prior = edge_effective_prior[best_index];
         const float raw =
             prior * puct_mult / (second_best_score - best_without_u) - n1 +
             1.0f;
@@ -502,7 +579,7 @@ void PuctPolicy<Self>::PickEdgesForBatch(
       edge_n_started[best_index] += static_cast<uint32_t>(new_visits);
       edge_score[best_index] =
           edge_util[best_index] +
-          puct_mult * static_cast<float>(node.edges[best_index].prior) /
+          puct_mult * edge_effective_prior[best_index] /
               (1.0f + static_cast<float>(edge_n_started[best_index]));
       continue;
     }
@@ -520,7 +597,7 @@ void PuctPolicy<Self>::PickEdgesForBatch(
       edge_n_started[best_index] += static_cast<uint32_t>(new_visits);
       edge_score[best_index] =
           edge_util[best_index] +
-          puct_mult * static_cast<float>(node.edges[best_index].prior) /
+          puct_mult * edge_effective_prior[best_index] /
               (1.0f + static_cast<float>(edge_n_started[best_index]));
     } else if (tried.in_flight == 0) {
       // Unvisited edge, not yet in flight: reserve exactly 1 for the leaf;
@@ -533,7 +610,7 @@ void PuctPolicy<Self>::PickEdgesForBatch(
       picked_is_stop[best_index] = true;
       edge_score[best_index] =
           edge_util[best_index] +
-          puct_mult * static_cast<float>(node.edges[best_index].prior) /
+          puct_mult * edge_effective_prior[best_index] /
               (1.0f + static_cast<float>(edge_n_started[best_index]));
     } else {
       // Unvisited edge already in flight: absorb all remaining visits as a
@@ -580,14 +657,27 @@ template <typename Self>
 size_t PuctPolicy<Self>::GetBestMoveIndex(const Node<Self>& node,
                                           const Params& params) {
   assert(!node.edges.empty());
+  const bool is_node_unable_to_win =
+      params.sticky_endgames && node.stats.bounds.upper <= 0;
   const auto rank = [&](const LegalEdge& edge) {
     const size_t i = static_cast<size_t>(&edge - node.edges.data());
     const EdgeStats s = i < node.tried.size() && node.tried[i].stats.visits > 0
                             ? node.tried[i].stats
                             : EdgeStats{};
-    const int outcome =
-        params.sticky_endgames && s.bounds.Proven() ? s.bounds.lower : 0;
-    return std::tuple(outcome, -outcome * s.bounds.plies, s.visits, s.Q());
+    int outcome = 0;
+    int plies_rank = 0;
+    if (params.sticky_endgames && s.bounds.Proven()) {
+      if (s.bounds.lower == 1) {
+        outcome = 2;
+        plies_rank = -static_cast<int>(s.bounds.plies);
+      } else if (s.bounds.lower == -1) {
+        outcome = -1;
+        plies_rank = static_cast<int>(s.bounds.plies);
+      } else if (is_node_unable_to_win) {
+        outcome = 1;
+      }
+    }
+    return std::tuple(outcome, plies_rank, s.visits, s.Q());
   };
   // Untried edges share empty stats and are sorted by PreferOnTie, so the first
   // one ties all later ones and wins the tie.
@@ -602,17 +692,41 @@ size_t PuctPolicy<Self>::GetBestMoveIndex(const Node<Self>& node,
 }
 
 template <typename Self>
+std::pair<uint64_t, uint64_t> PuctPolicy<Self>::GetTopEdgeVisits(
+    const Node<Self>& node, const Params& params) {
+  const bool exclude_proven_losses =
+      params.sticky_endgames && !node.stats.bounds.Proven();
+  uint64_t best_visits = 0;
+  uint64_t second_visits = 0;
+  for (const auto& tried : node.tried) {
+    if (exclude_proven_losses && tried.stats.bounds.Proven() &&
+        tried.stats.bounds.lower == -1) {
+      continue;
+    }
+    const uint64_t visits = tried.stats.visits;
+    if (visits > best_visits) {
+      second_visits = std::exchange(best_visits, visits);
+    } else {
+      second_visits = std::max(second_visits, visits);
+    }
+  }
+  return {best_visits, second_visits};
+}
+
+template <typename Self>
 void PuctPolicy<Self>::FillThinkingInfo(const Node<Self>& node,
                                         const Params& params,
                                         ThinkingInfo& info) {
   const NodeStats& stats = node.stats;
   if (!stats.visits) return;
-  info.score = CentipawnsFromQ(stats.Q());
-  info.wdl = WdlFromValue(stats.Q(), stats.D());
   const GameResultBounds& bounds = stats.bounds;
+  const bool is_proven = params.sticky_endgames && bounds.Proven();
+  const float q = is_proven ? static_cast<float>(bounds.lower) : stats.Q();
+  const float d = is_proven ? (bounds.lower == 0 ? 1.0f : 0.0f) : stats.D();
+  info.score = CentipawnsFromQ(q);
+  info.wdl = WdlFromValue(q, d);
   // A terminal root (0 plies) has no move to show a mate for.
-  if (params.sticky_endgames && bounds.Proven() && bounds.lower != 0 &&
-      bounds.plies > 0) {
+  if (is_proven && bounds.lower != 0 && bounds.plies > 0) {
     // UCI counts mates in moves, negative when the side to move is mated.
     info.mate =
         bounds.lower == 1 ? (bounds.plies + 1) / 2 : -(bounds.plies / 2);

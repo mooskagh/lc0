@@ -152,11 +152,13 @@ class GameGraph {
 
   // Updates a leaf node (no outgoing edge reservation); returns the backup
   // value for the parent, or nullopt if the node is absent.
-  std::optional<BackupValue> BackupLeaf(NodeKey key, BackupValue backup);
+  std::optional<BackupValue> BackupLeaf(NodeKey key, BackupValue backup,
+                                        const typename P::Params& params = {});
 
   // Releases `move` (in_flight -= 1), updates the node and `move`'s edge, and
   // returns the backup value for the parent.
-  BackupValue BackupThroughEdge(NodeKey key, Move move, BackupValue backup);
+  BackupValue BackupThroughEdge(NodeKey key, Move move, BackupValue backup,
+                                const typename P::Params& params = {});
 
   // Releases an edge reservation (in_flight -= 1) without committing a visit.
   void ReleaseEdge(NodeKey key, Move move);
@@ -174,7 +176,8 @@ class GameGraph {
   void AddEdgeInFlight(NodeKey key, uint16_t edge_index, uint32_t delta);
   void ReleaseEdgeInFlight(NodeKey key, uint16_t edge_index, uint32_t delta);
   BackupValue BackupThroughEdgeByIndex(NodeKey key, uint16_t edge_index,
-                                       BackupValue backup);
+                                       BackupValue backup,
+                                       const typename P::Params& params = {});
 
   // Selects up to `max` unreserved nodes (in_flight == 0, key != keep) from
   // rolling shard windows (`fraction` of each), evicting oldest epoch first and
@@ -410,24 +413,25 @@ Move GameGraph<P>::ReselectAndReserveEdge(NodeKey key, Move move,
 
 template <typename P>
 std::optional<typename P::BackupValue> GameGraph<P>::BackupLeaf(
-    NodeKey key, BackupValue backup) {
+    NodeKey key, BackupValue backup, const typename P::Params& params) {
   auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
   Node* node = FindOrNull(shard.nodes, key);
   if (!node) return std::nullopt;
   node->version = ++shard.version;
-  return P::BackupLeaf(*node, backup);
+  return P::BackupLeaf(*node, backup, params);
 }
 
 template <typename P>
-typename P::BackupValue GameGraph<P>::BackupThroughEdge(NodeKey key, Move move,
-                                                        BackupValue backup) {
+typename P::BackupValue GameGraph<P>::BackupThroughEdge(
+    NodeKey key, Move move, BackupValue backup,
+    const typename P::Params& params) {
   auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
   Node& node = FindOrAssert(shard.nodes, key);
   const size_t index = GetEdgeIndex(node, move);
   ReleaseEdgeLocked(shard, node, index);
-  return P::BackupThroughEdge(node, node.tried[index], backup);
+  return P::BackupThroughEdge(node, node.tried[index], backup, params);
 }
 
 template <typename P>
@@ -505,12 +509,13 @@ void GameGraph<P>::ReleaseEdgeInFlight(NodeKey key, uint16_t edge_index,
 
 template <typename P>
 typename P::BackupValue GameGraph<P>::BackupThroughEdgeByIndex(
-    NodeKey key, uint16_t edge_index, BackupValue backup) {
+    NodeKey key, uint16_t edge_index, BackupValue backup,
+    const typename P::Params& params) {
   auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
   Node& node = FindOrAssert(shard.nodes, key);
   ReleaseEdgeLocked(shard, node, edge_index);
-  return P::BackupThroughEdge(node, node.tried[edge_index], backup);
+  return P::BackupThroughEdge(node, node.tried[edge_index], backup, params);
 }
 
 template <typename P>
