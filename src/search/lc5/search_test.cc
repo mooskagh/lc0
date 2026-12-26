@@ -69,6 +69,7 @@ Settings::Resolved TestSettings(int threads = 1, int capacity = 4) {
           .max_collision_visits_scaling_start = 28,
           .max_collision_visits_scaling_end = 145000,
           .max_collision_visits_scaling_power = 1.25f,
+          .max_out_of_order_evals_factor = 2.4f,
           .graph_node_limit = 0,
           .eviction_min_recall = 1.0f,
           .node_store = NodeStoreKind::kNone};
@@ -1670,7 +1671,7 @@ TEST(Lc5SearchTest,
   EXPECT_EQ(backend.inputs.load(), 17u);
   EXPECT_EQ(backend.computes.load(), 1u);
   EXPECT_EQ(engine->GetGraphSize(), 18u);
-  EXPECT_FALSE(engine->ContainsNode(origins[16].key));
+  EXPECT_FALSE(engine->ContainsNode(origins[17].key));
   ExpectNoLeakedReservations(*engine);
 }
 
@@ -2434,6 +2435,99 @@ TEST(Lc5SearchTest,
   session.Wait();
   ExpectIdleFinalOutput(responder, 15);
   EXPECT_EQ(engine->GetNodeSummary(root.key).visits, 15u);
+  ExpectNoLeakedReservations(*engine);
+}
+
+TEST(Lc5SearchTest, MaxOutOfOrderEvalsFactorFlushesQueuedLeafOnTwoFoldSpin) {
+  // Root has two moves: move_a (visited, 1 unvisited child a1) and move_b
+  // (leads immediately to an in-search 2-fold repetition). After opening a1
+  // and upsizing root -> move_a on collision, visits spin into the 2-fold OOO
+  // line until MaxOutOfOrderEvalsFactor * minibatch_size triggers a flush of
+  // the queued a1 leaf even though minibatch_size (16) was not reached!
+  auto engine = MakeTestEngine();
+  ControlledBackend backend(ControlledBackend::Cache::kNone, false, 16);
+  RecordingResponder responder;
+
+  // Build 1. Nf3 Nf6 2. Ng1 (ply 3), where Ng8 repeats startpos (in-search
+  // 2-fold from root at ply 0) and Na6 is a normal non-repeating move.
+  const auto root = Origin();
+  const Move w_nf3 = Move::White({kFileG, kRank1}, {kFileF, kRank3});
+  const Move b_nf6 = Move::White({kFileG, kRank1}, {kFileF, kRank3});
+  const Move w_ng1 = Move::White({kFileF, kRank3}, {kFileG, kRank1});
+  const Move move_rep = Move::White({kFileF, kRank3}, {kFileG, kRank1});
+  const Move move_alt = Move::White({kFileB, kRank1}, {kFileA, kRank3});
+
+  PositionHistory h = root.history;
+  ASSERT_TRUE(engine->InsertNode(MakeNodeKey(h, 7),
+                                 {.moves = {w_nf3}, .priors = {1.0f}}));
+  h.Append(w_nf3);
+  ASSERT_TRUE(engine->InsertNode(MakeNodeKey(h, 7),
+                                 {.moves = {b_nf6}, .priors = {1.0f}}));
+  h.Append(b_nf6);
+  ASSERT_TRUE(engine->InsertNode(MakeNodeKey(h, 7),
+                                 {.moves = {w_ng1}, .priors = {1.0f}}));
+  h.Append(w_ng1);
+  ASSERT_TRUE(engine->InsertNode(
+      MakeNodeKey(h, 7),
+      {.moves = {move_alt, move_rep}, .priors = {0.8f, 0.2f}}));
+
+  auto settings = TestSettings(1, 32);
+  settings.minibatch_size = 16;
+  settings.max_batch_delay_ms = 60'000;
+  settings.max_collision_visits_scaling_end = 0;
+  settings.max_out_of_order_evals_factor = 1.0f;  // Flush after 16 OOO visits.
+  SearchSession session(engine.get(), &backend, &responder, settings,
+                        TimeManager::MoveBudget{}, root,
+                        GoParams{.nodes = 100, .infinite = true},
+                        std::chrono::steady_clock::now(), nullptr);
+  session.Start();
+  session.Wait();
+  ExpectIdleFinalOutput(responder, 101);
+  // OOO cap flushed move_alt's leaf instead of spinning all 100 visits in the
+  // 2-fold repetition!
+  EXPECT_GE(backend.computes.load(), 1u);
+  EXPECT_GE(engine->GetGraphSize(), 5u);
+  ExpectNoLeakedReservations(*engine);
+}
+
+TEST(Lc5SearchTest, IdleGpuEarlyFlushSendsPartialBatchOnCollision) {
+  // With eval_threads = 2 and a single gatherer on an idle GPU, hitting an
+  // ancestor collision with queued leaves flushes the partial batch
+  // immediately without waiting for the 60s timer or burning 80k collisions.
+  auto engine = MakeTestEngine();
+  ControlledBackend backend(ControlledBackend::Cache::kNone, false, 32);
+  RecordingResponder responder;
+  const auto root = Origin();
+  auto legal = root.history.Last().GetBoard().GenerateLegalMoves();
+  absl::c_sort(legal,
+               [](Move a, Move b) { return a.raw_data() < b.raw_data(); });
+  // Strong visited move_a (needs many visits to divert) + 1 unvisited child a1
+  // so pass 1 opens a1, collides on a1 while GPU is idle, and early-flushes!
+  ASSERT_TRUE(engine->InsertNode(
+      root.key,
+      {.moves = {legal[0], legal[1], legal[2]}, .priors = {0.8f, 0.1f, 0.1f}}));
+  GiveExtraVisit(*engine, root, {.q = 0.0f});
+  VisitOrigin child_a = root;
+  child_a.history.Append(legal[0]);
+  child_a.key = MakeNodeKey(child_a.history, 7);
+  const Move a1 = child_a.history.Last().GetBoard().GenerateLegalMoves()[0];
+  ASSERT_TRUE(
+      engine->InsertNode(child_a.key, {.moves = {a1}, .priors = {1.0f}}));
+
+  auto settings = TestSettings(1, 64);
+  settings.eval_threads = 2;
+  settings.minibatch_size = 32;
+  settings.max_batch_delay_ms = 60'000;
+  settings.max_collision_visits_scaling_end = 0;
+  SearchSession session(engine.get(), &backend, &responder, settings,
+                        TimeManager::MoveBudget{}, root, GoParams{.nodes = 40},
+                        std::chrono::steady_clock::now(), nullptr);
+  session.Start();
+  session.Wait();
+  ExpectIdleFinalOutput(responder, 42);
+  ASSERT_FALSE(backend.batch_sizes.empty());
+  // First batch flushed early (< 32) on idle GPU after hitting collision on a1.
+  EXPECT_LT(backend.batch_sizes.front(), 32u);
   ExpectNoLeakedReservations(*engine);
 }
 

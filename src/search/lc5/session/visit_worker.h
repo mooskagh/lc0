@@ -66,6 +66,7 @@ class VisitWorker {
     const Settings::Resolved& settings;
     const VisitOrigin& root;
     uint64_t root_visits_at_start;
+    const std::atomic<uint64_t>& remaining_playouts;
     VisitPool& visit_pool;
     Metrics& metrics;
     VisitLimiter& limiter;
@@ -96,14 +97,17 @@ class VisitWorker {
   // In one pass of its loop, a worker advances at most this many visits and
   // admits at most this many new ones, then checks its inbox again.
   static constexpr size_t kVisitsPerPass = 32;
-  // At most this many minibatches of materializations sent and not yet
-  // finished.
-  static constexpr size_t kMaxItemsInFlightBatches = 2;
-  // A job holds at most 1/kJobsPerBatch of a minibatch, so an evaluator can
-  // mix several jobs into one batch without large tail truncation.
-  static constexpr size_t kJobsPerBatch = 16;
 
   bool IsStopping() const { return context_.limiter.IsStopping(); }
+  bool IsSingleWorker() const {
+    return context_.visit_worker_inboxes.size() == 1;
+  }
+  bool HasReachedBatchTarget() const {
+    return queued_loads_.size() + queued_evals_.size() >=
+           static_cast<size_t>(context_.settings.minibatch_size);
+  }
+  bool HasReachedOooLimit() const;
+  bool IsBackendIdle() const;
 
   // The thread body: runs until the inbox gets shut down.
   void RunBlocking();
@@ -123,16 +127,16 @@ class VisitWorker {
 
   // Admission and wakeups.
   // Admits new visits from the root, up to kVisitsPerPass and this worker's
-  // share of the pool.
-  void AdmitNewRootVisits();
+  // share of the pool. Returns true if at least one visit was admitted.
+  bool AdmitNewRootVisits();
   void WakeAdmissionWaiters(bool is_progress_made);
   void DeliverWakeup(const VisitWakeup& wakeup);
 
   // Visit steps and completion-reset ancestor collisions.
   void AdvanceVisit(VisitId id);
   void HandleWakeup(const VisitWakeup& wakeup);
-  void HandleEdgeCollision(Visit& visit);
-  void HandleAlreadyOpenCollision(Visit& visit);
+  void HandleCollision(Visit& visit);
+  void ReleaseActiveCollisions();
   void ResetCollisions();
   void RefundUnstartedReadyVisits();
   void CancelVisit(Visit& visit);
@@ -176,13 +180,17 @@ class VisitWorker {
   std::deque<VisitId> ready_visits_;
   // Owned visits: ready or waiting on an open materialization.
   size_t active_visits_ = 0;
-  // Temporary ancestor collision virtual losses held until the next
-  // completion/restore resets them.
+  // Temporary ancestor collision virtual losses held until the next batch
+  // flush or completion/restore resets them.
   std::vector<ActiveCollision> active_collisions_;
   int remaining_collision_visits_count_ = 1;
   int remaining_collision_events_count_ = 1;
   uint64_t collision_epoch_ = 0;
   bool is_collision_paused_ = false;
+  // Per-batch gather state reset on every batch flush or ResetCollisions().
+  size_t ooo_visits_since_flush_count_ = 0;
+  bool is_collision_seen_since_flush_ = false;
+  bool is_cannot_admit_ = false;
   // Wakeups for this worker's own visits (e.g. from a terminal or cached leaf
   // closed during AdvanceVisit), drained via DrainLocalWakeups.
   std::vector<VisitWakeup> local_wakeups_;

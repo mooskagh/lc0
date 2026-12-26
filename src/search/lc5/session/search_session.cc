@@ -125,6 +125,7 @@ SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
       .settings = settings_,
       .root = root_,
       .root_visits_at_start = root_visits_at_start_,
+      .remaining_playouts = remaining_playouts_,
       .visit_pool = visit_pool_,
       .metrics = metrics_,
       .limiter = limiter_,
@@ -210,6 +211,9 @@ void SearchSession::RunControllerWorkerBlocking() {
       if (ShouldStop(now, remaining_visits)) {
         limiter_.Stop();
       } else {
+        remaining_playouts_.store(
+            remaining_visits.value_or(std::numeric_limits<uint64_t>::max()),
+            std::memory_order_relaxed);
         algorithm_->SetRemainingPlayouts(remaining_visits);
         MaybeOutputInfo(now, next_info);
       }

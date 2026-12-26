@@ -72,6 +72,11 @@ const OptionId kMaxCollisionVisitsScalingEnd{
 const OptionId kMaxCollisionVisitsScalingPower{
     "max-collision-visits-scaling-power", "MaxCollisionVisitsScalingPower",
     "Power to apply to the interpolation between 1 and max to make it curved."};
+const OptionId kMaxOutOfOrderEvalsFactor{
+    "max-out-of-order-evals-factor", "MaxOutOfOrderEvalsFactor",
+    "Maximum out-of-order completions per batch as a multiple of "
+    "MinibatchSize before flushing queued leaves and resetting collisions. "
+    "0 disables the cap."};
 const OptionId kGraphNodeLimit{
     "lc5-graph-node-limit", "Lc5GraphNodeLimit",
     "Lc5 graph nodes kept in RAM. Above it, stale and low-visit nodes are "
@@ -115,6 +120,7 @@ void Settings::Populate(OptionsParser* options) {
   options->Add<IntOption>(kMaxCollisionVisitsScalingEnd, 0, 100000000) = 145000;
   options->Add<FloatOption>(kMaxCollisionVisitsScalingPower, 0.01f, 100.0f) =
       1.25f;
+  options->Add<FloatOption>(kMaxOutOfOrderEvalsFactor, 0.0f, 100.0f) = 2.4f;
   options->Add<IntOption>(kGraphNodeLimit, 0, 2'000'000'000) = 10'000'000;
   options->Add<FloatOption>(kEvictionMinRecall, 0.5f, 1.0f) = 0.9999f;
   options->Add<ChoiceOption>(kNodeStore,
@@ -139,6 +145,8 @@ Settings::Settings(const OptionsDict& options)
                       options.Get<int>(kMaxCollisionVisitsScalingEnd),
                   .max_collision_visits_scaling_power =
                       options.Get<float>(kMaxCollisionVisitsScalingPower),
+                  .max_out_of_order_evals_factor =
+                      options.Get<float>(kMaxOutOfOrderEvalsFactor),
                   .graph_node_limit =
                       static_cast<size_t>(options.Get<int>(kGraphNodeLimit)),
                   .eviction_min_recall = options.Get<float>(kEvictionMinRecall),
@@ -168,19 +176,24 @@ Settings::Resolved Settings::Resolve(const BackendAttributes& backend) const {
     resolved.minibatch_size =
         std::clamp(backend.recommended_batch_size, 1, backend_max);
   }
-  if (resolved.threads == 0) {
-    // One async gatherer thread saturates GPU evaluators without root-shard
-    // lock contention.
+  if (resolved.threads == 0 ||
+      (!backend.runs_on_cpu && resolved.threads == 2)) {
+    // On GPU backends, map both default (Threads=0) and classic's standard
+    // GPU setting (Threads=2) to a single gatherer feeding eval_threads=2
+    // concurrent streams (matching classic's MaxConcurrentSearchers=1 without
+    // dual-gatherer collision racing). Explicit Threads=1 stays single-stream
+    // sync, and Threads > 2 or CPU backends keep explicit worker counts.
     resolved.threads = backend.runs_on_cpu
                            ? std::max(1, backend.suggested_num_search_threads)
                            : 1;
   }
   if (resolved.max_active_visits == 0) {
-    // Visits in flight dilute small searches, so keep only enough to fill
-    // the evaluators.
+    // Keep exactly `eval_threads` batches in flight (2x minibatch_size on GPU),
+    // matching dag_classic's virtual-loss depth without queuing a stale 3rd
+    // batch.
     resolved.max_active_visits =
-        std::clamp(3 * resolved.eval_threads * resolved.minibatch_size / 2, 256,
-                   kMaxActiveVisitsLimit);
+        std::clamp(resolved.eval_threads * resolved.minibatch_size,
+                   resolved.eval_threads, kMaxActiveVisitsLimit);
   }
   if (resolved.max_active_visits < resolved.eval_threads) {
     throw Exception(

@@ -87,6 +87,12 @@ class EvalWorkerPool {
   void OnProducerActive();
   void OnProducerBlocked();
   size_t queue_size() const { return queued_jobs_.Size(); }
+  // True when no backend batch is executing, collecting, or queued.
+  bool IsIdle() const {
+    return active_eval_batches_count_.load(std::memory_order_acquire) == 0 &&
+           jobs_in_collection_.load(std::memory_order_acquire) == 0 &&
+           queued_jobs_.Size() == 0;
+  }
 
  private:
   struct Batch {

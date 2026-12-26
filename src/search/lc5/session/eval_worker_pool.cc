@@ -104,10 +104,11 @@ std::optional<EvalWorkerPool::Batch> EvalWorkerPool::CollectBatch() {
                 std::chrono::milliseconds(context_.settings.max_batch_delay_ms);
   Batch batch{.computation = context_.backend.CreateComputation()};
   for (;;) {
+    const bool is_flush_batch = job->is_flush_batch;
     AddJobInputs(*batch.computation, *job);
     batch.jobs.push_back(std::move(job));
     const size_t used = batch.computation->UsedBatchSize();
-    if (used >= target || IsStopping()) break;
+    if (used >= target || IsStopping() || (is_flush_batch && used > 0)) break;
     const size_t remaining_capacity = target - used;
     // Take the front job if it fits; otherwise split off `remaining_capacity`
     // items from its tail so the batch fills cleanly to `target` without

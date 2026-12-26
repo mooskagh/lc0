@@ -87,6 +87,9 @@ struct AsyncJob {
   std::chrono::steady_clock::time_point queued_at;
   std::vector<Materialization> materializations;
   bool is_store_load = false;
+  // When true, this job is a complete gathered batch and should be evaluated
+  // immediately without waiting to merge additional jobs.
+  bool is_flush_batch = false;
   size_t items() const { return materializations.size(); }
 };
 

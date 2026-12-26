@@ -49,26 +49,34 @@ TEST(Lc5SettingsTest, DefaultsResolveAgainstBackend) {
   EXPECT_EQ(resolved.threads, 1);
   EXPECT_EQ(resolved.eval_threads, 2);
   EXPECT_EQ(resolved.minibatch_size, 64);
-  EXPECT_GE(resolved.max_active_visits, 256);
+  EXPECT_EQ(resolved.max_active_visits, 128);
   EXPECT_FLOAT_EQ(resolved.active_visits_ratio, 0.001f);
   EXPECT_EQ(resolved.max_collision_visits, 80000);
   EXPECT_EQ(resolved.max_collision_events, 917);
   EXPECT_EQ(resolved.max_collision_visits_scaling_start, 28);
   EXPECT_EQ(resolved.max_collision_visits_scaling_end, 145000);
   EXPECT_FLOAT_EQ(resolved.max_collision_visits_scaling_power, 1.25f);
+  EXPECT_FLOAT_EQ(resolved.max_out_of_order_evals_factor, 2.4f);
   EXPECT_EQ(resolved.graph_node_limit, 10'000'000u);
   EXPECT_FLOAT_EQ(resolved.eviction_min_recall, 0.9999f);
   EXPECT_EQ(resolved.node_store, NodeStoreKind::kNone);
   EXPECT_EQ(settings.history_key_length(), 0);
 
-  // Single-stream GPU backend still overlaps 2 evaluator threads by default
-  // and under Threads=2, while explicit Threads=1 stays single-evaluator.
+  // Single-stream GPU backend maps Threads=0 and OpenBench's Threads=2 to
+  // 1 gatherer + 2 eval threads, while explicit Threads=1 stays single-stream
+  // sync and Threads > 2 keeps explicit multi-gatherer counts.
   attrs.suggested_num_search_threads = 1;
+  EXPECT_EQ(settings.Resolve(attrs).threads, 1);
   EXPECT_EQ(settings.Resolve(attrs).eval_threads, 2);
   parser.SetUciOption("Threads", "2");
+  EXPECT_EQ(Settings(parser.GetOptionsDict()).Resolve(attrs).threads, 1);
   EXPECT_EQ(Settings(parser.GetOptionsDict()).Resolve(attrs).eval_threads, 2);
   parser.SetUciOption("Threads", "1");
+  EXPECT_EQ(Settings(parser.GetOptionsDict()).Resolve(attrs).threads, 1);
   EXPECT_EQ(Settings(parser.GetOptionsDict()).Resolve(attrs).eval_threads, 1);
+  parser.SetUciOption("Threads", "4");
+  EXPECT_EQ(Settings(parser.GetOptionsDict()).Resolve(attrs).threads, 4);
+  EXPECT_EQ(Settings(parser.GetOptionsDict()).Resolve(attrs).eval_threads, 2);
 }
 
 TEST(Lc5SettingsTest, ParsesEvictionAndNodeStoreSettings) {

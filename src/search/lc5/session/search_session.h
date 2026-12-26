@@ -29,6 +29,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <thread>
@@ -125,6 +126,11 @@ class SearchSession {
   std::atomic<size_t> jobs_in_flight_{0};
   // Store load AsyncJobs currently in flight across all workers.
   std::atomic<size_t> store_jobs_in_flight_{0};
+  // Estimated remaining playouts from the time manager (or max if unlimited),
+  // mirrored from the controller so workers can taper collision budgets near
+  // the end of a move.
+  std::atomic<uint64_t> remaining_playouts_{
+      std::numeric_limits<uint64_t>::max()};
 
   // Queues, workers and threads.
   std::vector<VisitWorkerInbox>

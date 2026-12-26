@@ -59,6 +59,9 @@ class Settings {
     int max_collision_visits_scaling_end;
     // Curve exponent for collision visit scaling between start and end.
     float max_collision_visits_scaling_power;
+    // Maximum out-of-order completions per batch (as a multiple of
+    // minibatch_size) before flushing queued leaves and resetting collisions.
+    float max_out_of_order_evals_factor;
     // Graph nodes kept in RAM; 0 means unlimited.
     size_t graph_node_limit;
     // Minimum live-node recall to maintain during proactive idle eviction below

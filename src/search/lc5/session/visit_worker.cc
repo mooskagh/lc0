@@ -103,16 +103,26 @@ bool VisitWorker::IsDrained() {
 // Visits: admission, the worker loop and each visit's steps.
 //////////////////////////////////////////////////////////////////////////////
 
-void VisitWorker::AdmitNewRootVisits() {
+bool VisitWorker::AdmitNewRootVisits() {
   // A modest per-worker share prevents one worker from monopolizing the pool.
   // Cap the burst by `remaining_collision_visits_count_` so small trees
   // (remaining_collision_visits_count_ == 1) pause immediately after a root
-  // collision without over-admitting visits.
+  // collision without over-admitting visits, and in single-worker mode by the
+  // remaining capacity in the current batch so we never over-admit past a
+  // batch boundary.
   const size_t share = CeilDiv(context_.visit_pool.capacity(),
                                context_.visit_worker_inboxes.size());
-  const size_t max_burst = std::min<size_t>(
+  size_t max_burst = std::min<size_t>(
       kVisitsPerPass,
       static_cast<size_t>(std::max(1, remaining_collision_visits_count_)));
+  if (IsSingleWorker()) {
+    const size_t target_batch_size =
+        static_cast<size_t>(context_.settings.minibatch_size);
+    const size_t queued_count = queued_loads_.size() + queued_evals_.size();
+    if (queued_count < target_batch_size) {
+      max_burst = std::min(max_burst, target_batch_size - queued_count);
+    }
+  }
   const size_t count =
       std::min(max_burst, share - std::min(share, active_visits_));
   const size_t granted = context_.limiter.TryAcquireVisits(worker_id_, count);
@@ -127,6 +137,7 @@ void VisitWorker::AdmitNewRootVisits() {
   active_visits_ += granted;
   RaiseHighWater(context_.metrics.visits_ready_high_water,
                  ready_visits_.size());
+  return granted > 0;
 }
 
 void VisitWorker::WakeAdmissionWaiters(bool is_progress_made) {
@@ -170,19 +181,28 @@ void VisitWorker::RunBlocking() {
     // Step up to kVisitsPerPass visits (or cancel all remaining visits when
     // stopping). Admit new root visits only when ready_visits_ is empty and
     // collision admission is not paused.
+    is_cannot_admit_ = false;
     for (size_t i = 0;; ++i) {
       // Process wakeups queued for this worker's own visits (e.g. synchronous
       // terminal/cached leaf completions from AdvanceVisit).
       DrainLocalWakeups();
       if (ready_visits_.empty() && !IsStopping() && !is_collision_paused_) {
-        AdmitNewRootVisits();
+        if (!AdmitNewRootVisits()) {
+          is_cannot_admit_ = true;
+          break;
+        }
       }
       if (ready_visits_.empty() || (!stopping && i == kVisitsPerPass)) break;
       const VisitId id = ready_visits_.front();
       ready_visits_.pop_front();
       AdvanceVisit(id);
+      if (!stopping && (is_collision_paused_ || HasReachedBatchTarget() ||
+                        HasReachedOooLimit())) {
+        break;
+      }
     }
-    SendJobs();  // Dispatch queued store loads and NN evals as AsyncJobs.
+    DrainLocalWakeups();
+    SendJobs();  // Dispatch queued store loads and NN evals as whole batches.
     FlushNotifications();  // Signal controller, admission waiters, evaluator.
     if (shutdown_) break;
     if (HasReadyWork()) continue;  // Start next pass without locking inbox_.
@@ -260,8 +280,26 @@ void VisitWorker::FlushNotifications() {
 }
 
 bool VisitWorker::HasReadyWork() const {
-  return !local_wakeups_.empty() || (!IsStopping() && !ready_visits_.empty()) ||
-         (CanSendJob() && HasQueuedIo());
+  if (!local_wakeups_.empty()) return true;
+  if (IsStopping()) return false;
+  if (!ready_visits_.empty()) return true;
+  if (is_collision_paused_ || is_cannot_admit_) return false;
+  return !HasQueuedIo() || CanSendJob();
+}
+
+bool VisitWorker::HasReachedOooLimit() const {
+  if (context_.settings.max_out_of_order_evals_factor <= 0.0f) return false;
+  const size_t max_ooo_visits_count =
+      static_cast<size_t>(context_.settings.max_out_of_order_evals_factor *
+                          static_cast<float>(context_.settings.minibatch_size));
+  return max_ooo_visits_count > 0 &&
+         ooo_visits_since_flush_count_ >= max_ooo_visits_count;
+}
+
+bool VisitWorker::IsBackendIdle() const {
+  if (IsSingleWorker()) return materializations_in_flight_ == 0;
+  return context_.eval_workers.IsIdle() &&
+         context_.store_jobs_in_flight.load(std::memory_order_acquire) == 0;
 }
 
 void VisitWorker::AdvanceVisit(VisitId id) {
@@ -273,11 +311,12 @@ void VisitWorker::AdvanceVisit(VisitId id) {
     }
     const auto result = context_.algorithm.RunVisit(visit, context_.metrics);
     if (result == SearchAlgorithm::RunResult::kCompleted) {
+      ++ooo_visits_since_flush_count_;
       ReleaseVisit(visit.id, /*completed=*/true);
       return;
     }
     if (result == SearchAlgorithm::RunResult::kCollision) {
-      HandleEdgeCollision(visit);
+      HandleCollision(visit);
       return;
     }
     // If the node happens to have appeared meanwhile, SuspendOrCollideVisit
@@ -286,11 +325,12 @@ void VisitWorker::AdvanceVisit(VisitId id) {
   }
 }
 
-void VisitWorker::HandleEdgeCollision(Visit& visit) {
+void VisitWorker::HandleCollision(Visit& visit) {
+  is_collision_seen_since_flush_ = true;
   if (visit.path.empty()) {
-    // Root selected an unvisited edge already in flight; no ancestors exist to
-    // upsize, so pause admission until a completion arrives (matching
-    // dag_classic).
+    // Root selected an unvisited edge already in flight (or root itself is
+    // already open); no ancestors exist to upsize, so pause admission until a
+    // completion arrives (matching dag_classic).
     remaining_collision_visits_count_ = 0;
     is_collision_paused_ = true;
     context_.metrics.collision_events.fetch_add(1);
@@ -331,54 +371,32 @@ void VisitWorker::HandleEdgeCollision(Visit& visit) {
   }
 }
 
-void VisitWorker::HandleAlreadyOpenCollision(Visit& visit) {
-  if (visit.path.empty()) {
-    // Root itself is already being materialized by another worker.
-    remaining_collision_visits_count_ = 0;
-    is_collision_paused_ = true;
-    context_.metrics.collision_events.fetch_add(1);
-    ReleaseCollisionVisit(visit.id);
-    RefundUnstartedReadyVisits();
-    return;
-  }
-  if (remaining_collision_visits_count_ <= 0 ||
-      remaining_collision_events_count_ <= 0) {
-    context_.algorithm.CancelVisit(visit);
-    is_collision_paused_ = true;
-    ReleaseCollisionVisit(visit.id);
-    RefundUnstartedReadyVisits();
-    return;
-  }
-  // Keep the 1 reservation along `visit.path` so the leaf's incoming unvisited
-  // edge stays capped at in_flight == 1 while blocking duplicate descents.
-  active_collisions_.push_back(
-      {.path = std::move(visit.path), .in_flight_count = 1});
-  --remaining_collision_visits_count_;
-  --remaining_collision_events_count_;
-  context_.metrics.collision_events.fetch_add(1);
-  context_.metrics.collision_visits.fetch_add(1);
-  ReleaseCollisionVisit(visit.id);
-  if (remaining_collision_visits_count_ <= 0 ||
-      remaining_collision_events_count_ <= 0) {
-    is_collision_paused_ = true;
-    RefundUnstartedReadyVisits();
-  }
-}
-
-void VisitWorker::ResetCollisions() {
+void VisitWorker::ReleaseActiveCollisions() {
   for (const ActiveCollision& collision : active_collisions_) {
     context_.algorithm.ReleasePathInFlight(collision.path,
                                            collision.in_flight_count);
   }
   active_collisions_.clear();
-  const uint64_t tree_visits =
-      context_.root_visits_at_start +
+}
+
+void VisitWorker::ResetCollisions() {
+  ReleaseActiveCollisions();
+  const uint64_t completed_visits =
       context_.metrics.visits_completed.load(std::memory_order_relaxed);
-  remaining_collision_visits_count_ =
-      CalculateCollisionsLeft(tree_visits, context_.settings);
+  const uint64_t tree_visits = context_.root_visits_at_start + completed_visits;
+  const uint64_t node_limit = context_.limiter.node_limit();
+  const uint64_t remaining_node_budget =
+      completed_visits < node_limit ? node_limit - completed_visits : 0;
+  const uint64_t remaining_playouts =
+      std::min(remaining_node_budget,
+               context_.remaining_playouts.load(std::memory_order_relaxed));
+  remaining_collision_visits_count_ = CalculateCollisionsLeft(
+      std::min(tree_visits, remaining_playouts), context_.settings);
   remaining_collision_events_count_ = context_.settings.max_collision_events;
   collision_epoch_ = context_.limiter.completion_epoch();
   is_collision_paused_ = false;
+  ooo_visits_since_flush_count_ = 0;
+  is_collision_seen_since_flush_ = false;
 }
 
 void VisitWorker::RefundUnstartedReadyVisits() {
@@ -442,7 +460,7 @@ bool VisitWorker::SuspendOrCollideVisit(Visit& visit) {
   if (status == MaterializationTable::OpenStatus::kNotNeeded) return false;
 
   if (status == MaterializationTable::OpenStatus::kAlreadyOpen) {
-    HandleAlreadyOpenCollision(visit);
+    HandleCollision(visit);
     return true;
   }
 
@@ -470,6 +488,7 @@ void VisitWorker::EvaluateMaterialization(Materialization materialization) {
   materialization.eval = DetectTerminal(
       materialization.history, materialization.key == context_.root.key);
   if (materialization.eval.terminal != TerminalKind::kNonTerminal) {
+    ++ooo_visits_since_flush_count_;
     PublishMaterialization(materialization.key,
                            std::move(materialization.eval));
     RecycleHistory(std::move(materialization.history));
@@ -477,6 +496,7 @@ void VisitWorker::EvaluateMaterialization(Materialization materialization) {
   }
   context_.metrics.eval_requests.fetch_add(1);
   if (context_.eval_workers.TryEvaluateCached(materialization)) {
+    ++ooo_visits_since_flush_count_;
     SortByPrior(materialization.eval);
     PublishMaterialization(materialization.key,
                            std::move(materialization.eval));
@@ -553,7 +573,7 @@ void VisitWorker::MaybeRequestEviction() {
 }
 
 size_t VisitWorker::MaxItemsInFlight() const {
-  return kMaxItemsInFlightBatches *
+  return static_cast<size_t>(std::max(2, context_.settings.eval_threads)) *
          static_cast<size_t>(context_.settings.minibatch_size);
 }
 
@@ -590,16 +610,40 @@ void VisitWorker::ReportProducingStatus(bool producing) {
 }
 
 void VisitWorker::SendJobs() {
-  // Small whole jobs leave room to collect more cache misses without exceeding
-  // the backend batch. The materializations-in-flight cap bounds loads and
-  // evaluations.
-  const size_t max_job_items =
-      CeilDiv(static_cast<size_t>(context_.settings.minibatch_size),
-              kJobsPerBatch);
+  if (IsStopping()) {
+    // Cancel queued materializations that will not be sent.
+    for (auto* materializations : {&queued_loads_, &queued_evals_}) {
+      for (auto& materialization : *materializations) {
+        CancelMaterialization(materialization.key);
+        RecycleHistory(std::move(materialization.history));
+      }
+      materializations->clear();
+    }
+    return;
+  }
+
+  const bool is_single_worker = IsSingleWorker();
+  const bool is_ooo_limit_reached = HasReachedOooLimit();
+  const bool is_batch_target_reached = HasReachedBatchTarget();
+  const bool is_idle_gpu_early_flush =
+      is_single_worker && context_.settings.eval_threads > 1 &&
+      is_collision_seen_since_flush_ && HasQueuedIo() && IsBackendIdle();
+  const bool is_batch_ready_to_flush =
+      !is_single_worker || is_batch_target_reached || is_collision_paused_ ||
+      is_ooo_limit_reached || is_idle_gpu_early_flush || is_cannot_admit_;
+
+  if (!is_batch_ready_to_flush) return;
+
+  // Send whole batches (up to minibatch_size per AsyncJob) so each GPU
+  // evaluation completes atomically in one FinishJob call without mid-batch
+  // ResetCollisions thrashing.
+  const size_t target_batch_size =
+      static_cast<size_t>(context_.settings.minibatch_size);
   const size_t max_in_flight = MaxItemsInFlight();
   const auto take_front = [&](std::deque<Materialization>& from) {
-    const size_t count = std::min({from.size(), max_job_items,
-                                   max_in_flight - materializations_in_flight_});
+    const size_t count =
+        std::min({from.size(), target_batch_size,
+                  max_in_flight - materializations_in_flight_});
     std::vector<Materialization> out;
     out.reserve(count);
     for (size_t i = 0; i < count; ++i) {
@@ -609,13 +653,15 @@ void VisitWorker::SendJobs() {
     return out;
   };
 
-  while (!IsStopping() && CanSendJob() && HasQueuedIo()) {
+  bool is_batch_flushed = false;
+  while (CanSendJob() && HasQueuedIo()) {
     const bool is_load = !queued_loads_.empty();
     auto job = std::make_unique<AsyncJob>(AsyncJob{
         .worker = worker_id_,
         .queued_at = std::chrono::steady_clock::now(),
         .materializations = take_front(is_load ? queued_loads_ : queued_evals_),
         .is_store_load = is_load,
+        .is_flush_batch = is_single_worker,
     });
 
     materializations_in_flight_ += job->items();
@@ -628,15 +674,21 @@ void VisitWorker::SendJobs() {
     } else {
       context_.eval_workers.PushJob(std::move(job));
     }
+    is_batch_flushed = true;
   }
-  if (!IsStopping()) return;
-  // Cancel queued materializations that will not be sent.
-  for (auto* materializations : {&queued_loads_, &queued_evals_}) {
-    for (auto& materialization : *materializations) {
-      CancelMaterialization(materialization.key);
-      RecycleHistory(std::move(materialization.history));
+
+  // Cancel temporary ancestor collision VL at every batch boundary (or OOO
+  // limit) so the next batch gathers cleanly without stale collision VL from
+  // the batch just sent.
+  if (is_batch_flushed || is_ooo_limit_reached) {
+    if (is_collision_paused_) {
+      if (is_single_worker) ReleaseActiveCollisions();
+      ooo_visits_since_flush_count_ = 0;
+      is_collision_seen_since_flush_ = false;
+    } else if (is_single_worker || is_ooo_limit_reached ||
+               is_batch_target_reached) {
+      ResetCollisions();
     }
-    materializations->clear();
   }
 }
 
