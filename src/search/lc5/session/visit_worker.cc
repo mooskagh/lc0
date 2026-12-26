@@ -225,7 +225,11 @@ void VisitWorker::ProcessInbox() {
   for (const auto& wakeup : wakeups) HandleWakeup(wakeup);
   for (auto& job : completions) FinishJob(std::move(job));
   DrainLocalWakeups();
-  if (admission_ready || !completions.empty()) {
+  const bool is_epoch_advanced =
+      collision_epoch_ != context_.limiter.completion_epoch();
+  if (!completions.empty() ||
+      (is_epoch_advanced &&
+       (is_collision_paused_ || !active_collisions_.empty()))) {
     ResetCollisions();
   }
 }
