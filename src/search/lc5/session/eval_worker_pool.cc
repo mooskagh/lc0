@@ -126,6 +126,8 @@ std::optional<EvalWorkerPool::Batch> EvalWorkerPool::CollectBatch() {
           .queued_at = front->queued_at,
           .materializations = {},
           .is_store_load = false,
+          .is_flush_batch = false,
+          .is_split_job = true,
       });
       split->materializations.reserve(remaining_capacity);
       auto& src = front->materializations;

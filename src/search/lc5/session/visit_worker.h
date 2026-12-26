@@ -102,6 +102,11 @@ class VisitWorker {
   bool IsSingleWorker() const {
     return context_.visit_worker_inboxes.size() == 1;
   }
+  bool IsBatchPipelineFull() const {
+    return IsSingleWorker() &&
+           jobs_in_flight_count_ >=
+               static_cast<size_t>(context_.settings.eval_threads);
+  }
   bool HasReachedBatchTarget() const {
     return queued_loads_.size() + queued_evals_.size() >=
            static_cast<size_t>(context_.settings.minibatch_size);
@@ -201,6 +206,7 @@ class VisitWorker {
   std::deque<Materialization> queued_evals_;
   std::vector<PositionHistory> free_histories_;
   size_t materializations_in_flight_ = 0;  // Materializations in those jobs.
+  size_t jobs_in_flight_count_ = 0;  // Non-split AsyncJobs sent, not finished.
   // Whether this worker has local work that can send more eval jobs without
   // first receiving an inbox completion. Mirrored to `context_.eval_workers`
   // (which starts with all workers counted as producing) so it knows when to

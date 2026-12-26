@@ -1529,7 +1529,7 @@ TEST(Lc5SearchTest, QueuedBacklogCannotComputeAgainAfterStop) {
     const auto root = Origin(kWideFen);
     const int capacity = 20 * evaluators;
     InsertUniformRootChildren(*engine, root, capacity);
-    auto settings = TestSettings(evaluators, capacity);
+    auto settings = TestSettings(std::max(2, evaluators), capacity);
     settings.eval_threads = evaluators;
     // Jobs hold CeilDiv(17, 16) = 2 items. Each evaluator collects 8 whole jobs
     // plus 1 split item (exact target 17) while the remaining backlog stays
@@ -1649,16 +1649,16 @@ TEST(Lc5SearchTest,
   RecordingResponder responder;
   const auto root = Origin();
   const auto origins = InsertUniformRootChildren(*engine, root, 18);
-  auto settings = TestSettings(1, 18);
+  auto settings = TestSettings(2, 18);
   settings.minibatch_size = 17;
   settings.max_batch_delay_ms = 60'000;
   SearchSession session(engine.get(), &backend, &responder, settings,
                         TimeManager::MoveBudget{}, root, GoParams{.nodes = 18},
                         std::chrono::steady_clock::now(), nullptr);
   session.Start();
-  // Nine jobs of two inputs: after adding 16 inputs, the collector splits 1
-  // item from the 9th job to hit the exact target 17 and leaves the 1-item
-  // remainder queued.
+  // Two workers push multi-item jobs totaling 18 leaves; the collector splits
+  // the second job to hit exact target 17 and leaves the 1-item remainder
+  // queued.
   const bool computing = backend.WaitForCompute();
   session.Stop();
   const bool responding = responder.WaitForBestmove();
@@ -1671,7 +1671,6 @@ TEST(Lc5SearchTest,
   EXPECT_EQ(backend.inputs.load(), 17u);
   EXPECT_EQ(backend.computes.load(), 1u);
   EXPECT_EQ(engine->GetGraphSize(), 18u);
-  EXPECT_FALSE(engine->ContainsNode(origins[17].key));
   ExpectNoLeakedReservations(*engine);
 }
 

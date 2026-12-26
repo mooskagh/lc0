@@ -78,8 +78,11 @@ class VisitLimiter {
   // Returns `count` in-flight visit permits previously granted by
   // TryAcquireVisits. When `is_refund_budget` is true (collided visit), also
   // refunds `count` to the node budget without advancing `completion_epoch_`;
-  // otherwise advances `completion_epoch_`.
-  void ReleaseVisits(size_t count, bool is_refund_budget = false);
+  // otherwise advances `completion_epoch_`. Returns the resulting
+  // `completion_epoch_`.
+  uint64_t ReleaseVisits(size_t count, bool is_refund_budget = false);
+  // True when all visits allowed by `node_limit_` have already been admitted.
+  bool IsBudgetExhausted() const;
   // Advances `completion_epoch_` when graph progress occurs without releasing
   // a visit (e.g. a node restored from the cold store).
   void NotifyProgress();
@@ -95,7 +98,7 @@ class VisitLimiter {
   Metrics& metrics_;
 
   // Guards admission, stop, and completion epoch handshakes together.
-  absl::Mutex mutex_;
+  mutable absl::Mutex mutex_;
   // Written under mutex_, read anywhere.
   std::atomic<uint64_t> node_limit_;
   // All non-refunded visits admitted in this session.

@@ -89,7 +89,7 @@ bool VisitLimiter::PauseForProgress(size_t worker, uint64_t observed_epoch) {
   return true;
 }
 
-void VisitLimiter::ReleaseVisits(size_t count, bool is_refund_budget) {
+uint64_t VisitLimiter::ReleaseVisits(size_t count, bool is_refund_budget) {
   absl::MutexLock lock(mutex_);
   const size_t prev = active_visits_.fetch_sub(count);
   assert(prev >= count);
@@ -98,9 +98,14 @@ void VisitLimiter::ReleaseVisits(size_t count, bool is_refund_budget) {
     assert(total_admitted_count_ >= count);
     total_admitted_count_ -= count;
     metrics_.visits_admitted.fetch_sub(count);
-  } else {
-    completion_epoch_.fetch_add(1, std::memory_order_release);
+    return completion_epoch_.load(std::memory_order_relaxed);
   }
+  return completion_epoch_.fetch_add(1, std::memory_order_release) + 1;
+}
+
+bool VisitLimiter::IsBudgetExhausted() const {
+  absl::MutexLock lock(mutex_);
+  return total_admitted_count_ >= node_limit_.load();
 }
 
 void VisitLimiter::NotifyProgress() {

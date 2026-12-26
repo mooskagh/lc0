@@ -90,6 +90,8 @@ struct AsyncJob {
   // When true, this job is a complete gathered batch and should be evaluated
   // immediately without waiting to merge additional jobs.
   bool is_flush_batch = false;
+  // True for the synthetic tail split off an oversized job in CollectBatch.
+  bool is_split_job = false;
   size_t items() const { return materializations.size(); }
 };
 

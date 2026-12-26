@@ -186,7 +186,8 @@ void VisitWorker::RunBlocking() {
       // Process wakeups queued for this worker's own visits (e.g. synchronous
       // terminal/cached leaf completions from AdvanceVisit).
       DrainLocalWakeups();
-      if (ready_visits_.empty() && !IsStopping() && !is_collision_paused_) {
+      if (ready_visits_.empty() && !IsStopping() && !is_collision_paused_ &&
+          !IsBatchPipelineFull()) {
         if (!AdmitNewRootVisits()) {
           is_cannot_admit_ = true;
           break;
@@ -207,7 +208,14 @@ void VisitWorker::RunBlocking() {
     if (shutdown_) break;
     if (HasReadyWork()) continue;  // Start next pass without locking inbox_.
     if (is_collision_paused_ && !IsStopping()) {
-      if (!context_.limiter.PauseForProgress(worker_id_, collision_epoch_)) {
+      if (IsSingleWorker()) {
+        if (materializations_in_flight_ == 0) {
+          ResetCollisions();
+          ReportProducingStatus(true);
+          continue;
+        }
+      } else if (!context_.limiter.PauseForProgress(worker_id_,
+                                                    collision_epoch_)) {
         ResetCollisions();
         ReportProducingStatus(true);
         continue;
@@ -248,7 +256,7 @@ void VisitWorker::ProcessInbox() {
   const bool is_epoch_advanced =
       collision_epoch_ != context_.limiter.completion_epoch();
   if (!completions.empty() ||
-      (is_epoch_advanced &&
+      (!IsSingleWorker() && is_epoch_advanced &&
        (is_collision_paused_ || !active_collisions_.empty()))) {
     ResetCollisions();
   }
@@ -263,10 +271,10 @@ void VisitWorker::DrainLocalWakeups() {
 }
 
 void VisitWorker::FlushNotifications() {
-  const bool drained = visits_cancelled_ && active_visits_ == 0 &&
-                       active_collisions_.empty() &&
-                       materializations_in_flight_ == 0 && !HasQueuedIo() &&
-                       local_wakeups_.empty();
+  const bool drained =
+      visits_cancelled_ && active_visits_ == 0 && active_collisions_.empty() &&
+      materializations_in_flight_ == 0 && jobs_in_flight_count_ == 0 &&
+      !HasQueuedIo() && local_wakeups_.empty();
   if (drained_.exchange(drained) != drained) notify_controller_ = true;
   const bool is_progress_made = std::exchange(notify_progress_waiters_, false);
   const bool is_slot_freed = std::exchange(notify_slot_waiters_, false);
@@ -283,7 +291,9 @@ bool VisitWorker::HasReadyWork() const {
   if (!local_wakeups_.empty()) return true;
   if (IsStopping()) return false;
   if (!ready_visits_.empty()) return true;
-  if (is_collision_paused_ || is_cannot_admit_) return false;
+  if (is_collision_paused_ || is_cannot_admit_ || IsBatchPipelineFull()) {
+    return false;
+  }
   return !HasQueuedIo() || CanSendJob();
 }
 
@@ -425,7 +435,14 @@ void VisitWorker::ReleaseVisit(VisitId id, bool completed) {
   // or stop, so both the next acquirer and the controller's final info see the
   // released slot.
   context_.visit_pool.Release(id);
-  context_.limiter.ReleaseVisits(1, /*is_refund_budget=*/false);
+  const uint64_t new_epoch =
+      context_.limiter.ReleaseVisits(1, /*is_refund_budget=*/false);
+  // Advance collision_epoch_ on our own OOO completions so ProcessInbox does
+  // not mistake local cache/terminal completions for a peer batch completion
+  // and wipe active_collisions_ mid-batch.
+  if (!is_collision_paused_ && new_epoch == collision_epoch_ + 1) {
+    collision_epoch_ = new_epoch;
+  }
   if (completed) {
     const uint64_t count = context_.metrics.visits_completed.fetch_add(1) + 1;
     if (count >= context_.limiter.node_limit()) {
@@ -628,9 +645,12 @@ void VisitWorker::SendJobs() {
   const bool is_idle_gpu_early_flush =
       is_single_worker && context_.settings.eval_threads > 1 &&
       is_collision_seen_since_flush_ && HasQueuedIo() && IsBackendIdle();
+  const bool is_end_of_search_flush =
+      is_cannot_admit_ && (materializations_in_flight_ == 0 ||
+                           context_.limiter.IsBudgetExhausted());
   const bool is_batch_ready_to_flush =
       !is_single_worker || is_batch_target_reached || is_collision_paused_ ||
-      is_ooo_limit_reached || is_idle_gpu_early_flush || is_cannot_admit_;
+      is_ooo_limit_reached || is_idle_gpu_early_flush || is_end_of_search_flush;
 
   if (!is_batch_ready_to_flush) return;
 
@@ -654,7 +674,7 @@ void VisitWorker::SendJobs() {
   };
 
   bool is_batch_flushed = false;
-  while (CanSendJob() && HasQueuedIo()) {
+  while (CanSendJob() && HasQueuedIo() && !IsBatchPipelineFull()) {
     const bool is_load = !queued_loads_.empty();
     auto job = std::make_unique<AsyncJob>(AsyncJob{
         .worker = worker_id_,
@@ -665,6 +685,7 @@ void VisitWorker::SendJobs() {
     });
 
     materializations_in_flight_ += job->items();
+    ++jobs_in_flight_count_;
     RaiseHighWater(context_.metrics.io_jobs_high_water,
                    context_.jobs_in_flight.fetch_add(1) + 1);
     if (is_load) {
@@ -726,6 +747,10 @@ void VisitWorker::FinishJob(std::unique_ptr<AsyncJob> job) {
   }
   assert(materializations_in_flight_ >= job->items());
   materializations_in_flight_ -= job->items();
+  if (!job->is_split_job) {
+    assert(jobs_in_flight_count_ > 0);
+    --jobs_in_flight_count_;
+  }
   if (job->is_store_load) {
     context_.store_jobs_in_flight.fetch_sub(1, std::memory_order_acq_rel);
   }
