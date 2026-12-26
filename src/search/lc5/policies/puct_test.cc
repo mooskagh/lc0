@@ -1486,14 +1486,31 @@ TEST(Lc5PuctTest, PuctDagRepetitionBackupDoesNotOverwriteSharedEdge) {
             SearchAlgorithm::RunResult::kCompleted);
   engine->FillThinkingInfo(parent_origin, info);
   EXPECT_EQ(info.score, CentipawnsFromQ(8.0f / 13.0f));
+
+  // Subsequent normal visits through `parent -> b_kb7_a8 -> child_rep0` still
+  // perform the DAG swap even though `edge.visits` (12) > `child_rep0.visits`
+  // (10): 5 visits at grandchild q = -0.8 (+0.8 at `child_rep0`) shift
+  // `child_rep0` to (-8.0 + 4.0) / 15 = -4/15 (+4/15 at `parent`), swapping
+  // all 17 edge visits -> parent mean (0 + 17 * 4/15) / 18 instead of lagging
+  // via double-averaged Add().
+  for (int i = 0; i < 5; ++i) {
+    Visit normal = MakeVisit(parent_origin);
+    ASSERT_EQ(engine->RunVisit(normal, metrics, false),
+              SearchAlgorithm::RunResult::kNeedsMaterialization);
+    engine->BackupVisit(normal, {.q = -0.8f}, metrics,
+                        TerminalKind::kNonTerminal);
+  }
+  engine->FillThinkingInfo(parent_origin, info);
+  EXPECT_EQ(info.score, CentipawnsFromQ((17.0f * (4.0f / 15.0f)) / 18.0f));
 }
 
-TEST(Lc5PuctTest, PuctDagChildVisitsGuardPreventsEvictionOverwrite) {
+TEST(Lc5PuctTest, PuctDagEvictionSkipBlendsOnceThenResumesSwap) {
   // Build 10 visits on `root -> move_a -> child` at Q = +0.8 (root mean 8/11).
   // Evict `child` and re-materialize it with 1 visit at Q = +0.8 (-0.8 for
-  // root). The low-visit re-materialized child must blend as weight 1 instead
-  // of overwriting all 10 prior visits on the edge; once `child` accumulates
-  // strictly more visits than the edge, `PuctDag` refreshes the edge cleanly.
+  // root). The initial MakeSkipBackup (`child_visits_count == 0`) blends as
+  // weight 1 instead of overwriting prior visits; subsequent normal visits
+  // through the materialized child resume DAG swap cleanly instead of locking
+  // out permanently while `child.visits <= edge.visits`.
   const VisitOrigin root = StartOrigin();
   const Move move_a = M(kFileA, kFileA);
   VisitOrigin child = root;
@@ -1533,36 +1550,22 @@ TEST(Lc5PuctTest, PuctDagChildVisitsGuardPreventsEvictionOverwrite) {
   ASSERT_TRUE(engine->InsertNode(
       child.key, {.leaf = {.q = 0.8f}, .moves = {reply}, .priors = {1.0f}}));
   engine->BackupVisit(remat, {.q = 0.8f}, metrics, TerminalKind::kNonTerminal);
-  // Weight-1 blend: (8.0 - 0.8) / 12 = 0.6 (NOT (0 - 11 * 0.8) / 12 = -0.733).
+  // MakeSkipBackup (`child_visits_count == 0`) blends weight-1:
+  // (8.0 - 0.8) / 12 = 0.6.
   engine->FillThinkingInfo(root, info);
   EXPECT_EQ(info.score, CentipawnsFromQ(7.2f / 12.0f));
 
-  // Next visit through `root -> move_a` descends through `child` (child.visits
-  // becomes 2 <= edge.visits 11), still blending weight 1: (7.2 - 0.8) / 13.
-  Visit low_visit = MakeVisit(root);
-  ASSERT_EQ(engine->RunVisit(low_visit, metrics, false),
+  // Next normal visit through `root -> move_a` descends into materialized
+  // `child` (`child.visits` becomes 2 > 0, Q = +0.8 -> -0.8 for root): resumes
+  // DAG swap cleanly -> (0 + 12 * -0.8) / 13 = -9.6 / 13.
+  Visit resume_swap = MakeVisit(root);
+  ASSERT_EQ(engine->RunVisit(resume_swap, metrics, false),
             SearchAlgorithm::RunResult::kNeedsMaterialization);
-  EXPECT_EQ(low_visit.path.size(), 2u);
-  engine->BackupVisit(low_visit, {.q = -0.8f}, metrics,
+  EXPECT_EQ(resume_swap.path.size(), 2u);
+  engine->BackupVisit(resume_swap, {.q = -0.8f}, metrics,
                       TerminalKind::kNonTerminal);
   engine->FillThinkingInfo(root, info);
-  EXPECT_EQ(info.score, CentipawnsFromQ(6.4f / 13.0f));
-
-  // Push `child` to 13 visits (> edge.visits 12) at +0.8 (-0.8 for root). Now
-  // `root -> move_a` short-circuits and replaces the edge with -0.8:
-  // (0 + 13 * -0.8) / 14 = -10.4 / 14.
-  for (int i = 0; i < 11; ++i) {
-    Visit ext = MakeVisit(child);
-    ASSERT_EQ(engine->RunVisit(ext, metrics, false),
-              SearchAlgorithm::RunResult::kNeedsMaterialization);
-    engine->BackupVisit(ext, {.q = -0.8f}, metrics, TerminalKind::kNonTerminal);
-  }
-  Visit refresh = MakeVisit(root);
-  ASSERT_EQ(engine->RunVisit(refresh, metrics, false),
-            SearchAlgorithm::RunResult::kCompleted);
-  EXPECT_EQ(refresh.path.size(), 1u);
-  engine->FillThinkingInfo(root, info);
-  EXPECT_EQ(info.score, CentipawnsFromQ(-10.4f / 14.0f));
+  EXPECT_EQ(info.score, CentipawnsFromQ(-9.6f / 13.0f));
 }
 
 TEST(Lc5PuctTest, StickyEndgamesZerosLossPriorAndReplacesParentEdgeInDag) {

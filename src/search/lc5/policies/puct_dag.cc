@@ -117,12 +117,13 @@ struct PuctDag : PuctPolicy<PuctDag> {
   }
 
   // Folds `backup` into the node and the edge the visit took, and returns the
-  // node's current value and bounds. When the child carries strictly more
-  // visits than the edge (or an exact proven bound with StickyEndgames), the
-  // node's mean swaps the edge's old contribution (n visits at its cached
-  // value) for the new one (n + 1 visits at the child's value). Repetition
-  // draws and lower-visit children (e.g. repetition-split keys or evicted and
-  // re-materialized nodes) blend as a single incremental visit instead.
+  // node's current value and bounds. For normal materialized-child backups (or
+  // exact proven bounds with StickyEndgames), the node's mean swaps the edge's
+  // old contribution (n visits at its cached value) for the new one (n + 1
+  // visits at the child's value). Repetition draws and skip/stale backups
+  // (`child_visits_count == 0`, e.g. newly re-materialized or evicted children)
+  // blend as a single incremental visit instead without locking subsequent
+  // normal visits out of DAG updates.
   static BackupValue BackupThroughEdge(Node<PuctDag>& node,
                                        TriedEdge<PuctDag>& edge,
                                        const BackupValue& backup,
@@ -134,7 +135,7 @@ struct PuctDag : PuctPolicy<PuctDag> {
                                  !backup.is_repetition &&
                                  backup.bounds.Proven();
     if (backup.is_repetition ||
-        (!is_exact_proven && backup.child_visits_count <= edge_stats.visits)) {
+        (!is_exact_proven && backup.child_visits_count == 0)) {
       stats.Add(value);
       edge_stats.Add(value);
     } else {
