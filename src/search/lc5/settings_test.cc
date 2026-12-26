@@ -56,7 +56,6 @@ TEST(Lc5SettingsTest, DefaultsResolveAgainstBackend) {
   EXPECT_FLOAT_EQ(resolved.max_collision_visits_scaling_power, 1.25f);
   EXPECT_FLOAT_EQ(resolved.max_out_of_order_evals_factor, 2.4f);
   EXPECT_EQ(resolved.graph_node_limit, 10'000'000u);
-  EXPECT_FLOAT_EQ(resolved.eviction_min_recall, 0.9999f);
   EXPECT_EQ(settings.history_key_length(), 0);
 }
 
@@ -64,7 +63,6 @@ TEST(Lc5SettingsTest, ParsesEvictionSettings) {
   OptionsParser parser;
   Settings::Populate(&parser);
   parser.SetUciOption("Lc5GraphNodeLimit", "5000");
-  parser.SetUciOption("Lc5EvictionMinRecall", "0.99");
   Settings settings(parser.GetOptionsDict());
   BackendAttributes attrs{.has_mlh = true,
                           .has_wdl = true,
@@ -74,13 +72,10 @@ TEST(Lc5SettingsTest, ParsesEvictionSettings) {
                           .maximum_batch_size = 64};
   auto resolved = settings.Resolve(attrs);
   EXPECT_EQ(resolved.graph_node_limit, 5000u);
-  EXPECT_FLOAT_EQ(resolved.eviction_min_recall, 0.99f);
 
   parser.SetUciOption("Lc5GraphNodeLimit", "0");
-  parser.SetUciOption("Lc5EvictionMinRecall", "1");
   resolved = Settings(parser.GetOptionsDict()).Resolve(attrs);
   EXPECT_EQ(resolved.graph_node_limit, 0u);
-  EXPECT_FLOAT_EQ(resolved.eviction_min_recall, 1.0f);
 }
 
 TEST(Lc5SettingsTest, DefaultGpuEvalThreadsOverlapUnlessSingleThreaded) {
@@ -93,18 +88,23 @@ TEST(Lc5SettingsTest, DefaultGpuEvalThreadsOverlapUnlessSingleThreaded) {
                                       .recommended_batch_size = 170,
                                       .maximum_batch_size = 1024};
   // Default (Threads=0) and OpenBench (Threads=2) overlap 2 GPU eval threads.
-  EXPECT_EQ(Settings(parser.GetOptionsDict()).Resolve(gpu_single_stream).eval_threads,
-            2);
+  EXPECT_EQ(
+      Settings(parser.GetOptionsDict()).Resolve(gpu_single_stream).eval_threads,
+      2);
   parser.SetUciOption("Threads", "2");
-  EXPECT_EQ(Settings(parser.GetOptionsDict()).Resolve(gpu_single_stream).eval_threads,
-            2);
-  // Explicit Threads=1 stays single-evaluator synchronous unless EvalThreads set.
+  EXPECT_EQ(
+      Settings(parser.GetOptionsDict()).Resolve(gpu_single_stream).eval_threads,
+      2);
+  // Explicit Threads=1 stays single-evaluator synchronous unless EvalThreads
+  // set.
   parser.SetUciOption("Threads", "1");
-  EXPECT_EQ(Settings(parser.GetOptionsDict()).Resolve(gpu_single_stream).eval_threads,
-            1);
+  EXPECT_EQ(
+      Settings(parser.GetOptionsDict()).Resolve(gpu_single_stream).eval_threads,
+      1);
   parser.SetUciOption("EvalThreads", "2");
-  EXPECT_EQ(Settings(parser.GetOptionsDict()).Resolve(gpu_single_stream).eval_threads,
-            2);
+  EXPECT_EQ(
+      Settings(parser.GetOptionsDict()).Resolve(gpu_single_stream).eval_threads,
+      2);
 }
 
 TEST(Lc5SettingsTest, CapsDefaultMaxActiveVisits) {

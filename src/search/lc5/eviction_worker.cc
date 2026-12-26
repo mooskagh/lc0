@@ -38,10 +38,6 @@ namespace {
 constexpr size_t kMaxEvictionBatch = 16'384;
 constexpr absl::Duration kStallBackoff = absl::Milliseconds(10);
 
-bool HasStaleLimit(const EvictionWorker::Target& target) {
-  return target.min_recall > 0.0f && target.min_recall < 1.0f;
-}
-
 }  // namespace
 
 EvictionWorker::EvictionWorker(Target target) : target_(target) {}
@@ -70,7 +66,8 @@ void EvictionWorker::StartActiveSearchEviction() {
 void EvictionWorker::StartIdleEviction() {
   Stop();
   if (target_.algorithm == nullptr ||
-      (target_.max_graph_size == 0 && !HasStaleLimit(target_))) {
+      (target_.max_graph_size == 0 &&
+       target_.root_fp == kWildcardReachabilityFp)) {
     return;
   }
   {
@@ -133,7 +130,7 @@ void EvictionWorker::RunActiveLoop() {
 
     const size_t evicted = target_.algorithm->Evict(
         std::min(nodes_to_drain, kMaxEvictionBatch), target_.keep,
-        target_.metrics);
+        target_.root_fp, target_.metrics);
     if (evicted == 0 || evicted >= nodes_to_drain) is_draining = false;
 
     if (evicted == 0) {
@@ -148,25 +145,26 @@ void EvictionWorker::RunIdleEviction() {
     return is_stopping_.load(std::memory_order_acquire);
   };
 
+  // Drop provably unreachable nodes (and compact sparse shards) first so dead
+  // subtrees never force eviction of live nodes during the 80% size trim.
+  if (target_.root_fp != kWildcardReachabilityFp) {
+    while (!is_stopped()) {
+      if (target_.algorithm->EvictUnreachable(
+              kMaxEvictionBatch, target_.keep, target_.root_fp,
+              /*metrics=*/nullptr, is_stopping_) == 0) {
+        break;
+      }
+    }
+  }
+
   if (const size_t limit = target_.max_graph_size; limit > 0) {
     const size_t target_size = limit - limit / 5;
     while (!is_stopped()) {
       const size_t size = target_.algorithm->GetGraphSize();
       if (size <= target_size) break;
       const size_t batch = std::min(size - target_size, kMaxEvictionBatch);
-      if (target_.algorithm->Evict(batch, target_.keep,
+      if (target_.algorithm->Evict(batch, target_.keep, target_.root_fp,
                                    /*metrics=*/nullptr) == 0) {
-        return;
-      }
-    }
-  }
-
-  if (HasStaleLimit(target_)) {
-    while (!is_stopped()) {
-      if (target_.algorithm->EvictStale(kMaxEvictionBatch, target_.keep,
-                                        target_.min_recall,
-                                        /*metrics=*/nullptr,
-                                        is_stopping_) == 0) {
         return;
       }
     }

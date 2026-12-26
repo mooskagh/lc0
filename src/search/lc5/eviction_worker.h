@@ -40,15 +40,15 @@
 namespace lczero::lc5 {
 
 // Background worker that evicts nodes for one search lifecycle: enforces
-// `max_graph_size` in active mode, or runs between-moves size and stale-node
-// cleanup in idle mode.
+// `max_graph_size` in active mode, or runs between-moves unreachable-node and
+// size cleanup in idle mode.
 class EvictionWorker {
  public:
   struct Target {
     SearchAlgorithm* algorithm = nullptr;
-    NodeKey keep{};              // Root key protected from eviction.
+    NodeKey keep{};                              // Protected root key.
+    uint64_t root_fp = kWildcardReachabilityFp;  // Root reachability FP.
     size_t max_graph_size = 0;   // Max nodes kept in the graph; 0 disables.
-    float min_recall = 1.0f;     // Idle live-node recall floor (<1 enables).
     Metrics* metrics = nullptr;  // Optional; only updated during active mode.
   };
 
@@ -62,7 +62,7 @@ class EvictionWorker {
   // previously running mode first.
   void StartActiveSearchEviction();
   // Stops active-search eviction (so `metrics` is no longer accessed) and
-  // starts between-moves size and stale-node cleanup.
+  // starts between-moves unreachable-node and size cleanup.
   void StartIdleEviction();
   // Stops background eviction and waits for it to finish.
   void Stop();

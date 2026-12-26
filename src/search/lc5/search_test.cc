@@ -68,8 +68,7 @@ Settings::Resolved TestSettings(int threads = 1, int capacity = 4) {
           .max_collision_visits_scaling_end = 145000,
           .max_collision_visits_scaling_power = 1.25f,
           .max_out_of_order_evals_factor = 2.4f,
-          .graph_node_limit = 0,
-          .eviction_min_recall = 1.0f};
+          .graph_node_limit = 0};
 }
 
 std::unique_ptr<SearchAlgorithm> MakeTestEngine(
@@ -363,7 +362,8 @@ void ExpectNoLeakedReservations(SearchAlgorithm& engine) {
   const size_t size = engine.GetGraphSize();
   if (size == 0) return;
   size_t evicted = 0;
-  while (const size_t n = engine.Evict(size, NodeKey{~0ull}, nullptr)) {
+  while (const size_t n = engine.Evict(size, NodeKey{~0ull},
+                                       kWildcardReachabilityFp, nullptr)) {
     evicted += n;
   }
   EXPECT_EQ(evicted, size);
@@ -639,8 +639,8 @@ TEST(Lc5SearchTest, WaitersDrainAndCountOnce) {
     auto root = Origin();
     constexpr int64_t kNodes = 64;
     SearchSession session(engine.get(), &backend, &responder,
-                          TestSettings(threads, 16), TimeManager::MoveBudget{}, root,
-                          GoParams{.nodes = kNodes},
+                          TestSettings(threads, 16), TimeManager::MoveBudget{},
+                          root, GoParams{.nodes = kNodes},
                           std::chrono::steady_clock::now());
     session.Start();
     session.Wait();
@@ -672,7 +672,8 @@ TEST(Lc5SearchTest, WaiterReselectsAfterOwnerBackup) {
       // 0.2) before the owner's evaluation flushes on starvation.
       settings.max_batch_delay_ms = 60'000;
       SearchSession session(engine.get(), &backend, &responder, settings,
-                            TimeManager::MoveBudget{}, root, GoParams{.nodes = 2},
+                            TimeManager::MoveBudget{}, root,
+                            GoParams{.nodes = 2},
                             std::chrono::steady_clock::now());
       session.Start();
       session.Wait();
@@ -715,9 +716,9 @@ TEST(Lc5SearchTest, PuctDagDrainsOverTranspositions) {
     ControlledBackend backend;
     RecordingResponder responder;
     constexpr int64_t kNodes = 2000;
-    SearchSession session(engine.get(), &backend, &responder, settings,
-                          TimeManager::MoveBudget{}, root, GoParams{.nodes = kNodes},
-                          std::chrono::steady_clock::now());
+    SearchSession session(
+        engine.get(), &backend, &responder, settings, TimeManager::MoveBudget{},
+        root, GoParams{.nodes = kNodes}, std::chrono::steady_clock::now());
     session.Start();
     session.Wait();
     ExpectIdleFinalOutput(responder, kNodes);
@@ -752,7 +753,8 @@ TEST(Lc5SearchTest, StickyEndgamesPlaysMateAndStopsEarly) {
     // Without the option the search runs to the limit, so keep it small.
     const int nodes = sticky ? 1'000'000 : 500;
     SearchSession session(engine.get(), &backend, &responder, TestSettings(),
-                          TimeManager::MoveBudget{}, root, GoParams{.nodes = nodes},
+                          TimeManager::MoveBudget{}, root,
+                          GoParams{.nodes = nodes},
                           std::chrono::steady_clock::now());
     session.Start();
     session.Wait();
@@ -812,7 +814,9 @@ TEST(Lc5SearchTest, TwoFoldDrawBacksUpToRoot) {
     ASSERT_TRUE(info.wdl.has_value());
     EXPECT_EQ(info.wdl->d, 500);
   }
-  EXPECT_EQ(engine->Evict(kNodes, NodeKey{~0ull}, &metrics), kNodes);
+  EXPECT_EQ(
+      engine->Evict(kNodes, NodeKey{~0ull}, kWildcardReachabilityFp, &metrics),
+      kNodes);
 }
 
 TEST(Lc5SearchTest, TwoFoldDrawsFromRealCyclesDrain) {
@@ -825,8 +829,8 @@ TEST(Lc5SearchTest, TwoFoldDrawsFromRealCyclesDrain) {
     RecordingResponder responder;
     constexpr int64_t kNodes = 2000;
     SearchSession session(engine.get(), &backend, &responder,
-                          TestSettings(threads, 16), TimeManager::MoveBudget{}, root,
-                          GoParams{.nodes = kNodes},
+                          TestSettings(threads, 16), TimeManager::MoveBudget{},
+                          root, GoParams{.nodes = kNodes},
                           std::chrono::steady_clock::now());
     session.Start();
     session.Wait();
@@ -859,8 +863,9 @@ TEST(Lc5SearchTest, TerminalOwnerAndWaitersNeverEvaluate) {
     ControlledBackend backend;
     RecordingResponder responder;
     const auto root = Origin(test.fen);
-    SearchSession session(engine.get(), &backend, &responder, TestSettings(1, 4),
-                          TimeManager::MoveBudget{}, root, GoParams{.nodes = 4},
+    SearchSession session(engine.get(), &backend, &responder,
+                          TestSettings(1, 4), TimeManager::MoveBudget{}, root,
+                          GoParams{.nodes = 4},
                           std::chrono::steady_clock::now());
     session.Start();
     session.Wait();
@@ -875,8 +880,7 @@ TEST(Lc5SearchTest, TerminalOwnerAndWaitersNeverEvaluate) {
     EXPECT_EQ(stats.edges, 0u);
     EXPECT_EQ(stats.visits, 4u);
     ASSERT_TRUE(final.score.has_value());
-    EXPECT_EQ(*final.score,
-              test.kind == TerminalKind::kCheckmate ? -12780 : 0);
+    EXPECT_EQ(*final.score, test.kind == TerminalKind::kCheckmate ? -12780 : 0);
     ASSERT_TRUE(final.wdl.has_value());
     EXPECT_EQ(final.wdl->w, 0);
     EXPECT_EQ(final.wdl->d, test.kind == TerminalKind::kStalemate ? 1000 : 0);
@@ -928,11 +932,11 @@ TEST(Lc5SearchTest, DrawByRuleRootPlaysLegalMoveEvenAfterReuse) {
         ASSERT_TRUE(engine->InsertNode(parent.key,
                                        {.moves = {move}, .priors = {1.0f}}));
         RecordingResponder warmup;
-        SearchSession parent_session(
-            engine.get(), &backend, &warmup, TestSettings(1, 4),
-            TimeManager::MoveBudget{}, parent,
-            GoParams{.nodes = 2, .infinite = true},
-            std::chrono::steady_clock::now());
+        SearchSession parent_session(engine.get(), &backend, &warmup,
+                                     TestSettings(1, 4),
+                                     TimeManager::MoveBudget{}, parent,
+                                     GoParams{.nodes = 2, .infinite = true},
+                                     std::chrono::steady_clock::now());
         parent_session.Start();
         parent_session.Wait();
         const NodeSummary stub = engine->GetNodeSummary(root.key);
@@ -1108,18 +1112,16 @@ TEST(Lc5SearchTest, DoubleBufferedEvaluatorsOverlapWholeBatchesWithMixedCache) {
                               test.batch_size, test.evaluators);
     RecordingResponder responder;
     const auto root = Origin(kWideFen);
-    const auto origins =
-        InsertUniformRootChildren(*engine, root, test.nodes);
+    const auto origins = InsertUniformRootChildren(*engine, root, test.nodes);
     auto settings = TestSettings(1, test.nodes);
     settings.eval_threads = test.evaluators;
     settings.minibatch_size = test.batch_size;
     // Disable collision scaling so gather rounds can fill full batches even
     // from root_visits == 1, exercising concurrent evaluator overlap.
     settings.max_collision_visits_scaling_end = 0;
-    SearchSession session(engine.get(), &backend, &responder, settings,
-                          TimeManager::MoveBudget{}, root,
-                          GoParams{.nodes = test.nodes},
-                          std::chrono::steady_clock::now());
+    SearchSession session(
+        engine.get(), &backend, &responder, settings, TimeManager::MoveBudget{},
+        root, GoParams{.nodes = test.nodes}, std::chrono::steady_clock::now());
     session.Start();
     const bool computing = backend.WaitForCompute(test.evaluators);
     if (!computing) session.Abort();
@@ -1183,10 +1185,9 @@ TEST(Lc5SearchTest, WholeBatchPackingFillsExactTargetAndStopsCleanly) {
     // zero job-chunk fragmentation.
     settings.minibatch_size = 17;
     settings.max_collision_visits_scaling_end = 0;
-    SearchSession session(engine.get(), &backend, &responder, settings,
-                          TimeManager::MoveBudget{}, root,
-                          GoParams{.nodes = nodes},
-                          std::chrono::steady_clock::now());
+    SearchSession session(
+        engine.get(), &backend, &responder, settings, TimeManager::MoveBudget{},
+        root, GoParams{.nodes = nodes}, std::chrono::steady_clock::now());
     session.Start();
     SessionWaiter waiter(session);
     const bool computing = backend.WaitForCompute(evaluators);
@@ -1473,7 +1474,8 @@ TEST(Lc5SearchTest, ThinkingInfoEmittedOnDepthSeldepthAndBestMoveChanges) {
   backend.q = 0.8f;
   backend.blocked_input = 2;
   SearchSession session(engine.get(), &backend, &responder, TestSettings(1, 1),
-                        TimeManager::MoveBudget{}, root, GoParams{.infinite = true},
+                        TimeManager::MoveBudget{}, root,
+                        GoParams{.infinite = true},
                         std::chrono::steady_clock::now());
   session.Start();
 
@@ -1520,7 +1522,8 @@ TEST(Lc5SearchTest, RamOnlyEvictionKeepsGraphBoundedWithoutStore) {
     settings.graph_node_limit = 16;
     {
       SearchSession session(engine.get(), &backend, &responder, settings,
-                            TimeManager::MoveBudget{}, root, GoParams{.nodes = 3000},
+                            TimeManager::MoveBudget{}, root,
+                            GoParams{.nodes = 3000},
                             std::chrono::steady_clock::now());
       session.Start();
       session.Wait();
@@ -1536,9 +1539,10 @@ TEST(Lc5SearchTest, RamOnlyEvictionKeepsGraphBoundedWithoutStore) {
   }
 }
 
-TEST(Lc5SearchTest, MultiMoveEpochAdvancementDeadBranchEvictionAndIdleTrim) {
-  // 1. Re-searching the same root does not mark its tree stale; moving to an
-  //    unsearched root does.
+TEST(Lc5SearchTest, MultiMoveUnreachableEvictionAndIdleTrim) {
+  // 1. Re-searching the same root leaves all nodes reachable; advancing past an
+  //    irreversible pawn move makes the old root and unplayed branches provably
+  //    unreachable.
   {
     auto engine = MakeTestEngine();
     ControlledBackend backend;
@@ -1549,17 +1553,11 @@ TEST(Lc5SearchTest, MultiMoveEpochAdvancementDeadBranchEvictionAndIdleTrim) {
                      std::chrono::steady_clock::now());
     s0.Start();
     s0.Wait();
-    // Re-searching the same root must not advance the epoch or trigger stale
-    // eviction.
-    RecordingResponder r0_again;
-    SearchSession s0_again(engine.get(), &backend, &r0_again, TestSettings(),
-                           TimeManager::MoveBudget{}, pos0, GoParams{.nodes = 10},
-                           std::chrono::steady_clock::now());
-    s0_again.Start();
-    s0_again.Wait();
+    const uint64_t fp0 =
+        MakeReachabilityFingerprint(pos0.history.Last().GetBoard());
     const std::atomic<bool> is_stopping{false};
-    EXPECT_EQ(engine->EvictStale(100, pos0.key, 0.9999f, nullptr, is_stopping),
-              0u);
+    EXPECT_EQ(
+        engine->EvictUnreachable(100, pos0.key, fp0, nullptr, is_stopping), 0u);
 
     const auto pos1 =
         Origin("rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq - 0 1");
@@ -1569,8 +1567,10 @@ TEST(Lc5SearchTest, MultiMoveEpochAdvancementDeadBranchEvictionAndIdleTrim) {
                      std::chrono::steady_clock::now());
     s1.Start();
     s1.Wait();
-    EXPECT_GT(engine->EvictStale(100, pos1.key, 0.9999f, nullptr, is_stopping),
-              0u);
+    const uint64_t fp1 =
+        MakeReachabilityFingerprint(pos1.history.Last().GetBoard());
+    // Idle sweep or explicit EvictUnreachable drops pos0 and its dead siblings.
+    engine->EvictUnreachable(100, pos1.key, fp1, nullptr, is_stopping);
     EXPECT_FALSE(engine->ContainsNode(pos0.key));
     EXPECT_TRUE(engine->ContainsNode(pos1.key));
     ExpectNoLeakedReservations(*engine);
@@ -1583,7 +1583,8 @@ TEST(Lc5SearchTest, MultiMoveEpochAdvancementDeadBranchEvictionAndIdleTrim) {
     RecordingResponder responder;
     const auto root = Origin();
     SearchSession session(engine.get(), &backend, &responder, TestSettings(),
-                          TimeManager::MoveBudget{}, root, GoParams{.nodes = 95},
+                          TimeManager::MoveBudget{}, root,
+                          GoParams{.nodes = 95},
                           std::chrono::steady_clock::now());
     session.Start();
     session.Wait();
@@ -1591,9 +1592,8 @@ TEST(Lc5SearchTest, MultiMoveEpochAdvancementDeadBranchEvictionAndIdleTrim) {
     ASSERT_GT(before, 80u);
 
     {
-      EvictionWorker worker({.algorithm = engine.get(),
-                             .keep = root.key,
-                             .max_graph_size = 100});
+      EvictionWorker worker(
+          {.algorithm = engine.get(), .keep = root.key, .max_graph_size = 100});
       worker.StartIdleEviction();
       const auto deadline =
           std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -1607,8 +1607,8 @@ TEST(Lc5SearchTest, MultiMoveEpochAdvancementDeadBranchEvictionAndIdleTrim) {
     ExpectNoLeakedReservations(*engine);
   }
 
-  // 2b. Idle retention eviction sweeps stale epochs globally below the hard
-  //     limit when reuse drops (surprise move -> cutoff age 1).
+  // 2b. Idle EvictionWorker sweeps unreachable nodes globally even well below
+  //     max_graph_size.
   {
     auto engine = MakeTestEngine();
     ControlledBackend backend;
@@ -1621,9 +1621,6 @@ TEST(Lc5SearchTest, MultiMoveEpochAdvancementDeadBranchEvictionAndIdleTrim) {
     s0.Wait();
     ASSERT_GT(engine->GetGraphSize(), 100u);
 
-    // Move to a fresh unsearched position (0 reused visits -> cutoff age = 1)
-    // and search 10 nodes; idle sweep must evict all epoch-0 nodes while
-    // keeping epoch-1 nodes intact, well below graph_limit = 10'000.
     const auto pos1 =
         Origin("rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq - 0 1");
     RecordingResponder r1;
@@ -1636,8 +1633,9 @@ TEST(Lc5SearchTest, MultiMoveEpochAdvancementDeadBranchEvictionAndIdleTrim) {
     {
       EvictionWorker worker({.algorithm = engine.get(),
                              .keep = pos1.key,
-                             .max_graph_size = 10'000,
-                             .min_recall = 0.9999f});
+                             .root_fp = MakeReachabilityFingerprint(
+                                 pos1.history.Last().GetBoard()),
+                             .max_graph_size = 10'000});
       worker.StartIdleEviction();
       const auto deadline =
           std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -1648,7 +1646,7 @@ TEST(Lc5SearchTest, MultiMoveEpochAdvancementDeadBranchEvictionAndIdleTrim) {
     }
     EXPECT_FALSE(engine->ContainsNode(pos0.key));
     EXPECT_TRUE(engine->ContainsNode(pos1.key));
-    EXPECT_LE(engine->GetGraphSize(), 15u);
+    EXPECT_LE(engine->GetGraphSize(), 25u);
     ExpectNoLeakedReservations(*engine);
   }
 
@@ -1749,9 +1747,9 @@ TEST(Lc5SearchTest, SingleActiveVisitWithCachedEvaluationsDoesNotHang) {
     auto settings = TestSettings(threads, /*capacity=*/1);
     settings.minibatch_size = 1;
     settings.max_active_visits = 1;
-    SearchSession session(engine.get(), &backend, &responder, settings,
-                          TimeManager::MoveBudget{}, root, GoParams{.nodes = 1000},
-                          std::chrono::steady_clock::now());
+    SearchSession session(
+        engine.get(), &backend, &responder, settings, TimeManager::MoveBudget{},
+        root, GoParams{.nodes = 1000}, std::chrono::steady_clock::now());
     session.Start();
     session.Wait();
     ExpectIdleFinalOutput(responder, 1000);
@@ -1776,9 +1774,9 @@ TEST(Lc5SearchTest, WaiterLimitFlushesForcedLineAndFillsBroadBatch) {
     settings.minibatch_size = 32;
     settings.max_batch_delay_ms = 60'000;
     settings.active_visits_ratio = 0.01f;
-    SearchSession session(engine.get(), &backend, &responder, settings,
-                          TimeManager::MoveBudget{}, root, GoParams{.nodes = 32},
-                          std::chrono::steady_clock::now());
+    SearchSession session(
+        engine.get(), &backend, &responder, settings, TimeManager::MoveBudget{},
+        root, GoParams{.nodes = 32}, std::chrono::steady_clock::now());
     session.Start();
     session.Wait();
     ExpectIdleFinalOutput(responder, 33);

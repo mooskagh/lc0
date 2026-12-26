@@ -121,20 +121,24 @@ class SearchAlgorithm {
   // Graph node lifecycle and eviction.
   virtual size_t GetGraphSize() const = 0;
   virtual bool ContainsNode(NodeKey key) const = 0;
-  // Drops `root` if it is an unexpanded draw-by-rule stub; called while idle.
+  // Drops `root` if it is an unexpanded draw-by-rule stub and advances the
+  // search wave when the root changes; called while idle.
   virtual void PrepareRoot(NodeKey root) = 0;
   // Inserts a node from `eval` (counting `eval.leaf` as its first visit).
   // Returns false if already present.
-  virtual bool InsertNode(NodeKey key, const NodeEval& eval) = 0;
-  // Evicts up to `max` unreserved nodes (never `keep`). `metrics` may be null.
-  // Returns count evicted.
-  virtual size_t Evict(size_t max, NodeKey keep, Metrics* metrics) = 0;
-  // Like Evict, but only evicts stale nodes while keeping live-node recall
-  // under `keep` >= `min_recall`. Stops scanning promptly if `is_stopping`
+  virtual bool InsertNode(
+      NodeKey key, const NodeEval& eval,
+      uint64_t reachability_fp = kWildcardReachabilityFp) = 0;
+  // Evicts up to `max` unreserved nodes (never `keep`), dropping nodes
+  // unreachable from `root_fp` first. `metrics` may be null.
+  virtual size_t Evict(size_t max, NodeKey keep, uint64_t root_fp,
+                       Metrics* metrics) = 0;
+  // Globally sweeps unreserved non-`keep` nodes provably unreachable from
+  // `root_fp` and compacts sparse shards. Stops promptly if `is_stopping`
   // becomes true.
-  virtual size_t EvictStale(size_t max, NodeKey keep, float min_recall,
-                            Metrics* metrics,
-                            const std::atomic<bool>& is_stopping) = 0;
+  virtual size_t EvictUnreachable(size_t max, NodeKey keep, uint64_t root_fp,
+                                  Metrics* metrics,
+                                  const std::atomic<bool>& is_stopping) = 0;
 };
 
 }  // namespace lczero::lc5

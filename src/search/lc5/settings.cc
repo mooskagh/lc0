@@ -71,13 +71,8 @@ const OptionId kMaxOutOfOrderEvalsFactor{
     "MinibatchSize."};
 const OptionId kGraphNodeLimit{
     "lc5-graph-node-limit", "Lc5GraphNodeLimit",
-    "Lc5 graph nodes kept in RAM. Above it, stale and low-visit nodes are "
-    "evicted. 0 keeps every node in the graph."};
-const OptionId kEvictionMinRecall{
-    "lc5-eviction-min-recall", "Lc5EvictionMinRecall",
-    "Minimum live-node recall to maintain when proactively evicting stale "
-    "nodes below Lc5GraphNodeLimit while idle. 1.0 disables proactive "
-    "eviction."};
+    "Lc5 graph nodes kept in RAM. Above it, unreachable and low-utility nodes "
+    "are evicted. 0 keeps every reachable node in the graph."};
 const OptionId kMoveOverhead{"move-overhead", "MoveOverheadMs",
                              "Time reserved for communication overhead."};
 const OptionId kSmartPruningFactor{
@@ -105,7 +100,6 @@ void Settings::Populate(OptionsParser* options) {
       1.25f;
   options->Add<FloatOption>(kMaxOutOfOrderEvalsFactor, 0.0f, 100.0f) = 2.4f;
   options->Add<IntOption>(kGraphNodeLimit, 0, 2'000'000'000) = 10'000'000;
-  options->Add<FloatOption>(kEvictionMinRecall, 0.5f, 1.0f) = 0.9999f;
   options->Add<IntOption>(kMoveOverhead, 0, 100000000) = 200;
   options->Add<FloatOption>(kSmartPruningFactor, 0.0f, 10.0f) = 1.33f;
 }
@@ -127,9 +121,7 @@ Settings::Settings(const OptionsDict& options)
                   .max_out_of_order_evals_factor =
                       options.Get<float>(kMaxOutOfOrderEvalsFactor),
                   .graph_node_limit =
-                      static_cast<size_t>(options.Get<int>(kGraphNodeLimit)),
-                  .eviction_min_recall =
-                      options.Get<float>(kEvictionMinRecall)},
+                      static_cast<size_t>(options.Get<int>(kGraphNodeLimit))},
       history_key_length_(options.Get<int>(kHistoryKeyLength)),
       time_management_{
           .move_overhead_ms = options.Get<int>(kMoveOverhead),

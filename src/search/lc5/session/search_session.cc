@@ -92,8 +92,9 @@ SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
       eviction_worker_({
           .algorithm = algorithm_,
           .keep = root_.key,
+          .root_fp =
+              MakeReachabilityFingerprint(root_.history.Last().GetBoard()),
           .max_graph_size = settings_.graph_node_limit,
-          .min_recall = settings_.eviction_min_recall,
           .metrics = &metrics_,
       }) {
   const NodeSummary root_summary = algorithm_->GetNodeSummary(root_.key);
@@ -128,9 +129,9 @@ void SearchSession::RequestStop() {
 
 void SearchSession::CapNodeLimit(uint64_t cap) {
   uint64_t current = node_limit_.load(std::memory_order_relaxed);
-  while (current > cap &&
-         !node_limit_.compare_exchange_weak(current, cap,
-                                            std::memory_order_acq_rel)) {}
+  while (current > cap && !node_limit_.compare_exchange_weak(
+                              current, cap, std::memory_order_acq_rel)) {
+  }
 }
 
 void SearchSession::Stop() {
@@ -289,10 +290,10 @@ ThinkingInfo SearchSession::BuildThinkingInfo(bool is_final) const {
   info.depth = static_cast<int>(metrics_.max_depth.load());
   info.seldepth = static_cast<int>(metrics_.max_selected_depth.load());
   algorithm_->FillThinkingInfo(root_, info);
-  info.comment = metrics_.Format(
-      algorithm_->GetGraphSize(),
-      leaves_in_flight_count_.load(std::memory_order_relaxed),
-      eval_workers_.queue_size());
+  info.comment =
+      metrics_.Format(algorithm_->GetGraphSize(),
+                      leaves_in_flight_count_.load(std::memory_order_relaxed),
+                      eval_workers_.queue_size());
   if (is_final) info.comment += " final";
   return info;
 }
@@ -341,9 +342,9 @@ void SearchSession::RunGathererLoopBlocking() {
 
     const uint64_t visit_budget_remaining =
         node_limit - committed_and_in_flight;
-    const uint64_t remaining_playouts = std::min(
-        visit_budget_remaining,
-        estimated_remaining_playouts_.load(std::memory_order_relaxed));
+    const uint64_t remaining_playouts =
+        std::min(visit_budget_remaining,
+                 estimated_remaining_playouts_.load(std::memory_order_relaxed));
 
     const BatchGatherConfig gather_config{
         .target_batch_size = static_cast<size_t>(settings_.minibatch_size),
@@ -391,10 +392,10 @@ void SearchSession::RunGathererLoopBlocking() {
     }
 
     ++batches_in_flight_count_;
-    const size_t new_in_flight = leaves_in_flight_count_.fetch_add(
-                                     batch->leaves.size(),
-                                     std::memory_order_relaxed) +
-                                 batch->leaves.size();
+    const size_t new_in_flight =
+        leaves_in_flight_count_.fetch_add(batch->leaves.size(),
+                                          std::memory_order_relaxed) +
+        batch->leaves.size();
     RaiseHighWater(metrics_.io_jobs_high_water, batches_in_flight_count_);
     RaiseHighWater(metrics_.active_visits_high_water, new_in_flight);
     eval_workers_.PushBatch(std::move(batch));
@@ -436,15 +437,17 @@ void SearchSession::FinishCompletedBatch(std::unique_ptr<GatheredBatch> batch) {
   for (auto& leaf : batch->leaves) {
     in_flight_keys_.erase(leaf.key);
     SortByPrior(leaf.eval);
-    const bool is_accepted = algorithm_->InsertNode(leaf.key, leaf.eval);
+    const bool is_accepted = algorithm_->InsertNode(
+        leaf.key, leaf.eval,
+        MakeReachabilityFingerprint(
+            leaf.recent_position_span().back().GetBoard()));
     if (is_accepted) {
       metrics_.graph_nodes_created.fetch_add(1, std::memory_order_relaxed);
       RaiseHighWater(metrics_.graph_size_high_water,
                      algorithm_->GetGraphSize());
       if (leaf.is_root) is_root_materialized = true;
       algorithm_->BackupPath(leaf.path, leaf.eval.leaf, metrics_,
-                             leaf.eval.terminal,
-                             leaf.first_two_fold_step_index,
+                             leaf.eval.terminal, leaf.first_two_fold_step_index,
                              leaf.two_fold_cycle_plies);
       ++completed_count;
     } else {
@@ -472,10 +475,9 @@ void SearchSession::CancelBatchLeaves(GatheredBatch& batch) {
 void SearchSession::RecordCompletedVisits(uint64_t delta_count) {
   const uint64_t prev = visits_completed_local_;
   visits_completed_local_ += delta_count;
-  const uint64_t total =
-      metrics_.visits_completed.fetch_add(delta_count,
-                                          std::memory_order_acq_rel) +
-      delta_count;
+  const uint64_t total = metrics_.visits_completed.fetch_add(
+                             delta_count, std::memory_order_acq_rel) +
+                         delta_count;
   if (total >= node_limit_.load(std::memory_order_acquire)) {
     RequestStop();
     controller_signal_.Notify();

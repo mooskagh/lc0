@@ -62,6 +62,7 @@ struct PuctDag : PuctPolicy<PuctDag> {
         .value =
             VisitValue{.q = stats.Q(), .d = stats.D(), .m = stats.M()}.Parent(),
         .bounds = stats.bounds.Parent(),
+        .child_visits = stats.visits,
         .is_repetition = is_repetition};
   }
 
@@ -106,12 +107,17 @@ struct PuctDag : PuctPolicy<PuctDag> {
   // Folds `backup` into the node and the edge the visit took, and returns the
   // node's current value and bounds. The node's mean swaps the edge's old
   // contribution (n visits at its cached value) for the new one (n + 1 visits
-  // at the child's value). Repetition draws are path-dependent, so they blend
-  // as a single incremental visit instead of replacing prior edge visits.
+  // at the child's value). Repetition draws and freshly re-materialized evicted
+  // children (child_visits <= max(1, edge visits / 2)) blend incrementally
+  // instead of overwriting prior edge visits, while still allowing DAG swaps to
+  // resume cleanly after repetition splits or once a re-materialized child is
+  // re-searched.
   static BackupValue BackupThroughEdge(Node<PuctDag>& node,
                                        TriedEdge<PuctDag>& edge,
                                        const BackupValue& backup) {
-    if (backup.is_repetition) {
+    if (backup.is_repetition ||
+        (edge.stats.visits > 0 &&
+         backup.child_visits <= std::max<uint32_t>(1, edge.stats.visits / 2))) {
       node.stats.Add(backup.value);
       edge.stats.Add(backup.value);
       UpdateEdgeBounds(node, edge, edge.stats.bounds.Tighten(backup.bounds));
@@ -136,7 +142,8 @@ struct PuctDag : PuctPolicy<PuctDag> {
   }
 };
 static_assert(sizeof(TriedEdge<PuctDag>) <= 24);
-static_assert(sizeof(Node<PuctDag>) == 64);
+static_assert(sizeof(Node<PuctDag>) == 56);
+static_assert(sizeof(std::pair<const NodeKey, Node<PuctDag>>) == 64);
 static_assert(HasPickEdgesForBatch<PuctDag>);
 
 }  // namespace

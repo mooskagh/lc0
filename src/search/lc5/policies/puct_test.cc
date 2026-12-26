@@ -66,6 +66,19 @@ Tried MakeTried(uint32_t visits, float q = 0.0f, float m = 0.0f) {
   return {.stats = {.visits = visits, .q = q, .m = m}};
 }
 
+Node MakeNode(ValueStats stats, std::initializer_list<LegalEdge> edges,
+              std::initializer_list<Tried> tried = {}) {
+  Node node;
+  node.stats = stats;
+  auto edge_span = node.AllocateEdges(edges.size());
+  std::copy(edges.begin(), edges.end(), edge_span.begin());
+  if (tried.size() > 0) {
+    node.ResizeTried(tried.size());
+    std::copy(tried.begin(), tried.end(), node.tried().begin());
+  }
+  return node;
+}
+
 BackendAttributes MakeAttributes(bool has_mlh) {
   return {.has_mlh = has_mlh,
           .has_wdl = true,
@@ -165,19 +178,19 @@ TEST(Lc5PuctTest, OptionsReachParams) {
 }
 
 TEST(Lc5PuctTest, UnstartedNodePicksTopPrior) {
-  const Node node{.stats = {.visits = 1},
-                  .edges = {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.3f),
-                            MakeEdge(kFileC, 0.2f)}};
+  const Node node = MakeNode(
+      {.visits = 1},
+      {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.3f), MakeEdge(kFileC, 0.2f)});
   EXPECT_EQ(TestPolicy::PickEdgeToVisit(node, TestParams()), 0u);
 }
 
 TEST(Lc5PuctTest, FirstUntriedEdgeCompetesWithTriedOnes) {
   for (const float q : {0.5f, -0.5f}) {
     SCOPED_TRACE(q);
-    const Node node{.stats = {.visits = 2},
-                    .edges = {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.3f),
-                              MakeEdge(kFileC, 0.2f)},
-                    .tried = {MakeTried(1, q)}};
+    const Node node = MakeNode({.visits = 2},
+                               {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.3f),
+                                MakeEdge(kFileC, 0.2f)},
+                               {MakeTried(1, q)});
     // The tried edge scores q + 0.25 and the first untried one 0.3.
     EXPECT_EQ(TestPolicy::PickEdgeToVisit(node, TestParams()),
               q > 0.05f ? 0u : 1u);
@@ -185,9 +198,9 @@ TEST(Lc5PuctTest, FirstUntriedEdgeCompetesWithTriedOnes) {
 }
 
 TEST(Lc5PuctTest, InFlightEdgeLosesUrgency) {
-  Node node{.stats = {.visits = 1},
-            .edges = {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.3f)},
-            .tried = {Tried{.in_flight = 1}}};
+  const Node node =
+      MakeNode({.visits = 1}, {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.3f)},
+               {Tried{.in_flight = 1}});
   // Edge A scores 0.5 / 2 with one visit in flight; edge B scores 0.3.
   EXPECT_EQ(TestPolicy::PickEdgeToVisit(node, TestParams()), 1u);
 }
@@ -195,9 +208,8 @@ TEST(Lc5PuctTest, InFlightEdgeLosesUrgency) {
 TEST(Lc5PuctTest, InFlightCountsInTotals) {
   Tried tried = MakeTried(1, 0.25f);
   tried.in_flight = 3;
-  const Node node{.stats = {.visits = 2},
-                  .edges = {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.3f)},
-                  .tried = {tried}};
+  const Node node = MakeNode(
+      {.visits = 2}, {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.3f)}, {tried});
   // Started totals: sqrt(N) = 2, edge A scores 0.25 + 0.5 * 2 / 5 = 0.45 and
   // edge B 0.3 * 2 = 0.6. (Counting only completed visits, sqrt(N) = 1 would
   // pick A: 0.35 against 0.3.)
@@ -211,10 +223,10 @@ TEST(Lc5PuctTest, MovesLeftPrefersShorterWinsAndLongerLosses) {
     // Equal priors and visits, so without moves-left the tie goes to edge A.
     // The node has M 20; edge A's child has M 30 (10 plies longer) and edge
     // B's child M 10 (10 plies shorter).
-    const Node node{
-        .stats = {.visits = 3, .q = node_q, .m = 20.0f},
-        .edges = {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.5f)},
-        .tried = {MakeTried(1, edge_q, 31.0f), MakeTried(1, edge_q, 11.0f)}};
+    const Node node =
+        MakeNode({.visits = 3, .q = node_q, .m = 20.0f},
+                 {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.5f)},
+                 {MakeTried(1, edge_q, 31.0f), MakeTried(1, edge_q, 11.0f)});
     return TestPolicy::PickEdgeToVisit(node, params);
   };
   // Edge |Q| 0.9 is (0.9 - 0.8) / 0.2 = 0.5 above the threshold, so the
@@ -233,13 +245,17 @@ TEST(Lc5PuctTest, MovesLeftPrefersShorterWinsAndLongerLosses) {
 // A node with `edges` edges, of which the first ones are tried with one visit
 // each and `bounds`, in the node's frame.
 Node MakeBoundedNode(size_t edges, std::vector<GameResultBounds> bounds) {
-  Node node{.stats = {.visits = 1 + static_cast<uint32_t>(bounds.size())}};
+  Node node;
+  node.stats.visits = 1 + static_cast<uint32_t>(bounds.size());
+  auto edge_span = node.AllocateEdges(edges);
   for (size_t i = 0; i < edges; ++i) {
-    node.edges.push_back(MakeEdge(File::FromIdx(i), 1.0f / edges));
+    edge_span[i] = MakeEdge(File::FromIdx(i), 1.0f / edges);
   }
-  for (const GameResultBounds& b : bounds) {
-    node.tried.push_back(MakeTried(1, b.lower));
-    node.tried.back().stats.bounds = b;
+  node.ResizeTried(bounds.size());
+  auto tried_span = node.tried();
+  for (size_t i = 0; i < bounds.size(); ++i) {
+    tried_span[i] = MakeTried(1, bounds[i].lower);
+    tried_span[i].stats.bounds = bounds[i];
   }
   return node;
 }
@@ -254,7 +270,8 @@ GameResultBounds WithPlies(GameResultBounds bounds, uint8_t plies) {
 
 TEST(Lc5PuctTest, TerminalLossProvesParentWin) {
   // The child is checkmated: its install leaf is exact.
-  Node child{.terminal = TerminalKind::kCheckmate};
+  Node child;
+  child.terminal = TerminalKind::kCheckmate;
   TestPolicy::InitNodeStats(child,
                             {.terminal = TerminalKind::kCheckmate,
                              .leaf = TerminalValue(TerminalKind::kCheckmate),
@@ -267,8 +284,8 @@ TEST(Lc5PuctTest, TerminalLossProvesParentWin) {
 
   // A parent with an untried edge left is still proven by one win.
   Node parent = MakeBoundedNode(2, {GameResultBounds{}});
-  TestPolicy::UpdateEdgeBounds(parent, parent.tried[0], from_child);
-  EXPECT_EQ(parent.tried[0].stats.bounds, WithPlies(kWin, 1));
+  TestPolicy::UpdateEdgeBounds(parent, parent.tried()[0], from_child);
+  EXPECT_EQ(parent.tried()[0].stats.bounds, WithPlies(kWin, 1));
   EXPECT_EQ(parent.stats.bounds, WithPlies(kWin, 1));
   EXPECT_EQ(parent.stats.bounds.Parent(), WithPlies(kLoss, 2));
 }
@@ -277,9 +294,10 @@ TEST(Lc5PuctTest, NodeProvesBoundsFromItsEdges) {
   const auto prove = [](size_t edges, std::vector<GameResultBounds> bounds) {
     // Re-sends the last edge's bounds as a change.
     Node node = MakeBoundedNode(edges, bounds);
-    const GameResultBounds last = node.tried.back().stats.bounds;
-    node.tried.back().stats.bounds = {};
-    TestPolicy::UpdateEdgeBounds(node, node.tried.back(), last);
+    auto& last_edge = node.tried().back();
+    const GameResultBounds last = last_edge.stats.bounds;
+    last_edge.stats.bounds = {};
+    TestPolicy::UpdateEdgeBounds(node, last_edge, last);
     return node.stats.bounds;
   };
   // All edges lose: the node loses, by the longest one.
@@ -313,10 +331,10 @@ TEST(Lc5PuctTest, StickySelectionUsesBounds) {
   auto params = TestParams();
   // Edge A has the higher prior and Q but is a proven loss.
   Node node = MakeBoundedNode(2, {kLoss, GameResultBounds{}});
-  node.edges[0].prior = 0.9f;
-  node.edges[1].prior = 0.1f;
-  node.tried[0].stats.q = 0.5f;
-  node.tried[1].stats.q = 0.0f;
+  node.edges()[0].prior = 0.9f;
+  node.edges()[1].prior = 0.1f;
+  node.tried()[0].stats.q = 0.5f;
+  node.tried()[1].stats.q = 0.0f;
   EXPECT_EQ(TestPolicy::PickEdgeToVisit(node, params), 0u);
   params.sticky_endgames = true;
   EXPECT_EQ(TestPolicy::PickEdgeToVisit(node, params), 1u);
@@ -325,8 +343,8 @@ TEST(Lc5PuctTest, StickySelectionUsesBounds) {
   // (equal priors and visits, so U ties).
   node = MakeBoundedNode(
       2, {GameResultBounds{}, GameResultBounds{.lower = 0, .upper = 1}});
-  node.tried[0].stats.q = -0.1f;
-  node.tried[1].stats.q = -0.5f;
+  node.tried()[0].stats.q = -0.1f;
+  node.tried()[1].stats.q = -0.5f;
   EXPECT_EQ(TestPolicy::PickEdgeToVisit(node, params), 1u);
   params.sticky_endgames = false;
   EXPECT_EQ(TestPolicy::PickEdgeToVisit(node, params), 0u);
@@ -337,23 +355,23 @@ TEST(Lc5PuctTest, StickyGetBestMovePrefersShortWinsAndLongLosses) {
   params.sticky_endgames = true;
   // A proven win with fewer visits beats a more-visited unknown edge.
   Node node = MakeBoundedNode(2, {GameResultBounds{}, WithPlies(kWin, 5)});
-  node.tried[0].stats.visits = 10;
-  EXPECT_EQ(TestPolicy::GetBestMove(node, params), node.edges[1].move);
-  EXPECT_EQ(TestPolicy::GetBestMove(node, TestParams()), node.edges[0].move);
+  node.tried()[0].stats.visits = 10;
+  EXPECT_EQ(TestPolicy::GetBestMove(node, params), node.edges()[1].move);
+  EXPECT_EQ(TestPolicy::GetBestMove(node, TestParams()), node.edges()[0].move);
   // Of two proven wins, the shorter one.
   node = MakeBoundedNode(2, {WithPlies(kWin, 5), WithPlies(kWin, 3)});
-  node.tried[0].stats.visits = 10;
-  EXPECT_EQ(TestPolicy::GetBestMove(node, params), node.edges[1].move);
+  node.tried()[0].stats.visits = 10;
+  EXPECT_EQ(TestPolicy::GetBestMove(node, params), node.edges()[1].move);
   // A proven loss is chosen only if all edges lose; then the longest.
   node = MakeBoundedNode(2, {WithPlies(kLoss, 1), GameResultBounds{}});
-  node.tried[0].stats.visits = 10;
-  EXPECT_EQ(TestPolicy::GetBestMove(node, params), node.edges[1].move);
+  node.tried()[0].stats.visits = 10;
+  EXPECT_EQ(TestPolicy::GetBestMove(node, params), node.edges()[1].move);
   node = MakeBoundedNode(2, {WithPlies(kLoss, 1)});
-  node.tried[0].stats.visits = 10;
-  EXPECT_EQ(TestPolicy::GetBestMove(node, params), node.edges[1].move);
+  node.tried()[0].stats.visits = 10;
+  EXPECT_EQ(TestPolicy::GetBestMove(node, params), node.edges()[1].move);
   node = MakeBoundedNode(2, {WithPlies(kLoss, 1), WithPlies(kLoss, 3)});
-  node.tried[0].stats.visits = 10;
-  EXPECT_EQ(TestPolicy::GetBestMove(node, params), node.edges[1].move);
+  node.tried()[0].stats.visits = 10;
+  EXPECT_EQ(TestPolicy::GetBestMove(node, params), node.edges()[1].move);
 }
 
 TEST(Lc5PuctTest, GetProvenNodeValueNeedsStickyEndgames) {
@@ -374,26 +392,30 @@ TEST(Lc5PuctTest, GetProvenNodeValueNeedsStickyEndgames) {
 }
 
 TEST(Lc5PuctTest, GetBestMoveRanksVisitsThenQThenPrior) {
-  Node node{.edges = {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.3f),
-                      MakeEdge(kFileC, 0.2f)}};
+  Node node = MakeNode({}, {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.3f),
+                            MakeEdge(kFileC, 0.2f)});
   // With no visits yet, falls back to the highest-prior edge.
-  EXPECT_EQ(TestPolicy::GetBestMove(node, TestParams()), node.edges[0].move);
-  node.tried = {Tried{.in_flight = 1}};
-  EXPECT_EQ(TestPolicy::GetBestMove(node, TestParams()), node.edges[0].move);
+  EXPECT_EQ(TestPolicy::GetBestMove(node, TestParams()), node.edges()[0].move);
+  node.ResizeTried(1);
+  node.tried()[0] = Tried{.in_flight = 1};
+  EXPECT_EQ(TestPolicy::GetBestMove(node, TestParams()), node.edges()[0].move);
 
   // Tried edges without a visit don't beat a visited edge.
-  node.tried = {Tried{.in_flight = 1}, Tried{}, MakeTried(1, -0.9f)};
-  EXPECT_EQ(TestPolicy::GetBestMove(node, TestParams()), node.edges[2].move);
+  node.ResizeTried(3);
+  node.tried()[0] = Tried{.in_flight = 1};
+  node.tried()[1] = Tried{};
+  node.tried()[2] = MakeTried(1, -0.9f);
+  EXPECT_EQ(TestPolicy::GetBestMove(node, TestParams()), node.edges()[2].move);
 
-  node.tried[1].stats = {.visits = 2, .q = -0.5f};
-  node.tried[2].stats = {.visits = 2, .q = 0.1f};
-  EXPECT_EQ(TestPolicy::GetBestMove(node, TestParams()), node.edges[2].move);
+  node.tried()[1].stats = {.visits = 2, .q = -0.5f};
+  node.tried()[2].stats = {.visits = 2, .q = 0.1f};
+  EXPECT_EQ(TestPolicy::GetBestMove(node, TestParams()), node.edges()[2].move);
 
-  node.tried[1].stats.q = 0.1f;
-  EXPECT_EQ(TestPolicy::GetBestMove(node, TestParams()), node.edges[1].move);
+  node.tried()[1].stats.q = 0.1f;
+  EXPECT_EQ(TestPolicy::GetBestMove(node, TestParams()), node.edges()[1].move);
 
-  node.tried[0].stats = {.visits = 3, .q = -1.0f};
-  EXPECT_EQ(TestPolicy::GetBestMove(node, TestParams()), node.edges[0].move);
+  node.tried()[0].stats = {.visits = 3, .q = -1.0f};
+  EXPECT_EQ(TestPolicy::GetBestMove(node, TestParams()), node.edges()[0].move);
 }
 
 TEST(Lc5PuctTest, WdlFromValueInvariantsAndEdgeCases) {
@@ -442,7 +464,7 @@ TEST(Lc5PuctTest, WdlFromValueInvariantsAndEdgeCases) {
 
 TEST(Lc5PuctTest, FillThinkingInfoNeedsVisits) {
   const auto describe = [](ValueStats stats, ThinkingInfo& info) {
-    TestPolicy::FillThinkingInfo(Node{.stats = stats}, TestParams(), info);
+    TestPolicy::FillThinkingInfo(MakeNode(stats, {}), TestParams(), info);
   };
   ThinkingInfo info;
   describe({}, info);
@@ -469,9 +491,10 @@ TEST(Lc5PuctTest, FillThinkingInfoShowsProvenMates) {
   const auto describe = [&](GameResultBounds bounds) {
     ThinkingInfo info;
     TestPolicy::FillThinkingInfo(
-        Node{.stats = {.visits = 2,
-                       .q = static_cast<float>(bounds.lower),
-                       .bounds = bounds}},
+        MakeNode({.visits = 2,
+                  .q = static_cast<float>(bounds.lower),
+                  .bounds = bounds},
+                 {}),
         params, info);
     return info;
   };
@@ -506,14 +529,20 @@ TEST(Lc5PuctTest, PoliciesShareThePuctOptions) {
 }
 
 TEST(Lc5PuctTest, PuctAveragesWhileDagReplacesEdgeValue) {
-  // Edge A gets 3 visits at +0.8 (child -0.8), then a 4th visit bringing +0.2
-  // (child -0.2). With N = 4, sqrt(N) = 2: A scores q + 0.5 * 2 / 5 = q + 0.2
-  // and untried B scores 0.3 * 2 = 0.6.
-  // "puct" averages A to 0.65 (0.85 > 0.6, root mean 0.68); "puct-dag" replaces
-  // A with 0.2 (0.4 < 0.6, root mean (0.8 + 4 * 0.2) / 5 = 0.32).
+  // Materialized child_a starts at -0.8 (+0.8 for root), gets 2 visits through
+  // root at -0.8, then 5 visits directly on child_a at +0.4 (shifting child_a's
+  // mean to (-2.4 + 2.0) / 8 = -0.05, +0.05 for root, with child_visits >
+  // edge_visits). On the next visit through root: "puct" averages the single
+  // grandchild sample (+0.8, +0.8, -0.4 -> keeps move_a), while "puct-dag"
+  // replaces edge A's cached value with child_a's mean (+0.05 -> switches to
+  // untried move_b).
   const VisitOrigin root = StartOrigin();
   const Move move_a = M(kFileA, kFileA);
   const Move move_b = M(kFileB, kFileB);
+  VisitOrigin child_a = root;
+  child_a.history.Append(move_a);
+  child_a.key = MakeNodeKey(child_a.history, 7);
+  const Move reply = child_a.history.Last().GetBoard().GenerateLegalMoves()[0];
   Metrics metrics;
 
   const auto run = [&](std::string_view name) {
@@ -521,28 +550,42 @@ TEST(Lc5PuctTest, PuctAveragesWhileDagReplacesEdgeValue) {
     EXPECT_TRUE(engine->InsertNode(root.key, {.leaf = {.q = 0.8f},
                                               .moves = {move_a, move_b},
                                               .priors = {0.5f, 0.3f}}));
-    for (const float child_q : {-0.8f, -0.8f, -0.8f, -0.2f}) {
+    EXPECT_TRUE(engine->InsertNode(
+        child_a.key,
+        {.leaf = {.q = -0.8f}, .moves = {reply}, .priors = {1.0f}}));
+    for (int i = 0; i < 3; ++i) {
       Visit visit = MakeVisit(root);
-      EXPECT_EQ(engine->RunVisit(visit, metrics, false),
+      const auto res = engine->RunVisit(visit, metrics, false);
+      if (res == SearchAlgorithm::RunResult::kNeedsMaterialization) {
+        engine->BackupVisit(visit, {.q = 0.8f}, metrics,
+                            TerminalKind::kNonTerminal);
+      }
+    }
+    // Shift child_a independently (transposition work) to +0.2 -> -0.2 for
+    // root.
+    for (int i = 0; i < 5; ++i) {
+      Visit ext = MakeVisit(child_a);
+      EXPECT_EQ(engine->RunVisit(ext, metrics, false),
                 SearchAlgorithm::RunResult::kNeedsMaterialization);
-      EXPECT_EQ(visit.path.size(), 1u);
-      EXPECT_EQ(visit.path.front().move, move_a);
-      engine->BackupVisit(visit, {.q = child_q}, metrics,
+      engine->BackupVisit(ext, {.q = -0.4f}, metrics,
+                          TerminalKind::kNonTerminal);
+    }
+    Visit sync_or_descend = MakeVisit(root);
+    if (engine->RunVisit(sync_or_descend, metrics, false) ==
+        SearchAlgorithm::RunResult::kNeedsMaterialization) {
+      engine->BackupVisit(sync_or_descend, {.q = -0.4f}, metrics,
                           TerminalKind::kNonTerminal);
     }
     Visit next = MakeVisit(root);
     EXPECT_EQ(engine->RunVisit(next, metrics, false),
               SearchAlgorithm::RunResult::kNeedsMaterialization);
-    EXPECT_EQ(next.path.size(), 1u);
     const Move selected = next.path.front().move;
     engine->CancelVisit(next);
-    ThinkingInfo info;
-    engine->FillThinkingInfo(root, info);
-    return std::pair(selected, info.score.value_or(0));
+    return selected;
   };
 
-  EXPECT_EQ(run("puct"), std::pair(move_a, CentipawnsFromQ(0.68f)));
-  EXPECT_EQ(run("puct-dag"), std::pair(move_b, CentipawnsFromQ(0.32f)));
+  EXPECT_EQ(run("puct"), move_a);
+  EXPECT_EQ(run("puct-dag"), move_b);
 }
 
 TEST(Lc5PuctTest, DagForwardsSharedChildMeanToParent) {
@@ -699,20 +742,55 @@ TEST(Lc5PuctTest, ReselectParentKeepsGoodEdgeOrSwitchesIntoTwoFold) {
   }
 }
 
-TEST(Lc5PuctTest, ReuseHistoryStaleAgeCutoff) {
-  // ReuseHistory computes exact global stale-age cutoffs and never returns a
-  // cutoff older than the elapsed epochs.
-  ReuseHistory reuse;
-  EXPECT_EQ(reuse.StaleAgeCutoff(/*current_root_visits=*/1000, 0.99f), 0u);
-  // 500 -> 1000 every move (r = 0.5): 0.5^7 = 0.0078 <= 0.01 -> cutoff = 7.
-  for (int i = 0; i < 6; ++i) reuse.Advance(1000, 500);
-  EXPECT_EQ(reuse.StaleAgeCutoff(/*current_root_visits=*/1000, 0.99f), 0u);
-  reuse.Advance(1000, 500);
-  EXPECT_EQ(reuse.StaleAgeCutoff(/*current_root_visits=*/1000, 0.99f), 7u);
-  EXPECT_EQ(reuse.StaleAgeCutoff(/*current_root_visits=*/1000, 1.0f), 0u);
-  // Surprise move (0 -> 100): cutoff = 1 immediately.
-  reuse.Advance(1000, 0);
-  EXPECT_EQ(reuse.StaleAgeCutoff(/*current_root_visits=*/100, 0.9999f), 1u);
+TEST(Lc5PuctTest, PuctDagEvictedChildBlendsIncrementallyUntilCaughtUp) {
+  // When an evicted high-visit child is re-materialized with 1 visit (and again
+  // on visit #2), PuctDag must blend incrementally instead of overwriting all N
+  // prior edge visits with the noisy 1-visit raw eval.
+  const VisitOrigin root = StartOrigin();
+  const Move move_a = M(kFileA, kFileA);
+  VisitOrigin child = root;
+  child.history.Append(move_a);
+  child.key = MakeNodeKey(child.history, 0);
+  const Move reply = child.history.Last().GetBoard().GenerateLegalMoves()[0];
+  Metrics metrics;
+
+  auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/false,
+                                     /*history_key_length=*/0);
+  ASSERT_TRUE(engine->InsertNode(
+      root.key, {.leaf = {.q = 0.8f}, .moves = {move_a}, .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(
+      child.key, {.leaf = {.q = -0.8f}, .moves = {reply}, .priors = {1.0f}}));
+  // Build 10 visits at +0.8 for root.
+  for (int i = 0; i < 10; ++i) {
+    Visit v = MakeVisit(root);
+    if (engine->RunVisit(v, metrics, false) ==
+        SearchAlgorithm::RunResult::kNeedsMaterialization) {
+      engine->BackupVisit(v, {.q = 0.8f}, metrics, TerminalKind::kNonTerminal);
+    }
+  }
+  ThinkingInfo before;
+  engine->FillThinkingInfo(root, before);
+  ASSERT_GT(before.score.value_or(0), CentipawnsFromQ(0.75f));
+
+  // Evict child, then re-materialize it with an extreme opposite raw eval (+0.9
+  // -> -0.9 for root). Both visit #1 (insert) and visit #2 (child_visits=2 <=
+  // edge_visits=11) must blend incrementally, keeping root score strongly > 0.
+  ASSERT_EQ(engine->Evict(10, root.key, kWildcardReachabilityFp, nullptr), 1u);
+  Visit v1 = MakeVisit(root);
+  ASSERT_EQ(engine->RunVisit(v1, metrics, false),
+            SearchAlgorithm::RunResult::kNeedsMaterialization);
+  ASSERT_TRUE(engine->InsertNode(
+      child.key, {.leaf = {.q = 0.9f}, .moves = {reply}, .priors = {1.0f}}));
+  engine->BackupVisit(v1, {.q = 0.9f}, metrics, TerminalKind::kNonTerminal);
+
+  Visit v2 = MakeVisit(root);
+  ASSERT_EQ(engine->RunVisit(v2, metrics, false),
+            SearchAlgorithm::RunResult::kNeedsMaterialization);
+  engine->BackupVisit(v2, {.q = -0.9f}, metrics, TerminalKind::kNonTerminal);
+
+  ThinkingInfo after;
+  engine->FillThinkingInfo(root, after);
+  EXPECT_GT(after.score.value_or(0), CentipawnsFromQ(0.5f));
 }
 
 TEST(Lc5PuctTest, PuctDagTtAndDivergenceShortCircuitAndConcurrentInFlight) {
@@ -948,7 +1026,7 @@ TEST(Lc5PuctTest, PuctDagEvictedChildWithLooserBoundsDoesNotSpinOrClearProof) {
   ASSERT_TRUE(engine->GetNodeSummary(root.key).decided);
 
   // Evict `child` and `mate_leaf`, then re-materialize `child` as unproven.
-  ASSERT_EQ(engine->Evict(10, root.key, nullptr), 2u);
+  ASSERT_EQ(engine->Evict(10, root.key, kWildcardReachabilityFp, nullptr), 2u);
   ASSERT_TRUE(engine->InsertNode(
       child.key, {.leaf = {.q = 0.0f}, .moves = {reply}, .priors = {1.0f}}));
 
@@ -991,11 +1069,10 @@ TEST(Lc5PuctTest, RootSmartPruningSkipsEdgesThatCannotCatchBestMove) {
   params.cpuct = 2.0f;
   // Edge A is current best with 20 visits (Q = 0.0). Edge B has 10 visits
   // (higher PUCT due to fewer visits) and edge C has 2 visits.
-  Node node{
-      .stats = {.visits = 33},
-      .edges = {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.4f),
-                MakeEdge(kFileC, 0.1f)},
-      .tried = {MakeTried(20, 0.0f), MakeTried(10, 0.0f), MakeTried(2, 0.0f)}};
+  const Node node = MakeNode(
+      {.visits = 33},
+      {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.4f), MakeEdge(kFileC, 0.1f)},
+      {MakeTried(20, 0.0f), MakeTried(10, 0.0f), MakeTried(2, 0.0f)});
   // Unlimited playouts: edge B has higher PUCT score than A.
   EXPECT_EQ(TestPolicy::PickEdgeToVisit(node, params), 1u);
   // With 10 remaining playouts: B (gap 10) can still catch A, C (gap 18) not.
@@ -1122,12 +1199,11 @@ TEST(Lc5PuctTest, PickEdgesForBatchCapsUnvisitedInFlightAndUsesCompletedStats) {
   params.fpu_strategy = FpuStrategy::kReduction;
   params.fpu_value = 0.5f;
 
-  // Dominant unvisited edge (0.9) vs weak sibling (0.05) and visited edge (0.05).
-  Node node{
-      .stats = {.visits = 2, .q = 0.0f},
-      .edges = {MakeEdge(kFileA, 0.90f), MakeEdge(kFileB, 0.05f),
-                MakeEdge(kFileC, 0.05f)},
-      .tried = {}};
+  // Dominant unvisited edge (0.9) vs weak sibling (0.05) and visited edge
+  // (0.05).
+  Node node = MakeNode({.visits = 2, .q = 0.0f},
+                       {MakeEdge(kFileA, 0.90f), MakeEdge(kFileB, 0.05f),
+                        MakeEdge(kFileC, 0.05f)});
 
   // Round 1: distributing 20 visits claims edge 0 with in_flight == 1 and
   // absorbs all 20 visits onto edge 0 (1 leaf + 19 collisions) without
@@ -1135,14 +1211,14 @@ TEST(Lc5PuctTest, PickEdgesForBatchCapsUnvisitedInFlightAndUsesCompletedStats) {
   std::vector<TestPolicy::BatchEdgePick> picks;
   int max_limit = 500;
   TestPolicy::PickEdgesForBatch(node, params, /*visits_to_distribute=*/20,
-                                max_limit,
-                                std::numeric_limits<uint64_t>::max(), picks);
+                                max_limit, std::numeric_limits<uint64_t>::max(),
+                                picks);
   ASSERT_EQ(picks.size(), 1u);
   EXPECT_EQ(picks[0].edge_index, 0u);
   EXPECT_EQ(picks[0].visit_count, 20);
   EXPECT_TRUE(picks[0].is_stop_picking);
   EXPECT_TRUE(picks[0].is_visit_child);
-  EXPECT_EQ(node.tried[0].in_flight, 1u);
+  EXPECT_EQ(node.tried()[0].in_flight, 1u);
   EXPECT_EQ(node.in_flight, 1u);
 
   // Round 2: edge 0 already has in_flight == 1 (unvisited). All 20 visits
@@ -1150,14 +1226,14 @@ TEST(Lc5PuctTest, PickEdgesForBatchCapsUnvisitedInFlightAndUsesCompletedStats) {
   // parent_max_limit (500) so ancestor upsizing can jump past this branch.
   max_limit = 500;
   TestPolicy::PickEdgesForBatch(node, params, /*visits_to_distribute=*/20,
-                                max_limit,
-                                std::numeric_limits<uint64_t>::max(), picks);
+                                max_limit, std::numeric_limits<uint64_t>::max(),
+                                picks);
   ASSERT_EQ(picks.size(), 1u);
   EXPECT_EQ(picks[0].edge_index, 0u);
   EXPECT_EQ(picks[0].visit_count, 20);
   EXPECT_TRUE(picks[0].is_stop_picking);
   EXPECT_FALSE(picks[0].is_visit_child);
-  EXPECT_EQ(node.tried[0].in_flight, 1u);
+  EXPECT_EQ(node.tried()[0].in_flight, 1u);
   EXPECT_EQ(node.in_flight, 1u);
   EXPECT_EQ(max_limit, 500);
 }
@@ -1189,11 +1265,9 @@ TEST(Lc5PuctTest, GatherBatchUpsizesAncestorCollisionsAndCancelsBeforeReturn) {
               SearchAlgorithm::RunResult::kNeedsMaterialization);
     engine->BackupVisit(v, {.q = -0.1f}, metrics, TerminalKind::kNonTerminal);
   }
-  ASSERT_TRUE(engine->InsertNode(
-      child_a.key,
-      {.leaf = {.q = -0.1f},
-       .moves = {reply_0, reply_1},
-       .priors = {0.95f, 0.05f}}));
+  ASSERT_TRUE(engine->InsertNode(child_a.key, {.leaf = {.q = -0.1f},
+                                               .moves = {reply_0, reply_1},
+                                               .priors = {0.95f, 0.05f}}));
 
   PositionHistory scratch = root.history;
   absl::flat_hash_set<NodeKey> in_flight_keys;
@@ -1229,7 +1303,7 @@ TEST(Lc5PuctTest, GatherBatchUpsizesAncestorCollisionsAndCancelsBeforeReturn) {
   for (const auto& leaf : batch.leaves) {
     engine->CancelPath(leaf.path);
   }
-  EXPECT_EQ(engine->Evict(10, root.key, nullptr), 1u);
+  EXPECT_EQ(engine->Evict(10, root.key, kWildcardReachabilityFp, nullptr), 1u);
 }
 
 TEST(Lc5PuctTest, GatherBatchRespectsOutOfOrderEvalCap) {
@@ -1310,7 +1384,7 @@ TEST(Lc5PuctTest, GatherBatchWorksWithMinimalPickEdgeToVisitPolicy) {
     }
     static Move GetBestMove(const lc5::Node<MinimalFallbackPolicy>& node,
                             const Params&) {
-      return node.edges[0].move;
+      return node.edges()[0].move;
     }
     static void FillThinkingInfo(const lc5::Node<MinimalFallbackPolicy>&,
                                  const Params&, ThinkingInfo&) {}
@@ -1333,9 +1407,11 @@ TEST(Lc5PuctTest, GatherBatchWorksWithMinimalPickEdgeToVisitPolicy) {
                                   const Params&, uint64_t) {
       size_t best_edge_index = 0;
       uint32_t best_started_count = std::numeric_limits<uint32_t>::max();
-      for (size_t i = 0; i < node.edges.size(); ++i) {
+      const auto edges = node.edges();
+      const auto tried = node.tried();
+      for (size_t i = 0; i < edges.size(); ++i) {
         const uint32_t started_count =
-            i < node.tried.size() ? node.tried[i].VisitsStarted() : 0u;
+            i < tried.size() ? tried[i].VisitsStarted() : 0u;
         if (started_count < best_started_count) {
           best_started_count = started_count;
           best_edge_index = i;
@@ -1350,10 +1426,9 @@ TEST(Lc5PuctTest, GatherBatchWorksWithMinimalPickEdgeToVisitPolicy) {
   const VisitOrigin root = StartOrigin();
   const Move move_a = Move::White({kFileE, kRank2}, {kFileE, kRank4});
   const Move move_b = Move::White({kFileD, kRank2}, {kFileD, kRank4});
-  ASSERT_TRUE(engine.InsertNode(
-      root.key, {.leaf = {.q = 0.0f},
-                 .moves = {move_a, move_b},
-                 .priors = {0.6f, 0.4f}}));
+  ASSERT_TRUE(engine.InsertNode(root.key, {.leaf = {.q = 0.0f},
+                                           .moves = {move_a, move_b},
+                                           .priors = {0.6f, 0.4f}}));
 
   // Round 1: Both unvisited edges are claimed (1 leaf each, in_flight capped at
   // 1); any remaining visits collide and cancel cleanly before GatherBatch
@@ -1385,7 +1460,8 @@ TEST(Lc5PuctTest, GatherBatchWorksWithMinimalPickEdgeToVisitPolicy) {
         leaf.recent_position_span().back().GetBoard().GenerateLegalMoves();
     ASSERT_FALSE(legal.empty());
     ASSERT_TRUE(engine.InsertNode(
-        leaf.key, {.leaf = {.q = -0.2f}, .moves = {legal[0]}, .priors = {1.0f}}));
+        leaf.key,
+        {.leaf = {.q = -0.2f}, .moves = {legal[0]}, .priors = {1.0f}}));
     in_flight_keys.erase(leaf.key);
     engine.BackupPath(leaf.path, {.q = -0.2f}, metrics,
                       TerminalKind::kNonTerminal);
@@ -1404,8 +1480,9 @@ TEST(Lc5PuctTest, GatherBatchWorksWithMinimalPickEdgeToVisitPolicy) {
     in_flight_keys.erase(leaf.key);
     engine.CancelPath(leaf.path);
   }
-  // Zero leaked reservations: both materialized children can be evicted cleanly.
-  EXPECT_EQ(engine.Evict(10, root.key, nullptr), 2u);
+  // Zero leaked reservations: both materialized children can be evicted
+  // cleanly.
+  EXPECT_EQ(engine.Evict(10, root.key, kWildcardReachabilityFp, nullptr), 2u);
 }
 
 TEST(Lc5PuctTest, TwoFoldDescendsBuildsSubtreeAndDoesNotPingPong) {
@@ -1722,10 +1799,12 @@ TEST(Lc5PuctTest, PuctDagRepetitionBackupDoesNotOverwriteSharedEdge) {
   engine->FillThinkingInfo(parent_origin, info);
   EXPECT_EQ(info.score, CentipawnsFromQ(8.0f / 13.0f));
 
-  // Subsequent normal visits resume DAG swap cleanly (no permanent lockout
-  // when `edge.visits > child_rep0.visits`): backing up grandchild q = -0.8
-  // shifts `child_rep0` to (-0.8 + 14 * 0.8) / 15 = +10.4 / 15 (-10.4 / 15 at
-  // `parent`), swapping all 17 edge visits -> parent mean (-17 * 10.4/15) / 18.
+  // Subsequent normal visits resume DAG swap cleanly at `parent` (no permanent
+  // lockout when `edge.visits > child_rep0.visits`): the unmaterialized
+  // grandchild blends 5 visits of +0.8 into `child_rep0` (shifting its mean
+  // from -0.8 over 10 visits to (-8.0 + 4.0) / 15 = -4.0 / 15, i.e. +4.0 / 15
+  // at `parent`), and `parent` swaps all 17 edge visits -> (+17 * 4/15) / 18
+  // (37 cp; incremental Add lockout would stay at ~110 cp).
   for (int i = 0; i < 5; ++i) {
     Visit normal = MakeVisit(parent_origin);
     ASSERT_EQ(engine->RunVisit(normal, metrics, false),
@@ -1734,7 +1813,7 @@ TEST(Lc5PuctTest, PuctDagRepetitionBackupDoesNotOverwriteSharedEdge) {
                         TerminalKind::kNonTerminal);
   }
   engine->FillThinkingInfo(parent_origin, info);
-  EXPECT_EQ(info.score, CentipawnsFromQ((-17.0f * (10.4f / 15.0f)) / 18.0f));
+  EXPECT_EQ(info.score, CentipawnsFromQ((17.0f * (4.0f / 15.0f)) / 18.0f));
 }
 
 TEST(Lc5PuctTest,
@@ -1760,28 +1839,27 @@ TEST(Lc5PuctTest,
   const Move m3 = Move::White({kFileF, kRank3}, {kFileG, kRank1});
   const Move escape = Move::White({kFileE, kRank2}, {kFileE, kRank4});
 
-  ASSERT_TRUE(engine->InsertNode(
-      root.key, {.leaf = {.q = 0.6f, .d = 0.0f, .m = 10.0f},
-                 .moves = {m0, escape},
-                 .priors = {0.9f, 0.1f}}));
+  ASSERT_TRUE(
+      engine->InsertNode(root.key, {.leaf = {.q = 0.6f, .d = 0.0f, .m = 10.0f},
+                                    .moves = {m0, escape},
+                                    .priors = {0.9f, 0.1f}}));
   h.Append(m0);
   const NodeKey k1 = MakeNodeKey(h, 0);
-  ASSERT_TRUE(engine->InsertNode(
-      k1, {.leaf = {.q = -0.6f, .d = 0.0f, .m = 9.0f},
-           .moves = {m1},
-           .priors = {1.0f}}));
+  ASSERT_TRUE(
+      engine->InsertNode(k1, {.leaf = {.q = -0.6f, .d = 0.0f, .m = 9.0f},
+                              .moves = {m1},
+                              .priors = {1.0f}}));
   h.Append(m1);
   const NodeKey k2 = MakeNodeKey(h, 0);
-  ASSERT_TRUE(engine->InsertNode(
-      k2, {.leaf = {.q = 0.6f, .d = 0.0f, .m = 8.0f},
-           .moves = {m2},
-           .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(k2, {.leaf = {.q = 0.6f, .d = 0.0f, .m = 8.0f},
+                                      .moves = {m2},
+                                      .priors = {1.0f}}));
   h.Append(m2);
   const NodeKey k3 = MakeNodeKey(h, 0);
-  ASSERT_TRUE(engine->InsertNode(
-      k3, {.leaf = {.q = -0.6f, .d = 0.0f, .m = 7.0f},
-           .moves = {m3},
-           .priors = {1.0f}}));
+  ASSERT_TRUE(
+      engine->InsertNode(k3, {.leaf = {.q = -0.6f, .d = 0.0f, .m = 7.0f},
+                              .moves = {m3},
+                              .priors = {1.0f}}));
 
   PositionHistory scratch = root.history;
   absl::flat_hash_set<NodeKey> in_flight_keys;
@@ -1805,10 +1883,10 @@ TEST(Lc5PuctTest,
   EXPECT_EQ(leaf1.two_fold_cycle_plies, 4);
   EXPECT_EQ(metrics.two_fold_visits.load(), 0u);
 
-  ASSERT_TRUE(engine->InsertNode(
-      leaf1.key, {.leaf = {.q = 0.8f, .d = 0.0f, .m = 10.0f},
-                  .moves = {escape},
-                  .priors = {1.0f}}));
+  ASSERT_TRUE(
+      engine->InsertNode(leaf1.key, {.leaf = {.q = 0.8f, .d = 0.0f, .m = 10.0f},
+                                     .moves = {escape},
+                                     .priors = {1.0f}}));
   in_flight_keys.erase(leaf1.key);
   engine->BackupPath(leaf1.path, {.q = 0.8f, .d = 0.0f, .m = 10.0f}, metrics,
                      TerminalKind::kNonTerminal,
@@ -1837,7 +1915,7 @@ TEST(Lc5PuctTest,
   EXPECT_EQ(metrics.two_fold_visits.load(), 2u);
   EXPECT_EQ(engine->GetNodeSummary(leaf1.key).visits, 2u);
   EXPECT_EQ(engine->GetNodeSummary(leaf1.key).best_edge_visits, 1u);
-  EXPECT_EQ(engine->Evict(10, root.key, nullptr), 4u);
+  EXPECT_EQ(engine->Evict(10, root.key, kWildcardReachabilityFp, nullptr), 4u);
 }
 
 }  // namespace

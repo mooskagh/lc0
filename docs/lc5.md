@@ -133,11 +133,14 @@ Collision budget per batch follows `dag_classic`'s power-law curve on
 
 ## Eviction
 
-With `Lc5GraphNodeLimit` > 0 (default `10,000,000`), `EvictionWorker` keeps the
-graph near the limit and proactively trims stale nodes from earlier search
-epochs (`Lc5EvictionMinRecall`, default `0.9999`) while idle. It picks
-unreserved (`in_flight == 0`) non-root nodes from rolling shard windows,
-evicting oldest epochs first and then fewest visits, and erases them in place.
+Each node stores a 64-bit monotone chess reachability fingerprint and a wave
+clock (incremented on root advance and every 32,768 completed visits). While
+idle, `EvictionWorker` sweeps nodes provably unreachable from the current root
+(and compacts sparse shards) before trimming to 80% of `Lc5GraphNodeLimit`
+(default `10,000,000`; `0` disables the size cap). During active search above
+the cap, rolling shard windows drop provably unreachable nodes first, then
+lowest-utility reachable nodes (1-visit leaves first, wave-decayed visits,
+protecting proven nodes).
 
 ## Time management
 
@@ -229,8 +232,7 @@ worker, time manager, and the `SearchAlgorithm` seam between `session/` and
 | `MoveOverheadMs` | 200 | As classic. |
 | `SmartPruningFactor` | 1.33 | Early stop aggressiveness; `0` disables. |
 | `Lc5Policy` | `puct-dag` | Search policy: `puct-dag` or `puct` (see "Policies"). |
-| `Lc5GraphNodeLimit` | 10000000 | Graph nodes kept in RAM (`0` keeps all nodes). |
-| `Lc5EvictionMinRecall` | 0.9999 | Minimum live-node recall for idle proactive stale eviction (`1.0` disables). |
+| `Lc5GraphNodeLimit` | 10000000 | Graph nodes kept in RAM (`0` disables the size cap; unreachable idle sweep still runs). |
 | `MaxActiveVisits`, `ActiveVisitsRatio`, `MaxBatchDelayMs` | legacy | Retained for CLI/UCI compatibility. |
 
 Options shared by `puct` and `puct-dag`:
