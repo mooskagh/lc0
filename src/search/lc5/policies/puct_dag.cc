@@ -62,17 +62,18 @@ struct PuctDag : PuctPolicy<PuctDag> {
                                        bool is_repetition = false) {
     const ValueStats& stats = node.stats;
     if (params.sticky_endgames && stats.bounds.Proven()) {
-      const VisitValue proven{.q = static_cast<float>(stats.bounds.lower),
-                              .d = stats.bounds.lower == 0 ? 1.0f : 0.0f,
-                              .m = static_cast<float>(stats.bounds.plies)};
+      const PreciseVisitValue proven{
+          .q = static_cast<double>(stats.bounds.lower),
+          .d = stats.bounds.lower == 0 ? 1.0 : 0.0,
+          .m = static_cast<float>(stats.bounds.plies)};
       return {.value = proven.Parent(),
               .bounds = stats.bounds.Parent(),
               .child_visits_count = std::numeric_limits<uint32_t>::max(),
               .is_repetition = false};
     }
     return {
-        .value =
-            VisitValue{.q = stats.Q(), .d = stats.D(), .m = stats.M()}.Parent(),
+        .value = PreciseVisitValue{.q = stats.q, .d = stats.d, .m = stats.m}
+                     .Parent(),
         .bounds = stats.bounds.Parent(),
         .child_visits_count = is_repetition ? 0u : stats.visits,
         .is_repetition = is_repetition};
@@ -88,8 +89,8 @@ struct PuctDag : PuctPolicy<PuctDag> {
   static std::optional<BackupValue> GetDivergentChildBackup(
       const Node<PuctDag>& node, const EdgeStats& incoming_edge_stats,
       const Params& params) {
-    constexpr float kQDiffLimit = 0.01f;
-    constexpr float kDDiffLimit = 0.01f;
+    constexpr double kQDiffLimit = 0.01;
+    constexpr double kDDiffLimit = 0.01;
     constexpr float kMDiffLimit = 2.0f;
 
     if (node.stats.visits == 0) return std::nullopt;
@@ -101,8 +102,8 @@ struct PuctDag : PuctPolicy<PuctDag> {
             incoming_edge_stats.bounds;
     const bool diverged_value =
         more_visits &&
-        (std::abs(current.value.q - incoming_edge_stats.Q()) >= kQDiffLimit ||
-         std::abs(current.value.d - incoming_edge_stats.D()) >= kDDiffLimit ||
+        (std::abs(current.value.q - incoming_edge_stats.q) >= kQDiffLimit ||
+         std::abs(current.value.d - incoming_edge_stats.d) >= kDDiffLimit ||
          std::abs(current.value.m - incoming_edge_stats.M()) >= kMDiffLimit);
     if (incoming_edge_stats.visits == 0 || tighter_bounds || diverged_value) {
       return current;
@@ -129,7 +130,7 @@ struct PuctDag : PuctPolicy<PuctDag> {
                                        const Params& params) {
     ValueStats& stats = node.stats;
     ValueStats& edge_stats = edge.stats;
-    const VisitValue& value = backup.value;
+    const PreciseVisitValue& value = backup.value;
     const bool is_exact_proven = params.sticky_endgames &&
                                  !backup.is_repetition &&
                                  backup.bounds.Proven();
@@ -141,19 +142,15 @@ struct PuctDag : PuctPolicy<PuctDag> {
       const double edge_visits_count = static_cast<double>(edge_stats.visits++);
       const double total_visits_count = static_cast<double>(++stats.visits);
       stats.q = std::clamp(
-          static_cast<float>(
-              stats.q + (edge_visits_count *
-                             (static_cast<double>(value.q) - edge_stats.q) +
-                         (static_cast<double>(value.q) - stats.q)) /
-                            total_visits_count),
-          -1.0f, 1.0f);
+          stats.q + (edge_visits_count * (value.q - edge_stats.q) +
+                     (value.q - stats.q)) /
+                        total_visits_count,
+          -1.0, 1.0);
       stats.d = std::clamp(
-          static_cast<float>(
-              stats.d + (edge_visits_count *
-                             (static_cast<double>(value.d) - edge_stats.d) +
-                         (static_cast<double>(value.d) - stats.d)) /
-                            total_visits_count),
-          0.0f, 1.0f);
+          stats.d + (edge_visits_count * (value.d - edge_stats.d) +
+                     (value.d - stats.d)) /
+                        total_visits_count,
+          0.0, 1.0);
       stats.m = std::max(
           0.0f,
           static_cast<float>(
@@ -169,8 +166,8 @@ struct PuctDag : PuctPolicy<PuctDag> {
     return MakeCurrentBackup(node, params);
   }
 };
-static_assert(sizeof(TriedEdge<PuctDag>) <= 24);
-static_assert(sizeof(Node<PuctDag>) == 64);
+static_assert(sizeof(TriedEdge<PuctDag>) <= 40);
+static_assert(sizeof(Node<PuctDag>) == 80);
 
 }  // namespace
 

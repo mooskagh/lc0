@@ -59,8 +59,8 @@ struct PuctAveraging : PuctPolicy<PuctAveraging> {
     return {backup.value.Parent(), node.stats.bounds.Parent()};
   }
 };
-static_assert(sizeof(TriedEdge<PuctAveraging>) <= 24);
-static_assert(sizeof(Node<PuctAveraging>) == 64);
+static_assert(sizeof(TriedEdge<PuctAveraging>) <= 40);
+static_assert(sizeof(Node<PuctAveraging>) == 80);
 
 }  // namespace
 

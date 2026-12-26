@@ -32,12 +32,22 @@
 
 namespace lczero::lc5 {
 
+// Double-precision value carried through backups so large-N updates do not
+// quantize `q` or `d` to float32 between parent and child nodes.
+struct PreciseVisitValue {
+  double q = 0.0;
+  double d = 0.0;
+  float m = 0.0f;
+  PreciseVisitValue Parent() const { return {-q, d, m + 1.0f}; }
+};
+
 // A value sample from the perspective of the side to move at its node.
 struct VisitValue {
   float q = 0.0f;
   float d = 0.0f;
   float m = 0.0f;
   VisitValue Parent() const { return {-q, d, m + 1.0f}; }
+  operator PreciseVisitValue() const { return {q, d, m}; }
 };
 
 // Game-theoretic bounds on a value from the side to move: -1 loss, 0 draw,
@@ -79,21 +89,21 @@ struct GameResultBounds {
 // Running means, as in classic: each Add moves the mean towards the sample.
 struct ValueStats {
   uint32_t visits = 0;
-  float q = 0.0f;
-  float d = 0.0f;
+  double q = 0.0;
+  double d = 0.0;
   float m = 0.0f;
   // Maintained by the policy during backup; Add leaves them alone.
   GameResultBounds bounds{};
 
-  float Q() const { return q; }
-  float D() const { return d; }
+  float Q() const { return static_cast<float>(q); }
+  float D() const { return static_cast<float>(d); }
   float M() const { return m; }
-  void Add(const VisitValue& value) {
+  void Add(const PreciseVisitValue& value) {
     ++visits;
-    const float n = static_cast<float>(visits);
+    const double n = static_cast<double>(visits);
     q += (value.q - q) / n;
     d += (value.d - d) / n;
-    m += (value.m - m) / n;
+    m += static_cast<float>((static_cast<double>(value.m) - m) / n);
   }
 };
 

@@ -68,7 +68,7 @@ struct TestPolicy : PuctPolicy<TestPolicy> {
 
 using Graph = GameGraph<TestPolicy>;
 using SelectResult = Graph::SelectResult;
-static_assert(sizeof(Node<TestPolicy>) == 64);
+static_assert(sizeof(Node<TestPolicy>) == 80);
 
 // The statistics of edge `i`; an untried edge has none, so it reads as empty.
 const TriedEdge<TestPolicy>& TriedAt(const Node<TestPolicy>& node, size_t i) {
@@ -138,6 +138,17 @@ TEST(Lc5ValueTest, RunningMeansStayAccurate) {
   }
   EXPECT_NEAR(sequence.Q(), 0.25f, 1e-5f);
   EXPECT_NEAR(sequence.M(), 3999.0f / 4000.0f, 1e-5f);
+
+  // At VLTC visit counts (~2M), small single-visit deltas must still move `q`
+  // and `d` instead of quantizing to zero in float32.
+  ValueStats large_n{.visits = 2000000, .q = 0.6, .d = 0.4};
+  for (int i = 0; i < 10000; ++i) {
+    large_n.Add({.q = 0.65, .d = 0.35, .m = 10.0f});
+  }
+  const double expected_q = (2000000.0 * 0.6 + 10000.0 * 0.65) / 2010000.0;
+  const double expected_d = (2000000.0 * 0.4 + 10000.0 * 0.35) / 2010000.0;
+  EXPECT_NEAR(large_n.q, expected_q, 1e-12);
+  EXPECT_NEAR(large_n.d, expected_d, 1e-12);
 }
 
 TEST(Lc5GraphTest, DuplicatePublicationDoesNotDisturbExistingNode) {

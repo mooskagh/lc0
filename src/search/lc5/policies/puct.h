@@ -109,7 +109,7 @@ struct PuctPolicy {
   using NodeStats = ValueStats;
   using EdgeStats = ValueStats;
   struct BackupValue {
-    VisitValue value{};
+    PreciseVisitValue value{};
     GameResultBounds bounds = {};
     uint32_t child_visits_count = 0;
     bool is_repetition = false;
