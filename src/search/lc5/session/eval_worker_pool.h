@@ -27,6 +27,8 @@
 
 #pragma once
 
+#include <absl/synchronization/mutex.h>
+
 #include <atomic>
 #include <cstddef>
 #include <memory>
@@ -91,6 +93,7 @@ class EvalWorkerPool {
     std::unique_ptr<BackendComputation> computation;
     std::vector<std::unique_ptr<AsyncJob>> jobs{};  // Whose inputs it has.
     bool collection_timed_out = false;
+    bool is_counted_active = false;
   };
 
   // Thread loop and batching.
@@ -111,6 +114,10 @@ class EvalWorkerPool {
 
   const Context context_;
 
+  // Serializes batch collection so concurrent evaluators do not split a
+  // starved partial queue into smaller batches, while EvaluateBatch runs
+  // concurrently across all evaluators.
+  absl::Mutex collection_mutex_;
   // Eval jobs waiting to be picked up by an eval thread.
   WorkQueue<std::unique_ptr<AsyncJob>> queued_jobs_;
   // Jobs currently held in partially-filled batches waiting for more jobs (not

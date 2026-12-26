@@ -255,16 +255,6 @@ class ControlledBackend final : public Backend {
             .maximum_batch_size = maximum_batch_size_};
   }
   std::unique_ptr<BackendComputation> CreateComputation() override {
-    {
-      // Each evaluator has already popped a job. Hold the initial cohort here
-      // so one fast evaluator cannot consume all work before its peers start.
-      std::unique_lock lock(mutex_);
-      evaluator_ids.insert(std::this_thread::get_id());
-      cv_.notify_all();
-      cv_.wait(lock, [&] {
-        return evaluator_ids.size() >= evaluator_count_ || released_;
-      });
-    }
     return std::make_unique<Computation>(*this);
   }
   bool WaitForInputs(size_t count) {
@@ -332,6 +322,7 @@ class ControlledBackend final : public Backend {
     void ComputeBlocking() override {
       {
         std::unique_lock lock(backend_.mutex_);
+        backend_.evaluator_ids.insert(std::this_thread::get_id());
         backend_.batch_sizes.push_back(pending_.size());
         ++backend_.calls_by_evaluator[std::this_thread::get_id()];
         backend_.cv_.notify_all();
@@ -1363,7 +1354,8 @@ TEST(Lc5SearchTest, MultiworkerMixedCacheResultsRespectBatchAndItemLimits) {
     int batch_size;
     int capacity;
   };
-  for (const auto& test : {Case{1, 4, 40}, Case{2, 16, 64}, Case{4, 32, 128}}) {
+  for (const auto& test :
+       {Case{1, 4, 40}, Case{2, 16, 64}, Case{2, 32, 128}, Case{4, 16, 128}}) {
     SCOPED_TRACE(test.evaluators);
     SCOPED_TRACE(test.batch_size);
     for (const int delay : {0, 10}) {
@@ -1386,7 +1378,7 @@ TEST(Lc5SearchTest, MultiworkerMixedCacheResultsRespectBatchAndItemLimits) {
                             GoParams{.nodes = test.capacity},
                             std::chrono::steady_clock::now(), nullptr);
       session.Start();
-      const bool computing = backend.WaitForCompute();
+      const bool computing = backend.WaitForCompute(test.evaluators);
       if (!computing) session.Abort();
       // Release also opens the initial evaluator cohort on failure. Never
       // destroy a session with fixture barriers still blocking its executors.
@@ -2373,6 +2365,28 @@ TEST(Lc5SearchTest, WaiterLimitFlushesForcedLineAndFillsBroadBatch) {
     EXPECT_EQ(backend.batch_sizes.front(), 1u);
     ExpectNoLeakedReservations(*engine);
   }
+}
+
+TEST(Lc5SearchTest, MultipleEvaluatorsDoNotSplitStarvedPartialBatch) {
+  constexpr std::string_view kWideFen =
+      "kr6/pp6/3Q4/1Q2Q2Q/8/2Q2Q2/1Q4Q1/3RK3 w - - 0 1";
+  auto engine = MakeTestEngine();
+  ControlledBackend backend(ControlledBackend::Cache::kNone, false, 64);
+  RecordingResponder responder;
+  const auto root = Origin(kWideFen);
+  InsertUniformRootChildren(*engine, root, 20);
+  auto settings = TestSettings(1, 64);
+  settings.eval_threads = 2;
+  settings.minibatch_size = 64;
+  settings.max_batch_delay_ms = 60'000;
+  SearchSession session(engine.get(), &backend, &responder, settings,
+                        TimeManager::MoveBudget{}, root, GoParams{.nodes = 20},
+                        std::chrono::steady_clock::now(), nullptr);
+  session.Start();
+  session.Wait();
+  ExpectIdleFinalOutput(responder, 21);
+  EXPECT_EQ(backend.batch_sizes, (std::vector<size_t>{20}));
+  ExpectNoLeakedReservations(*engine);
 }
 
 }  // namespace

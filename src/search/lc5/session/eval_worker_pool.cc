@@ -27,6 +27,7 @@
 
 #include "search/lc5/session/eval_worker_pool.h"
 
+#include <absl/cleanup/cleanup.h>
 #include <absl/synchronization/mutex.h>
 
 #include <cassert>
@@ -87,6 +88,7 @@ void EvalWorkerPool::RunBlocking() {
 }
 
 std::optional<EvalWorkerPool::Batch> EvalWorkerPool::CollectBatch() {
+  absl::MutexLock collection_lock(collection_mutex_);
   std::unique_ptr<AsyncJob> job;
   for (;;) {
     if (!queued_jobs_.Pop(&job)) return std::nullopt;
@@ -155,6 +157,13 @@ std::optional<EvalWorkerPool::Batch> EvalWorkerPool::CollectBatch() {
     }
     jobs_in_collection_.fetch_add(1);
   }
+  // Count this batch as active before releasing collection_mutex_ and
+  // jobs_in_collection_ so the next collector sees active_eval_batches_count_
+  // without a handoff window.
+  if (batch.computation->UsedBatchSize() > 0 && !IsStopping()) {
+    active_eval_batches_count_.fetch_add(1, std::memory_order_acq_rel);
+    batch.is_counted_active = true;
+  }
   // Decreasing jobs_in_collection_ only disables the starvation predicate; the
   // increment before PopUntil above is the enabling handshake.
   jobs_in_collection_.fetch_sub(batch.jobs.size());
@@ -183,6 +192,13 @@ void EvalWorkerPool::AddJobInputs(BackendComputation& computation,
 }
 
 void EvalWorkerPool::EvaluateBatch(Batch batch) {
+  const absl::Cleanup release_active = [&] {
+    if (batch.is_counted_active) {
+      const size_t prev_active =
+          active_eval_batches_count_.fetch_sub(1, std::memory_order_acq_rel);
+      if (prev_active == 1) queued_jobs_.NotifyPredicateChanged();
+    }
+  };
   const size_t used = batch.computation->UsedBatchSize();
   if (used > 0 && !IsStopping()) {
     if (used < static_cast<size_t>(context_.settings.minibatch_size)) {
@@ -192,10 +208,7 @@ void EvalWorkerPool::EvaluateBatch(Batch batch) {
     }
     context_.metrics.evaluation_batches.fetch_add(1);
     context_.metrics.nn_evaluations.fetch_add(used);
-    active_eval_batches_count_.fetch_add(1, std::memory_order_acq_rel);
     batch.computation->ComputeBlocking();
-    const size_t prev_active =
-        active_eval_batches_count_.fetch_sub(1, std::memory_order_acq_rel);
     for (auto& job : batch.jobs) {
       for (auto& materialization : job->materializations) {
         if (materialization.state == Materialization::State::kQueued) {
@@ -203,11 +216,6 @@ void EvalWorkerPool::EvaluateBatch(Batch batch) {
         }
       }
     }
-    // Destroy the computation while the jobs it references are still alive.
-    batch.computation.reset();
-    for (auto& job : batch.jobs) SendJobCompletion(std::move(job));
-    if (prev_active == 1) queued_jobs_.NotifyPredicateChanged();
-    return;
   }
   // Destroy the computation while the jobs it references are still alive.
   batch.computation.reset();
