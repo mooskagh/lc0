@@ -48,24 +48,21 @@
 #include "search/lc5/search_algorithm.h"
 #include "search/lc5/session/eval_worker_pool.h"
 #include "search/lc5/session/messages.h"
-#include "search/lc5/session/work_queue.h"
 #include "search/lc5/settings.h"
-#include "search/lc5/store/node_store.h"
 #include "search/lc5/time_manager.h"
 
 namespace lczero::lc5 {
 
 // One `go` command's search: runs a bundled BatchGatherer thread feeding
-// whole GatheredBatches into EvalWorkerPool (and optional StoreWorkers), while
-// a controller thread tracks limits, time management, and UCI output.
+// whole GatheredBatches into EvalWorkerPool, while a controller thread tracks
+// limits, time management, and UCI output.
 class SearchSession {
  public:
   SearchSession(SearchAlgorithm* algorithm, Backend* backend,
                 UciResponder* responder, Settings::Resolved settings,
                 TimeManager::MoveBudget time_budget, VisitOrigin root,
                 GoParams go_params,
-                std::chrono::steady_clock::time_point start_time,
-                NodeStore* store);
+                std::chrono::steady_clock::time_point start_time);
   ~SearchSession();
 
   void Start();  // Spawns the threads and returns; later calls do nothing.
@@ -80,7 +77,6 @@ class SearchSession {
   // Thread bodies; each runs until its thread exits. Start() spawns them.
   void RunControllerWorkerBlocking();
   void RunGathererLoopBlocking();
-  void RunStoreWorkerBlocking();
 
   // Gatherer helpers (gatherer thread only).
   void DrainCompletedBatches(bool is_blocking);
@@ -110,7 +106,6 @@ class SearchSession {
 
   // Configuration, fixed for the session (constructor only).
   SearchAlgorithm* const algorithm_;
-  NodeStore* const store_;
   Backend* const backend_;
   UciResponder* const responder_;
   const Settings::Resolved settings_;
@@ -147,10 +142,8 @@ class SearchSession {
 
   // Queues, workers, and threads.
   BatchCompletionQueue completed_batches_;
-  WorkQueue<std::unique_ptr<GatheredBatch>> store_batches_;
   EvalWorkerPool eval_workers_;
   EvictionWorker eviction_worker_;
-  std::vector<std::thread> store_threads_;
   std::thread gatherer_thread_;
   std::thread controller_thread_;
 };

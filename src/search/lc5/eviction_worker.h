@@ -36,7 +36,6 @@
 #include "search/lc5/graph/key.h"
 #include "search/lc5/metrics.h"
 #include "search/lc5/search_algorithm.h"
-#include "search/lc5/store/node_store.h"
 
 namespace lczero::lc5 {
 
@@ -47,7 +46,6 @@ class EvictionWorker {
  public:
   struct Target {
     SearchAlgorithm* algorithm = nullptr;
-    NodeStore* store = nullptr;  // Optional; evicted nodes are dropped if null.
     NodeKey keep{};              // Root key protected from eviction.
     size_t max_graph_size = 0;   // Max nodes kept in the graph; 0 disables.
     float min_recall = 1.0f;     // Idle live-node recall floor (<1 enables).

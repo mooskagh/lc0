@@ -30,7 +30,6 @@
 #include <cstddef>
 
 #include "neural/backend.h"
-#include "search/lc5/store/node_store.h"
 #include "search/lc5/time_manager.h"
 #include "utils/optionsdict.h"
 #include "utils/optionsparser.h"
@@ -41,7 +40,7 @@ class Settings {
  public:
   struct Resolved {
     int threads;                // Visit worker threads.
-    int eval_threads;           // Concurrent evaluators (and store threads).
+    int eval_threads;           // Concurrent evaluators.
     int minibatch_size;         // Target NN batch size.
     int max_active_visits;      // VisitPool capacity: live visits, hard cap.
     int max_batch_delay_ms;     // Longest wait to fill a partial batch.
@@ -59,8 +58,6 @@ class Settings {
     // Minimum live-node recall to maintain during proactive idle eviction below
     // the hard limit; 1.0 disables proactive stale eviction.
     float eviction_min_recall;
-    // Cold-tier node store kind.
-    NodeStoreKind node_store;
   };
 
   explicit Settings(const OptionsDict& options);

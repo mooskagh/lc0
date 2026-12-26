@@ -42,7 +42,7 @@
 namespace lczero::lc5 {
 
 // Thread-safe FIFO for completed GatheredBatches returned from EvalWorkerPool
-// and StoreWorkers back to the gatherer thread.
+// back to the gatherer thread.
 class BatchCompletionQueue {
  public:
   void Push(std::unique_ptr<GatheredBatch> batch) {

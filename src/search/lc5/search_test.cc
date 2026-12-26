@@ -52,7 +52,6 @@
 #include "search/lc5/policies/registry.h"
 #include "search/lc5/search_algorithm.h"
 #include "search/lc5/session/search_session.h"
-#include "search/lc5/store/memory_node_store.h"
 
 namespace lczero::lc5 {
 namespace {
@@ -70,8 +69,7 @@ Settings::Resolved TestSettings(int threads = 1, int capacity = 4) {
           .max_collision_visits_scaling_power = 1.25f,
           .max_out_of_order_evals_factor = 2.4f,
           .graph_node_limit = 0,
-          .eviction_min_recall = 1.0f,
-          .node_store = NodeStoreKind::kNone};
+          .eviction_min_recall = 1.0f};
 }
 
 std::unique_ptr<SearchAlgorithm> MakeTestEngine(
@@ -358,84 +356,6 @@ class ControlledBackend final : public Backend {
   bool released_;
 };
 
-class RecordingStore final : public NodeStore {
- public:
-  std::vector<std::optional<std::vector<uint8_t>>> LoadBatch(
-      absl::Span<const NodeKey> keys) override {
-    std::lock_guard lock(mutex_);
-    loads += keys.size();
-    std::vector<std::optional<std::vector<uint8_t>>> result;
-    for (auto key : keys) {
-      auto it = entries.find(key);
-      result.push_back(it == entries.end() ? std::nullopt
-                                           : std::optional(it->second));
-    }
-    return result;
-  }
-  void StoreBatch(absl::Span<const StoredNode> batch) override {
-    std::lock_guard lock(mutex_);
-    for (const auto& node : batch) {
-      entries.insert_or_assign(
-          node.key,
-          std::vector<uint8_t>(node.record.begin(), node.record.end()));
-      ++stored;
-    }
-  }
-  void Clear() override {
-    std::lock_guard lock(mutex_);
-    entries.clear();
-  }
-  // Seed before Start(), inspect after Wait().
-  absl::flat_hash_map<NodeKey, std::vector<uint8_t>> entries;
-  size_t loads = 0;
-  size_t stored = 0;
-
- private:
-  std::mutex mutex_;
-};
-
-class BlockingStore final : public NodeStore {
- public:
-  explicit BlockingStore(size_t blocked_load = 1, bool block_persistence = true)
-      : blocked_load_(blocked_load), block_persistence_(block_persistence) {}
-  std::vector<std::optional<std::vector<uint8_t>>> LoadBatch(
-      absl::Span<const NodeKey> keys) override {
-    if (load_calls_.fetch_add(1) + 1 == blocked_load_) load.ArriveAndWait();
-    return recording.LoadBatch(keys);
-  }
-  void StoreBatch(absl::Span<const StoredNode> nodes) override {
-    if (block_persistence_) persist.ArriveAndWait();
-    recording.StoreBatch(nodes);
-  }
-  void Clear() override { recording.Clear(); }
-  void Release() {
-    load.Release();
-    persist.Release();
-  }
-  OperationBarrier load;
-  OperationBarrier persist;
-  RecordingStore recording;
-
- private:
-  const size_t blocked_load_;
-  const bool block_persistence_;
-  std::atomic<size_t> load_calls_{0};
-};
-
-// Runs one synthetic visit from `origin` and backs up `child_value` so that
-// `origin` reaches at least 2 visits (eligible for cold-store persistence).
-void GiveExtraVisit(SearchAlgorithm& engine, const VisitOrigin& origin,
-                    VisitValue child_value = {.q = -0.5f,
-                                              .d = 0.0f,
-                                              .m = 0.0f}) {
-  Visit visit{
-      .id = {}, .tip_node_history = origin.history, .tip_node_key = origin.key};
-  Metrics ignored;
-  ASSERT_EQ(engine.RunVisit(visit, ignored, false),
-            SearchAlgorithm::RunResult::kNeedsMaterialization);
-  engine.BackupVisit(visit, child_value, ignored, TerminalKind::kNonTerminal);
-}
-
 // Evicts every node from `engine` (call last: clears the graph). Because
 // Evict skips any node with `in_flight > 0`, evicting the full graph proves
 // every visit either backed up or cancelled its reservations cleanly.
@@ -443,8 +363,7 @@ void ExpectNoLeakedReservations(SearchAlgorithm& engine) {
   const size_t size = engine.GetGraphSize();
   if (size == 0) return;
   size_t evicted = 0;
-  while (const size_t n =
-             engine.Evict(nullptr, size, NodeKey{~0ull}, nullptr)) {
+  while (const size_t n = engine.Evict(size, NodeKey{~0ull}, nullptr)) {
     evicted += n;
   }
   EXPECT_EQ(evicted, size);
@@ -489,7 +408,6 @@ TEST(Lc5SearchTest, ExpiredTimeBudgetStopsAndDrains) {
        {GoParams{.movetime = 0}, GoParams{.movetime = -1},
         GoParams{.wtime = 0, .btime = 0}, GoParams{.movetime = 60000}}) {
     auto engine = MakeTestEngine();
-    RecordingStore store;
     ControlledBackend backend;
     RecordingResponder responder;
     TimeManager time_manager;
@@ -502,15 +420,13 @@ TEST(Lc5SearchTest, ExpiredTimeBudgetStopsAndDrains) {
         time_manager.StartMove(TestTimeManagement(), params,
                                root.history.Last().IsBlackToMove(),
                                root.history.Last().GetGamePly(), true, start),
-        root, params, start, &store);
+        root, params, start);
     session.Start();
     session.Wait();
     // Fresh roots still evaluate the root at least once before stopping, and
     // all admitted work must drain.
     ExpectFinalOutput(responder, 4);
     ExpectLegalBestmove(responder, root);
-    // Nothing is evicted without a graph node limit.
-    EXPECT_EQ(store.stored, 0u);
     ExpectNoLeakedReservations(*engine);
   }
 }
@@ -519,7 +435,6 @@ TEST(Lc5SearchTest, AbortSuppressesOutputWithExpiredTimeBudget) {
   for (const bool abort_before_start : {true, false}) {
     SCOPED_TRACE(abort_before_start);
     auto engine = MakeTestEngine();
-    RecordingStore store;
     ControlledBackend backend(ControlledBackend::Cache::kNone,
                               !abort_before_start);
     RecordingResponder responder;
@@ -533,7 +448,7 @@ TEST(Lc5SearchTest, AbortSuppressesOutputWithExpiredTimeBudget) {
         time_manager.StartMove(TestTimeManagement(), params,
                                root.history.Last().IsBlackToMove(),
                                root.history.Last().GetGamePly(), true, start),
-        root, params, start, &store);
+        root, params, start);
     if (abort_before_start) {
       session.Abort();
       session.Start();
@@ -577,7 +492,7 @@ TEST(Lc5SearchTest, ExplicitMovetimeAndInfiniteOverrideExhaustedClock) {
           time_manager.StartMove(TestTimeManagement(), params,
                                  root.history.Last().IsBlackToMove(),
                                  root.history.Last().GetGamePly(), true, start),
-          root, params, start, nullptr);
+          root, params, start);
       session.Start();
       session.Wait();
       ExpectIdleFinalOutput(responder, 1);
@@ -602,7 +517,7 @@ TEST(Lc5SearchTest, PonderIgnoresZeroNodeAndTimeLimits) {
       time_manager.StartMove(TestTimeManagement(), params,
                              root.history.Last().IsBlackToMove(),
                              root.history.Last().GetGamePly(), true, start),
-      root, params, start, nullptr);
+      root, params, start);
   session.Start();
   SessionWaiter waiter(session);
   const bool computing = backend.WaitForCompute();
@@ -635,7 +550,7 @@ TEST(Lc5SearchTest, ExactNodeBudgetWithMoreWorkersThanCapacity) {
     SearchSession session(engine.get(), &backend, &responder,
                           TestSettings(8, 2), TimeManager::MoveBudget{}, root,
                           GoParams{.nodes = nodes},
-                          std::chrono::steady_clock::now(), nullptr);
+                          std::chrono::steady_clock::now());
     session.Start();
     session.Wait();
     const uint64_t expected = std::max<int64_t>(1, nodes);
@@ -676,7 +591,7 @@ TEST(Lc5SearchTest, ReportsCentipawnsAndWdlFromRootSideToMove) {
       SearchSession session(engine.get(), &backend, &responder, TestSettings(),
                             TimeManager::MoveBudget{}, Origin(fen),
                             GoParams{.nodes = 1},
-                            std::chrono::steady_clock::now(), nullptr);
+                            std::chrono::steady_clock::now());
       session.Start();
       session.Wait();
       ExpectIdleFinalOutput(responder, 1);
@@ -702,7 +617,7 @@ TEST(Lc5SearchTest, OwnerBacksUpLeafWhileWaitersResumeSelection) {
   // root evaluation job.
   SearchSession session(engine.get(), &backend, &responder, TestSettings(1, 4),
                         TimeManager::MoveBudget{}, root, GoParams{.nodes = 4},
-                        std::chrono::steady_clock::now(), nullptr);
+                        std::chrono::steady_clock::now());
   session.Start();
   session.Wait();
   ExpectIdleFinalOutput(responder, 4);
@@ -726,7 +641,7 @@ TEST(Lc5SearchTest, WaitersDrainAndCountOnce) {
     SearchSession session(engine.get(), &backend, &responder,
                           TestSettings(threads, 16), TimeManager::MoveBudget{}, root,
                           GoParams{.nodes = kNodes},
-                          std::chrono::steady_clock::now(), nullptr);
+                          std::chrono::steady_clock::now());
     session.Start();
     session.Wait();
     ExpectIdleFinalOutput(responder, kNodes);
@@ -758,7 +673,7 @@ TEST(Lc5SearchTest, WaiterReselectsAfterOwnerBackup) {
       settings.max_batch_delay_ms = 60'000;
       SearchSession session(engine.get(), &backend, &responder, settings,
                             TimeManager::MoveBudget{}, root, GoParams{.nodes = 2},
-                            std::chrono::steady_clock::now(), nullptr);
+                            std::chrono::steady_clock::now());
       session.Start();
       session.Wait();
       ExpectIdleFinalOutput(responder, 3);
@@ -802,7 +717,7 @@ TEST(Lc5SearchTest, PuctDagDrainsOverTranspositions) {
     constexpr int64_t kNodes = 2000;
     SearchSession session(engine.get(), &backend, &responder, settings,
                           TimeManager::MoveBudget{}, root, GoParams{.nodes = kNodes},
-                          std::chrono::steady_clock::now(), nullptr);
+                          std::chrono::steady_clock::now());
     session.Start();
     session.Wait();
     ExpectIdleFinalOutput(responder, kNodes);
@@ -838,7 +753,7 @@ TEST(Lc5SearchTest, StickyEndgamesPlaysMateAndStopsEarly) {
     const int nodes = sticky ? 1'000'000 : 500;
     SearchSession session(engine.get(), &backend, &responder, TestSettings(),
                           TimeManager::MoveBudget{}, root, GoParams{.nodes = nodes},
-                          std::chrono::steady_clock::now(), nullptr);
+                          std::chrono::steady_clock::now());
     session.Start();
     session.Wait();
     ExpectFinalOutput(responder, nodes);
@@ -897,8 +812,7 @@ TEST(Lc5SearchTest, TwoFoldDrawBacksUpToRoot) {
     ASSERT_TRUE(info.wdl.has_value());
     EXPECT_EQ(info.wdl->d, 500);
   }
-  RecordingStore store;
-  EXPECT_EQ(engine->Evict(&store, kNodes, NodeKey{~0ull}, &metrics), kNodes);
+  EXPECT_EQ(engine->Evict(kNodes, NodeKey{~0ull}, &metrics), kNodes);
 }
 
 TEST(Lc5SearchTest, TwoFoldDrawsFromRealCyclesDrain) {
@@ -913,7 +827,7 @@ TEST(Lc5SearchTest, TwoFoldDrawsFromRealCyclesDrain) {
     SearchSession session(engine.get(), &backend, &responder,
                           TestSettings(threads, 16), TimeManager::MoveBudget{}, root,
                           GoParams{.nodes = kNodes},
-                          std::chrono::steady_clock::now(), nullptr);
+                          std::chrono::steady_clock::now());
     session.Start();
     session.Wait();
     ExpectIdleFinalOutput(responder, kNodes);
@@ -940,42 +854,34 @@ TEST(Lc5SearchTest, TerminalOwnerAndWaitersNeverEvaluate) {
                                 TerminalKind::kCheckmate, -1.0f, 0.0f},
                            Case{"8/8/8/8/8/6q1/5k2/7K w - - 0 1",
                                 TerminalKind::kStalemate, 0.0f, 1.0f}}) {
-    // Without a store the owner finds the terminal right away, so later visits
-    // see it materialized. A store lookup comes first, so they wait on the
-    // materialization.
-    for (const bool with_store : {false, true}) {
-      SCOPED_TRACE(test.fen);
-      SCOPED_TRACE(with_store);
-      auto engine = MakeTestEngine();
-      MemoryNodeStore store;
-      ControlledBackend backend;
-      RecordingResponder responder;
-      const auto root = Origin(test.fen);
-      SearchSession session(
-          engine.get(), &backend, &responder, TestSettings(1, 4),
-          TimeManager::MoveBudget{}, root, GoParams{.nodes = 4},
-          std::chrono::steady_clock::now(), with_store ? &store : nullptr);
-      session.Start();
-      session.Wait();
-      ExpectIdleFinalOutput(responder, 4);
-      EXPECT_EQ(responder.bestmoves[0].bestmove,
-                Move::WhitePromotion(kSquareH1, kSquareH1, kQueen));
-      EXPECT_EQ(backend.inputs.load(), 0u);
-      EXPECT_EQ(backend.computes.load(), 0u);
-      const auto& final = responder.thinking.back();
-      const NodeSummary stats = engine->GetNodeSummary(root.key);
-      ASSERT_TRUE(stats.materialized);
-      EXPECT_EQ(stats.edges, 0u);
-      EXPECT_EQ(stats.visits, 4u);
-      ASSERT_TRUE(final.score.has_value());
-      EXPECT_EQ(*final.score,
-                test.kind == TerminalKind::kCheckmate ? -12780 : 0);
-      ASSERT_TRUE(final.wdl.has_value());
-      EXPECT_EQ(final.wdl->w, 0);
-      EXPECT_EQ(final.wdl->d, test.kind == TerminalKind::kStalemate ? 1000 : 0);
-      EXPECT_EQ(final.wdl->l, test.kind == TerminalKind::kCheckmate ? 1000 : 0);
-      ExpectNoLeakedReservations(*engine);
-    }
+    SCOPED_TRACE(test.fen);
+    auto engine = MakeTestEngine();
+    ControlledBackend backend;
+    RecordingResponder responder;
+    const auto root = Origin(test.fen);
+    SearchSession session(engine.get(), &backend, &responder, TestSettings(1, 4),
+                          TimeManager::MoveBudget{}, root, GoParams{.nodes = 4},
+                          std::chrono::steady_clock::now());
+    session.Start();
+    session.Wait();
+    ExpectIdleFinalOutput(responder, 4);
+    EXPECT_EQ(responder.bestmoves[0].bestmove,
+              Move::WhitePromotion(kSquareH1, kSquareH1, kQueen));
+    EXPECT_EQ(backend.inputs.load(), 0u);
+    EXPECT_EQ(backend.computes.load(), 0u);
+    const auto& final = responder.thinking.back();
+    const NodeSummary stats = engine->GetNodeSummary(root.key);
+    ASSERT_TRUE(stats.materialized);
+    EXPECT_EQ(stats.edges, 0u);
+    EXPECT_EQ(stats.visits, 4u);
+    ASSERT_TRUE(final.score.has_value());
+    EXPECT_EQ(*final.score,
+              test.kind == TerminalKind::kCheckmate ? -12780 : 0);
+    ASSERT_TRUE(final.wdl.has_value());
+    EXPECT_EQ(final.wdl->w, 0);
+    EXPECT_EQ(final.wdl->d, test.kind == TerminalKind::kStalemate ? 1000 : 0);
+    EXPECT_EQ(final.wdl->l, test.kind == TerminalKind::kCheckmate ? 1000 : 0);
+    ExpectNoLeakedReservations(*engine);
   }
 }
 
@@ -1001,7 +907,7 @@ TEST(Lc5SearchTest, DrawByRuleRootPlaysLegalMoveEvenAfterReuse) {
     cases.emplace_back(std::move(rep), to_e);
   }
 
-  enum class Mode { kFresh, kGraphReuse, kStoreReuse };
+  enum class Mode { kFresh, kGraphReuse };
   for (size_t i = 0; i < cases.size(); ++i) {
     const auto& [parent, move] = cases[i];
     VisitOrigin root = parent;
@@ -1010,12 +916,10 @@ TEST(Lc5SearchTest, DrawByRuleRootPlaysLegalMoveEvenAfterReuse) {
     const auto legal = root.history.Last().GetBoard().GenerateLegalMoves();
     ASSERT_FALSE(legal.empty());
 
-    for (const Mode mode :
-         {Mode::kFresh, Mode::kGraphReuse, Mode::kStoreReuse}) {
+    for (const Mode mode : {Mode::kFresh, Mode::kGraphReuse}) {
       SCOPED_TRACE(i);
       SCOPED_TRACE(static_cast<int>(mode));
       auto engine = MakeTestEngine();
-      MemoryNodeStore store;
       ControlledBackend backend;
 
       if (mode != Mode::kFresh) {
@@ -1028,17 +932,12 @@ TEST(Lc5SearchTest, DrawByRuleRootPlaysLegalMoveEvenAfterReuse) {
             engine.get(), &backend, &warmup, TestSettings(1, 4),
             TimeManager::MoveBudget{}, parent,
             GoParams{.nodes = 2, .infinite = true},
-            std::chrono::steady_clock::now(), nullptr);
+            std::chrono::steady_clock::now());
         parent_session.Start();
         parent_session.Wait();
         const NodeSummary stub = engine->GetNodeSummary(root.key);
         ASSERT_TRUE(stub.materialized);
         ASSERT_EQ(stub.edges, 0u);
-        if (mode == Mode::kStoreReuse) {
-          Metrics metrics;
-          ASSERT_GT(engine->Evict(&store, 10, NodeKey{~0ull}, &metrics), 0u);
-          ASSERT_FALSE(engine->ContainsNode(root.key));
-        }
       }
 
       RecordingResponder responder;
@@ -1046,8 +945,7 @@ TEST(Lc5SearchTest, DrawByRuleRootPlaysLegalMoveEvenAfterReuse) {
           engine.get(), &backend, &responder, TestSettings(1, 4),
           TimeManager::MoveBudget{}, root,
           GoParams{.nodes = mode == Mode::kGraphReuse ? 0 : 4},
-          std::chrono::steady_clock::now(),
-          mode == Mode::kStoreReuse ? &store : nullptr);
+          std::chrono::steady_clock::now());
       session.Start();
       session.Wait();
 
@@ -1058,9 +956,6 @@ TEST(Lc5SearchTest, DrawByRuleRootPlaysLegalMoveEvenAfterReuse) {
       const NodeSummary stats = engine->GetNodeSummary(root.key);
       ASSERT_TRUE(stats.materialized);
       EXPECT_EQ(stats.edges, legal.size());
-      if (mode == Mode::kStoreReuse) {
-        EXPECT_EQ(CommentMetric(responder.thinking.back(), "store_hit"), 1u);
-      }
       ExpectNoLeakedReservations(*engine);
     }
   }
@@ -1078,7 +973,7 @@ TEST(Lc5SearchTest, ImmediateAndMixedResultsKeepJobStorageAlive) {
     SearchSession session(engine.get(), &backend, &responder,
                           TestSettings(1, 4), TimeManager::MoveBudget{}, root,
                           GoParams{.nodes = 4},
-                          std::chrono::steady_clock::now(), nullptr);
+                          std::chrono::steady_clock::now());
     session.Start();
     session.Wait();
     ExpectIdleFinalOutput(responder, 5);
@@ -1109,18 +1004,17 @@ TEST(Lc5SearchTest, BlockedBackendStopAndAbortDrainReservations) {
   for (const bool abort : {false, true}) {
     SCOPED_TRACE(abort);
     auto engine = MakeTestEngine();
-    RecordingStore store;
     ControlledBackend backend(ControlledBackend::Cache::kNone, true);
     RecordingResponder responder;
     const auto root = Origin();
     const auto moves = root.history.Last().GetBoard().GenerateLegalMoves();
     // All four visits on the single worker reserve the same root edge and share
-    // the child materialization before the load and eval jobs are sent.
+    // the child materialization before the eval job is sent.
     engine->InsertNode(root.key, {.moves = {moves[0]}, .priors = {1.0f}});
     SearchSession session(engine.get(), &backend, &responder,
                           TestSettings(1, 4), TimeManager::MoveBudget{}, root,
                           GoParams{.nodes = 4, .infinite = true},
-                          std::chrono::steady_clock::now(), &store);
+                          std::chrono::steady_clock::now());
     session.Start();
     SessionWaiter waiter(session);
     const bool entered = backend.WaitForCompute();
@@ -1143,11 +1037,6 @@ TEST(Lc5SearchTest, BlockedBackendStopAndAbortDrainReservations) {
     EXPECT_EQ(responder.bestmove_count.load(), abort ? 0u : 1u);
     backend.Release();
     waiter.Join();
-    // The evaluation was authorized before stop, so the owner backs up when
-    // it returns. The 3 waiters would select below the child and cancel.
-    EXPECT_EQ(store.loads, 1u);
-    // Evaluations are not stored; only evicted nodes are.
-    EXPECT_EQ(store.stored, 0u);
     // The setup install plus the owner's late backup.
     const NodeSummary root_stats = engine->GetNodeSummary(root.key);
     EXPECT_EQ(root_stats.visits, 2u);
@@ -1167,61 +1056,6 @@ TEST(Lc5SearchTest, BlockedBackendStopAndAbortDrainReservations) {
   }
 }
 
-TEST(Lc5SearchTest, SavedGraphRestoresWithStatisticsInFreshGraph) {
-  ControlledBackend backend;
-  const auto root = Origin();
-  auto saved_engine = MakeTestEngine();
-  RecordingStore saved_store;
-  {
-    RecordingResponder responder;
-    SearchSession session(saved_engine.get(), &backend, &responder,
-                          TestSettings(), TimeManager::MoveBudget{}, root,
-                          GoParams{.nodes = 3},
-                          std::chrono::steady_clock::now(), &saved_store);
-    session.Start();
-    session.Wait();
-    ExpectIdleFinalOutput(responder, 3);
-    EXPECT_EQ(saved_store.stored, 0u);
-  }
-  const NodeSummary saved = saved_engine->GetNodeSummary(root.key);
-  ASSERT_EQ(saved.visits, 3u);
-  const size_t saved_size = saved_engine->GetGraphSize();
-  Metrics evict_metrics;
-  ASSERT_EQ(saved_engine->Evict(&saved_store, saved_size, NodeKey{~0ull},
-                                &evict_metrics),
-            saved_size);
-
-  // A fresh graph restores the root (visits >= 2) with its statistics instead
-  // of evaluating it, and the new visit goes below it. Single-visit children
-  // were dropped in place without writing to the store.
-  auto engine = MakeTestEngine();
-  RecordingStore store;
-  store.entries = saved_store.entries;
-  EXPECT_EQ(store.entries.size(), 1u);
-  EXPECT_TRUE(store.entries.contains(root.key));
-  const size_t evaluated = backend.inputs.load();
-
-  RecordingResponder responder;
-  SearchSession session(engine.get(), &backend, &responder, TestSettings(),
-                        TimeManager::MoveBudget{}, root, GoParams{.nodes = 1},
-                        std::chrono::steady_clock::now(), &store);
-  session.Start();
-  session.Wait();
-  ExpectIdleFinalOutput(responder, 1);
-  const auto& final = responder.thinking.back();
-  EXPECT_GE(CommentMetric(final, "store_hit"), 1u);
-  EXPECT_EQ(CommentMetric(final, "restored"),
-            CommentMetric(final, "store_hit"));
-  const NodeSummary stats = engine->GetNodeSummary(root.key);
-  ASSERT_TRUE(stats.materialized);
-  EXPECT_EQ(stats.visits, saved.visits + 1);
-  EXPECT_EQ(stats.edges, saved.edges);
-  // Saved nodes are restored too; the visit ends at the first node that was
-  // never materialized, which is the only new evaluation.
-  EXPECT_EQ(backend.inputs.load(), evaluated + 1);
-  ExpectNoLeakedReservations(*engine);
-}
-
 TEST(Lc5SearchTest, RootBootstrapFlushesDependencyWithoutWaitingForTimer) {
   // A positive one-minute delay cannot be the reason this bootstrap flushes.
   for (const int delay : {0, 60000}) {
@@ -1234,7 +1068,7 @@ TEST(Lc5SearchTest, RootBootstrapFlushesDependencyWithoutWaitingForTimer) {
     settings.max_batch_delay_ms = delay;
     SearchSession session(engine.get(), &backend, &responder, settings,
                           TimeManager::MoveBudget{}, root, GoParams{.nodes = 1},
-                          std::chrono::steady_clock::now(), nullptr);
+                          std::chrono::steady_clock::now());
     session.Start();
     SessionWaiter waiter(session);
     const bool entered = backend.WaitForCompute();
@@ -1254,36 +1088,6 @@ TEST(Lc5SearchTest, RootBootstrapFlushesDependencyWithoutWaitingForTimer) {
     EXPECT_EQ(backend.batch_sizes, (std::vector<size_t>{1}));
     ExpectNoLeakedReservations(*engine);
   }
-}
-
-TEST(Lc5SearchTest, StoreBatchLoadsAllGatheredLeavesAndEvaluatesMisses) {
-  auto engine = MakeTestEngine();
-  BlockingStore store(/*blocked_load=*/1, /*block_persistence=*/false);
-  ControlledBackend backend(ControlledBackend::Cache::kNone, true);
-  RecordingResponder responder;
-  const auto root = Origin();
-  InsertUniformRootChildren(*engine, root, 2);
-  auto settings = TestSettings(1, 4);
-  settings.minibatch_size = 2;
-  SearchSession session(engine.get(), &backend, &responder, settings,
-                        TimeManager::MoveBudget{}, root, GoParams{.nodes = 2},
-                        std::chrono::steady_clock::now(), &store);
-  session.Start();
-  const bool loading = store.load.WaitForArrival();
-  if (!loading) session.Abort();
-  store.Release();
-  const bool computing = backend.WaitForCompute();
-  if (!computing) session.Abort();
-  backend.Release();
-  session.Wait();
-  ASSERT_TRUE(loading);
-  ASSERT_TRUE(computing);
-  ExpectIdleFinalOutput(responder, 3);
-  EXPECT_EQ(store.recording.loads, 2u);
-  EXPECT_EQ(store.recording.stored, 0u);
-  EXPECT_EQ(backend.batch_sizes, (std::vector<size_t>{2}));
-  EXPECT_EQ(CommentMetric(responder.thinking.back(), "batches"), 1u);
-  ExpectNoLeakedReservations(*engine);
 }
 
 TEST(Lc5SearchTest, DoubleBufferedEvaluatorsOverlapWholeBatchesWithMixedCache) {
@@ -1315,7 +1119,7 @@ TEST(Lc5SearchTest, DoubleBufferedEvaluatorsOverlapWholeBatchesWithMixedCache) {
     SearchSession session(engine.get(), &backend, &responder, settings,
                           TimeManager::MoveBudget{}, root,
                           GoParams{.nodes = test.nodes},
-                          std::chrono::steady_clock::now(), nullptr);
+                          std::chrono::steady_clock::now());
     session.Start();
     const bool computing = backend.WaitForCompute(test.evaluators);
     if (!computing) session.Abort();
@@ -1360,92 +1164,6 @@ TEST(Lc5SearchTest, DoubleBufferedEvaluatorsOverlapWholeBatchesWithMixedCache) {
   }
 }
 
-TEST(Lc5SearchTest, BlockedStoreLoadsDrainAfterStopOrAbort) {
-  for (const bool hit : {false, true}) {
-    for (const bool abort : {false, true}) {
-      SCOPED_TRACE(hit);
-      SCOPED_TRACE(abort);
-      auto engine = MakeTestEngine();
-      BlockingStore store;
-      ControlledBackend backend(ControlledBackend::Cache::kAll);
-      RecordingResponder responder;
-      const auto root = Origin();
-      const auto move = root.history.Last().GetBoard().GenerateLegalMoves()[0];
-      engine->InsertNode(root.key, {.moves = {move}, .priors = {1.0f}});
-      auto child = root;
-      child.history.Append(move);
-      child.key = MakeNodeKey(child.history, 7);
-      if (hit) {
-        auto donor = MakeTestEngine();
-        RecordingStore donor_store;
-        auto legal = child.history.Last().GetBoard().GenerateLegalMoves();
-        absl::c_sort(
-            legal, [](Move a, Move b) { return a.raw_data() < b.raw_data(); });
-        donor->InsertNode(
-            child.key,
-            {.leaf = {.q = 0.75f, .d = 0.25f, .m = 7.0f},
-             .moves = {legal.begin(), legal.end()},
-             .priors = std::vector<float>(legal.size(), 1.0f / legal.size())});
-        GiveExtraVisit(*donor, child, {.q = -0.75f, .d = 0.25f, .m = 7.0f});
-        Metrics evict_metrics;
-        ASSERT_EQ(donor->Evict(&donor_store, 1, root.key, &evict_metrics), 1u);
-        store.recording.entries = donor_store.entries;
-      }
-      SearchSession session(engine.get(), &backend, &responder,
-                            TestSettings(1, 4), TimeManager::MoveBudget{}, root,
-                            GoParams{.nodes = 4, .infinite = true},
-                            std::chrono::steady_clock::now(), &store);
-      session.Start();
-      SessionWaiter waiter(session);
-      const bool loading = store.load.WaitForArrival();
-      if (loading) {
-        EXPECT_EQ(backend.inputs.load(), 0u);
-      }
-      if (abort || !loading) {
-        session.Abort();
-      } else {
-        session.Stop();
-        EXPECT_TRUE(responder.WaitForBestmove());
-      }
-      EXPECT_FALSE(waiter.IsDone());
-      store.load.Release();
-      store.Release();
-      waiter.Join();
-      ASSERT_TRUE(loading);
-      // A load already running at stop completes: on a hit, the node is
-      // restored, but a restored node has nothing new to back up, so the
-      // owner and the waiters all cancel. A miss is never evaluated.
-      EXPECT_EQ(store.recording.loads, 1u);
-      EXPECT_EQ(store.recording.stored, 0u);
-      EXPECT_EQ(backend.inputs.load(), 0u);
-      EXPECT_EQ(backend.computes.load(), 0u);
-      EXPECT_EQ(store.recording.entries.contains(child.key), hit);
-      EXPECT_EQ(engine->ContainsNode(child.key), hit);
-      if (hit) {
-        EXPECT_EQ(engine->GetNodeSummary(child.key).visits, 2u);
-        ThinkingInfo info;
-        engine->FillThinkingInfo(child, info);
-        ASSERT_TRUE(info.score.has_value());
-        EXPECT_EQ(*info.score, CentipawnsFromQ(0.75f));
-      }
-      // Only the setup install.
-      const NodeSummary root_stats = engine->GetNodeSummary(root.key);
-      EXPECT_EQ(root_stats.visits, 1u);
-      EXPECT_EQ(root_stats.best_edge_visits, 0u);
-      if (abort) {
-        EXPECT_TRUE(responder.bestmoves.empty());
-        EXPECT_TRUE(
-            absl::c_none_of(responder.thinking, [](const ThinkingInfo& info) {
-              return info.comment.ends_with(" final");
-            }));
-      } else {
-        ExpectFinalOutput(responder, 1);
-      }
-      ExpectNoLeakedReservations(*engine);
-    }
-  }
-}
-
 TEST(Lc5SearchTest, WholeBatchPackingFillsExactTargetAndStopsCleanly) {
   // Position with > 130 legal moves so up to 60 visits fan out 1-to-1.
   constexpr std::string_view kWideFen =
@@ -1468,7 +1186,7 @@ TEST(Lc5SearchTest, WholeBatchPackingFillsExactTargetAndStopsCleanly) {
     SearchSession session(engine.get(), &backend, &responder, settings,
                           TimeManager::MoveBudget{}, root,
                           GoParams{.nodes = nodes},
-                          std::chrono::steady_clock::now(), nullptr);
+                          std::chrono::steady_clock::now());
     session.Start();
     SessionWaiter waiter(session);
     const bool computing = backend.WaitForCompute(evaluators);
@@ -1504,7 +1222,7 @@ TEST(Lc5SearchTest, AuthorizedEvaluationsBackUpToRootAfterStop) {
   InsertUniformRootChildren(*engine, root, 20);
   SearchSession session(engine.get(), &backend, &responder, TestSettings(4, 20),
                         TimeManager::MoveBudget{}, root, GoParams{.nodes = 20},
-                        std::chrono::steady_clock::now(), nullptr);
+                        std::chrono::steady_clock::now());
   session.Start();
   SessionWaiter waiter(session);
   // One authorized batch of four children is computing; the other visits are
@@ -1539,7 +1257,7 @@ TEST(Lc5SearchTest, StopDuringAddInputKeepsOnlyImmediateResults) {
   settings.minibatch_size = 32;
   SearchSession session(engine.get(), &backend, &responder, settings,
                         TimeManager::MoveBudget{}, root, GoParams{.nodes = 4},
-                        std::chrono::steady_clock::now(), nullptr);
+                        std::chrono::steady_clock::now());
   session.Start();
   SessionWaiter waiter(session);
   // The first job has an immediate hit and an AddInput that will enqueue only
@@ -1581,7 +1299,7 @@ TEST(Lc5SearchTest, SingleBatchPacksFullOddTargetWithoutRemainder) {
   settings.max_collision_visits_scaling_end = 0;
   SearchSession session(engine.get(), &backend, &responder, settings,
                         TimeManager::MoveBudget{}, root, GoParams{.nodes = 18},
-                        std::chrono::steady_clock::now(), nullptr);
+                        std::chrono::steady_clock::now());
   session.Start();
   const bool computing = backend.WaitForCompute();
   session.Stop();
@@ -1605,7 +1323,7 @@ TEST(Lc5SearchTest, AbortOverridesRepeatedStopBeforeCommitment) {
   const auto root = Origin();
   SearchSession session(engine.get(), &backend, &responder, TestSettings(),
                         TimeManager::MoveBudget{}, root, GoParams{.nodes = 4},
-                        std::chrono::steady_clock::now(), nullptr);
+                        std::chrono::steady_clock::now());
   session.Stop();
   session.Stop();
   session.Abort();
@@ -1620,139 +1338,6 @@ TEST(Lc5SearchTest, AbortOverridesRepeatedStopBeforeCommitment) {
   EXPECT_EQ(engine->GetGraphSize(), 0u);
 }
 
-TEST(Lc5SearchTest, BlockedEvictionDoesNotDelayPartialBatch) {
-  auto engine = MakeTestEngine();
-  BlockingStore store;
-  ControlledBackend backend(ControlledBackend::Cache::kNone, true);
-  RecordingResponder responder;
-  const auto root = Origin();
-  const auto legal = root.history.Last().GetBoard().GenerateLegalMoves();
-  // As in RespondsBeforeBlockedEvictionDrains: the sibling is evicted while
-  // the one visit evaluates the first edge's child.
-  engine->InsertNode(root.key,
-                     {.moves = {legal[0], legal[1]}, .priors = {0.9f, 0.1f}});
-  auto sibling = root;
-  sibling.history.Append(legal[1]);
-  sibling.key = MakeNodeKey(sibling.history, 7);
-  const auto sibling_legal =
-      sibling.history.Last().GetBoard().GenerateLegalMoves();
-  engine->InsertNode(sibling.key, {.leaf = {.q = 0.5f, .d = 0.0f, .m = 0.0f},
-                                   .moves = {sibling_legal[0]},
-                                   .priors = {1.0f}});
-  GiveExtraVisit(*engine, sibling);
-  auto settings = TestSettings(1, 1);
-  settings.graph_node_limit = 1;
-  settings.eval_threads = 2;
-  // The one-item batch can only flush on starvation, not at the 1-minute
-  // deadline (WaitForCompute times out in 5s if starvation is missed).
-  settings.max_batch_delay_ms = 60'000;
-  bool persisting = false;
-  bool computing = false;
-  {
-    SearchSession session(engine.get(), &backend, &responder, settings,
-                          TimeManager::MoveBudget{}, root, GoParams{.nodes = 1},
-                          std::chrono::steady_clock::now(), &store);
-    session.Start();
-    persisting = store.persist.WaitForArrival();
-    store.load.Release();
-    computing = backend.WaitForCompute();
-    // Stop flushes the batch even if starvation was missed.
-    session.Stop();
-    store.Release();
-    backend.Release();
-    session.Wait();
-  }
-  ASSERT_TRUE(persisting);
-  EXPECT_TRUE(computing);
-  EXPECT_EQ(backend.batch_sizes, (std::vector<size_t>{1}));
-  ExpectNoLeakedReservations(*engine);
-}
-
-TEST(Lc5SearchTest, RespondsBeforeBlockedEvictionDrains) {
-  auto engine = MakeTestEngine();
-  BlockingStore store(0);
-  ControlledBackend backend(ControlledBackend::Cache::kNone, true);
-  RecordingResponder responder;
-  const auto root = Origin();
-  const auto legal = root.history.Last().GetBoard().GenerateLegalMoves();
-  // The one visit takes the first edge and blocks in the backend; the
-  // sibling below the second edge is the node to evict.
-  engine->InsertNode(root.key,
-                     {.moves = {legal[0], legal[1]}, .priors = {0.9f, 0.1f}});
-  auto sibling = root;
-  sibling.history.Append(legal[1]);
-  sibling.key = MakeNodeKey(sibling.history, 7);
-  const auto sibling_legal =
-      sibling.history.Last().GetBoard().GenerateLegalMoves();
-  engine->InsertNode(sibling.key, {.leaf = {.q = 0.5f, .d = 0.0f, .m = 0.0f},
-                                   .moves = {sibling_legal[0]},
-                                   .priors = {1.0f}});
-  GiveExtraVisit(*engine, sibling);
-  auto settings = TestSettings(1, 1);
-  settings.graph_node_limit = 1;
-  bool persisting = false;
-  bool computing = false;
-  bool responding = false;
-  {
-    SearchSession session(engine.get(), &backend, &responder, settings,
-                          TimeManager::MoveBudget{}, root, GoParams{.nodes = 1},
-                          std::chrono::steady_clock::now(), &store);
-    session.Start();
-    SessionWaiter waiter(session);
-    persisting = store.persist.WaitForArrival();
-    computing = backend.WaitForCompute();
-    session.Stop();
-    responding = responder.WaitForBestmove();
-    EXPECT_FALSE(waiter.IsDone());
-    store.Release();
-    backend.Release();
-    waiter.Join();
-  }
-  ASSERT_TRUE(persisting);
-  ASSERT_TRUE(computing);
-  ASSERT_TRUE(responding);
-  ExpectFinalOutput(responder, 1);
-  // Stored before it was erased.
-  EXPECT_TRUE(store.recording.entries.contains(sibling.key));
-  EXPECT_FALSE(engine->ContainsNode(sibling.key));
-  EXPECT_TRUE(engine->ContainsNode(root.key));
-  ExpectNoLeakedReservations(*engine);
-}
-
-TEST(Lc5SearchTest, EvictionKeepsGraphSmallAndLosesNoVisits) {
-  for (const int threads : {1, 3}) {
-    SCOPED_TRACE(threads);
-    auto engine = MakeTestEngine();
-    MemoryNodeStore store;
-    ControlledBackend backend;
-    RecordingResponder responder;
-    const auto root = Origin();
-    auto settings = TestSettings(threads, 8);
-    settings.graph_node_limit = 16;
-    {
-      SearchSession session(engine.get(), &backend, &responder, settings,
-                            TimeManager::MoveBudget{}, root, GoParams{.nodes = 3000},
-                            std::chrono::steady_clock::now(), &store);
-      session.Start();
-      session.Wait();
-    }
-    ExpectIdleFinalOutput(responder, 3000);
-    const auto& final = responder.thinking.back();
-    EXPECT_GT(CommentMetric(final, "evicted"), 0u);
-    EXPECT_GT(CommentMetric(final, "restored"), 0u);
-    EXPECT_EQ(CommentMetric(final, "restored"),
-              CommentMetric(final, "store_hit"));
-    // Every completed visit reached the root, which is never evicted.
-    const NodeSummary stats = engine->GetNodeSummary(root.key);
-    ASSERT_TRUE(stats.materialized);
-    EXPECT_EQ(stats.visits, 3000u);
-    EXPECT_GT(stats.best_edge_visits, 0u);
-    // Far fewer nodes than visits stay in RAM.
-    EXPECT_LT(engine->GetGraphSize(), 3000u / 4);
-    ExpectNoLeakedReservations(*engine);
-  }
-}
-
 TEST(Lc5SearchTest, SingleNodeSearchPlaysTopPriorMove) {
   auto engine = MakeTestEngine();
   ControlledBackend backend;
@@ -1762,7 +1347,7 @@ TEST(Lc5SearchTest, SingleNodeSearchPlaysTopPriorMove) {
       Origin("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1");
   SearchSession session(engine.get(), &backend, &responder, TestSettings(),
                         TimeManager::MoveBudget{}, root, GoParams{.nodes = 1},
-                        std::chrono::steady_clock::now(), nullptr);
+                        std::chrono::steady_clock::now());
   session.Start();
   session.Wait();
   ExpectIdleFinalOutput(responder, 1);
@@ -1785,7 +1370,7 @@ TEST(Lc5SearchTest, FreshRootStoppedBeforeStartStillEvaluatesRootOnce) {
   const auto root = Origin();
   SearchSession session(engine.get(), &backend, &responder, TestSettings(),
                         TimeManager::MoveBudget{}, root, GoParams{},
-                        std::chrono::steady_clock::now(), nullptr);
+                        std::chrono::steady_clock::now());
   session.Stop();
   session.Start();
   session.Wait();
@@ -1889,7 +1474,7 @@ TEST(Lc5SearchTest, ThinkingInfoEmittedOnDepthSeldepthAndBestMoveChanges) {
   backend.blocked_input = 2;
   SearchSession session(engine.get(), &backend, &responder, TestSettings(1, 1),
                         TimeManager::MoveBudget{}, root, GoParams{.infinite = true},
-                        std::chrono::steady_clock::now(), nullptr);
+                        std::chrono::steady_clock::now());
   session.Start();
 
   // Visit 1 evaluates m0's child with +0.8 for opponent (-0.8 for root) and
@@ -1924,39 +1509,6 @@ TEST(Lc5SearchTest, ThinkingInfoEmittedOnDepthSeldepthAndBestMoveChanges) {
   ExpectNoLeakedReservations(*engine);
 }
 
-TEST(Lc5SearchTest, SingleVisitEvictionsBypassNodeStore) {
-  auto engine = MakeTestEngine();
-  const auto root = Origin();
-  const auto children = InsertUniformRootChildren(*engine, root, 4);
-  // Give only children[0] a second visit; children[1..3] stay at visits == 1.
-  for (const auto& child : children) {
-    const auto legal = child.history.Last().GetBoard().GenerateLegalMoves();
-    ASSERT_TRUE(engine->InsertNode(
-        child.key, {.moves = {legal[0]}, .priors = {1.0f}}));
-  }
-  GiveExtraVisit(*engine, children[0]);
-  ASSERT_EQ(engine->GetNodeSummary(children[0].key).visits, 2u);
-  ASSERT_EQ(engine->GetNodeSummary(children[1].key).visits, 1u);
-
-  RecordingStore store;
-  Metrics metrics;
-  size_t total_evicted = 0;
-  while (const size_t n = engine->Evict(&store, 10, root.key, &metrics)) {
-    total_evicted += n;
-  }
-  EXPECT_EQ(total_evicted, 4u);
-  EXPECT_EQ(engine->GetGraphSize(), 1u);
-  EXPECT_TRUE(engine->ContainsNode(root.key));
-  EXPECT_EQ(metrics.nodes_evicted.load(), 4u);
-  EXPECT_EQ(metrics.nodes_stored.load(), 1u);
-  EXPECT_EQ(store.stored, 1u);
-  EXPECT_TRUE(store.entries.contains(children[0].key));
-  for (size_t i = 1; i < children.size(); ++i) {
-    EXPECT_FALSE(store.entries.contains(children[i].key));
-  }
-  ExpectNoLeakedReservations(*engine);
-}
-
 TEST(Lc5SearchTest, RamOnlyEvictionKeepsGraphBoundedWithoutStore) {
   for (const int threads : {1, 3}) {
     SCOPED_TRACE(threads);
@@ -1969,15 +1521,13 @@ TEST(Lc5SearchTest, RamOnlyEvictionKeepsGraphBoundedWithoutStore) {
     {
       SearchSession session(engine.get(), &backend, &responder, settings,
                             TimeManager::MoveBudget{}, root, GoParams{.nodes = 3000},
-                            std::chrono::steady_clock::now(), nullptr);
+                            std::chrono::steady_clock::now());
       session.Start();
       session.Wait();
     }
     ExpectIdleFinalOutput(responder, 3000);
     const auto& final = responder.thinking.back();
     EXPECT_GT(CommentMetric(final, "evicted"), 0u);
-    EXPECT_EQ(CommentMetric(final, "restored"), 0u);
-    EXPECT_EQ(CommentMetric(final, "store_hit"), 0u);
     const NodeSummary stats = engine->GetNodeSummary(root.key);
     ASSERT_TRUE(stats.materialized);
     EXPECT_EQ(stats.visits, 3000u);
@@ -1996,7 +1546,7 @@ TEST(Lc5SearchTest, MultiMoveEpochAdvancementDeadBranchEvictionAndIdleTrim) {
     RecordingResponder r0;
     SearchSession s0(engine.get(), &backend, &r0, TestSettings(),
                      TimeManager::MoveBudget{}, pos0, GoParams{.nodes = 10},
-                     std::chrono::steady_clock::now(), nullptr);
+                     std::chrono::steady_clock::now());
     s0.Start();
     s0.Wait();
     // Re-searching the same root must not advance the epoch or trigger stale
@@ -2004,25 +1554,23 @@ TEST(Lc5SearchTest, MultiMoveEpochAdvancementDeadBranchEvictionAndIdleTrim) {
     RecordingResponder r0_again;
     SearchSession s0_again(engine.get(), &backend, &r0_again, TestSettings(),
                            TimeManager::MoveBudget{}, pos0, GoParams{.nodes = 10},
-                           std::chrono::steady_clock::now(), nullptr);
+                           std::chrono::steady_clock::now());
     s0_again.Start();
     s0_again.Wait();
     const std::atomic<bool> is_stopping{false};
-    EXPECT_EQ(
-        engine->EvictStale(nullptr, 100, pos0.key, 0.9999f, nullptr, is_stopping),
-        0u);
+    EXPECT_EQ(engine->EvictStale(100, pos0.key, 0.9999f, nullptr, is_stopping),
+              0u);
 
     const auto pos1 =
         Origin("rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq - 0 1");
     RecordingResponder r1;
     SearchSession s1(engine.get(), &backend, &r1, TestSettings(),
                      TimeManager::MoveBudget{}, pos1, GoParams{.nodes = 10},
-                     std::chrono::steady_clock::now(), nullptr);
+                     std::chrono::steady_clock::now());
     s1.Start();
     s1.Wait();
-    EXPECT_GT(
-        engine->EvictStale(nullptr, 100, pos1.key, 0.9999f, nullptr, is_stopping),
-        0u);
+    EXPECT_GT(engine->EvictStale(100, pos1.key, 0.9999f, nullptr, is_stopping),
+              0u);
     EXPECT_FALSE(engine->ContainsNode(pos0.key));
     EXPECT_TRUE(engine->ContainsNode(pos1.key));
     ExpectNoLeakedReservations(*engine);
@@ -2036,7 +1584,7 @@ TEST(Lc5SearchTest, MultiMoveEpochAdvancementDeadBranchEvictionAndIdleTrim) {
     const auto root = Origin();
     SearchSession session(engine.get(), &backend, &responder, TestSettings(),
                           TimeManager::MoveBudget{}, root, GoParams{.nodes = 95},
-                          std::chrono::steady_clock::now(), nullptr);
+                          std::chrono::steady_clock::now());
     session.Start();
     session.Wait();
     const size_t before = engine->GetGraphSize();
@@ -2044,7 +1592,6 @@ TEST(Lc5SearchTest, MultiMoveEpochAdvancementDeadBranchEvictionAndIdleTrim) {
 
     {
       EvictionWorker worker({.algorithm = engine.get(),
-                             .store = nullptr,
                              .keep = root.key,
                              .max_graph_size = 100});
       worker.StartIdleEviction();
@@ -2069,7 +1616,7 @@ TEST(Lc5SearchTest, MultiMoveEpochAdvancementDeadBranchEvictionAndIdleTrim) {
     RecordingResponder r0;
     SearchSession s0(engine.get(), &backend, &r0, TestSettings(),
                      TimeManager::MoveBudget{}, pos0, GoParams{.nodes = 120},
-                     std::chrono::steady_clock::now(), nullptr);
+                     std::chrono::steady_clock::now());
     s0.Start();
     s0.Wait();
     ASSERT_GT(engine->GetGraphSize(), 100u);
@@ -2082,13 +1629,12 @@ TEST(Lc5SearchTest, MultiMoveEpochAdvancementDeadBranchEvictionAndIdleTrim) {
     RecordingResponder r1;
     SearchSession s1(engine.get(), &backend, &r1, TestSettings(),
                      TimeManager::MoveBudget{}, pos1, GoParams{.nodes = 10},
-                     std::chrono::steady_clock::now(), nullptr);
+                     std::chrono::steady_clock::now());
     s1.Start();
     s1.Wait();
 
     {
       EvictionWorker worker({.algorithm = engine.get(),
-                             .store = nullptr,
                              .keep = pos1.key,
                              .max_graph_size = 10'000,
                              .min_recall = 0.9999f});
@@ -2106,7 +1652,7 @@ TEST(Lc5SearchTest, MultiMoveEpochAdvancementDeadBranchEvictionAndIdleTrim) {
     ExpectNoLeakedReservations(*engine);
   }
 
-  // 3. Multi-move Lc5Engine game with RAM-only eviction and idle pre-eviction:
+  // 3. Multi-move Lc5Engine game with eviction and idle pre-eviction:
   //    dead branches from >= 4 moves ago evict first and idle trims to <= 80%.
   {
     OptionsParser parser;
@@ -2115,7 +1661,6 @@ TEST(Lc5SearchTest, MultiMoveEpochAdvancementDeadBranchEvictionAndIdleTrim) {
     parser.SetUciOption("Threads", "1");
     parser.SetUciOption("EvalThreads", "1");
     parser.SetUciOption("MaxActiveVisits", "4");
-    parser.SetUciOption("Lc5NodeStore", "none");
     parser.SetUciOption("Lc5GraphNodeLimit", "100");
     ControlledBackend backend;
     RecordingResponder responder;
@@ -2146,29 +1691,6 @@ TEST(Lc5SearchTest, MultiMoveEpochAdvancementDeadBranchEvictionAndIdleTrim) {
     engine.WaitSearch();
     EXPECT_LE(CommentMetric(responder.thinking.back(), "graph"), 82u);
   }
-}
-
-TEST(Lc5SearchTest, EngineUsesMemoryNodeStoreWhenConfigured) {
-  OptionsParser parser;
-  Settings::Populate(&parser);
-  PopulatePolicyOptions(&parser);
-  parser.SetUciOption("Threads", "2");
-  parser.SetUciOption("EvalThreads", "1");
-  parser.SetUciOption("MaxActiveVisits", "8");
-  parser.SetUciOption("Lc5NodeStore", "memory");
-  parser.SetUciOption("Lc5GraphNodeLimit", "16");
-  ControlledBackend backend;
-  RecordingResponder responder;
-  Lc5Engine engine(&responder, &parser.GetOptionsDict());
-  engine.SetBackend(&backend);
-  engine.SetPosition(
-      {.startpos = Position::FromFen(ChessBoard::kStartposFen), .moves = {}});
-  engine.StartClock();
-  engine.StartSearch(GoParams{.nodes = 1000});
-  engine.WaitSearch();
-  ExpectIdleFinalOutput(responder, 1000);
-  EXPECT_GT(CommentMetric(responder.thinking.back(), "evicted"), 0u);
-  EXPECT_GT(CommentMetric(responder.thinking.back(), "stored"), 0u);
 }
 
 TEST(Lc5SearchTest, SingleActiveVisitWithCachedEvaluationsDoesNotHang) {
@@ -2229,7 +1751,7 @@ TEST(Lc5SearchTest, SingleActiveVisitWithCachedEvaluationsDoesNotHang) {
     settings.max_active_visits = 1;
     SearchSession session(engine.get(), &backend, &responder, settings,
                           TimeManager::MoveBudget{}, root, GoParams{.nodes = 1000},
-                          std::chrono::steady_clock::now(), nullptr);
+                          std::chrono::steady_clock::now());
     session.Start();
     session.Wait();
     ExpectIdleFinalOutput(responder, 1000);
@@ -2256,7 +1778,7 @@ TEST(Lc5SearchTest, WaiterLimitFlushesForcedLineAndFillsBroadBatch) {
     settings.active_visits_ratio = 0.01f;
     SearchSession session(engine.get(), &backend, &responder, settings,
                           TimeManager::MoveBudget{}, root, GoParams{.nodes = 32},
-                          std::chrono::steady_clock::now(), nullptr);
+                          std::chrono::steady_clock::now());
     session.Start();
     session.Wait();
     ExpectIdleFinalOutput(responder, 33);
@@ -2283,7 +1805,7 @@ TEST(Lc5SearchTest, WaiterLimitFlushesForcedLineAndFillsBroadBatch) {
     SearchSession session(engine.get(), &backend, &responder, settings,
                           TimeManager::MoveBudget{}, root,
                           GoParams{.nodes = 9, .infinite = true},
-                          std::chrono::steady_clock::now(), nullptr);
+                          std::chrono::steady_clock::now());
     session.Start();
     session.Wait();
     ExpectIdleFinalOutput(responder, 10);

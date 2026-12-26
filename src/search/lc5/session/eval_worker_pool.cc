@@ -61,33 +61,9 @@ void EvalWorkerPool::RunBlocking() {
 }
 
 void EvalWorkerPool::EvaluateBatch(std::unique_ptr<GatheredBatch> batch) {
-  if (!IsStopping()) {
-    // Store-miss follow-up batches arrive without a pre-populated computation;
-    // create the computation and enqueue inputs here.
-    if (!batch->computation) {
-      batch->computation = context_.backend.CreateComputation();
-      for (auto& leaf : batch->leaves) {
-        if (IsStopping()) break;
-        if (leaf.state != GatheredLeaf::State::kPending) continue;
-        const auto add_result = batch->computation->AddInput(
-            EvalPosition{.pos = leaf.recent_position_span(),
-                         .legal_moves = leaf.eval.moves},
-            EvalResultPtr{.q = &leaf.eval.leaf.q,
-                          .d = &leaf.eval.leaf.d,
-                          .m = &leaf.eval.leaf.m,
-                          .p = leaf.eval.priors});
-        if (add_result == BackendComputation::FETCHED_IMMEDIATELY) {
-          leaf.state = GatheredLeaf::State::kEvaluated;
-          context_.metrics.cache_hits.fetch_add(1, std::memory_order_relaxed);
-        } else {
-          leaf.state = GatheredLeaf::State::kQueued;
-        }
-      }
-    }
-
-    const size_t used =
-        batch->computation ? batch->computation->UsedBatchSize() : 0;
-    if (used > 0 && !IsStopping()) {
+  if (!IsStopping() && batch->computation) {
+    const size_t used = batch->computation->UsedBatchSize();
+    if (used > 0) {
       if (used < static_cast<size_t>(context_.settings.minibatch_size)) {
         context_.metrics.partial_starvation_flushes.fetch_add(
             1, std::memory_order_relaxed);
@@ -97,11 +73,7 @@ void EvalWorkerPool::EvaluateBatch(std::unique_ptr<GatheredBatch> batch) {
       context_.metrics.nn_evaluations.fetch_add(used,
                                                 std::memory_order_relaxed);
       batch->computation->ComputeBlocking();
-      for (auto& leaf : batch->leaves) {
-        if (leaf.state == GatheredLeaf::State::kQueued) {
-          leaf.state = GatheredLeaf::State::kEvaluated;
-        }
-      }
+      batch->is_evaluated = true;
     }
   }
   pending_or_active_eval_batches_count_.fetch_sub(1, std::memory_order_relaxed);

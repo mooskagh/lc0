@@ -948,7 +948,7 @@ TEST(Lc5PuctTest, PuctDagEvictedChildWithLooserBoundsDoesNotSpinOrClearProof) {
   ASSERT_TRUE(engine->GetNodeSummary(root.key).decided);
 
   // Evict `child` and `mate_leaf`, then re-materialize `child` as unproven.
-  ASSERT_EQ(engine->Evict(nullptr, 10, root.key, nullptr), 2u);
+  ASSERT_EQ(engine->Evict(10, root.key, nullptr), 2u);
   ASSERT_TRUE(engine->InsertNode(
       child.key, {.leaf = {.q = 0.0f}, .moves = {reply}, .priors = {1.0f}}));
 
@@ -1229,7 +1229,7 @@ TEST(Lc5PuctTest, GatherBatchUpsizesAncestorCollisionsAndCancelsBeforeReturn) {
   for (const auto& leaf : batch.leaves) {
     engine->CancelPath(leaf.path);
   }
-  EXPECT_EQ(engine->Evict(nullptr, 10, root.key, nullptr), 1u);
+  EXPECT_EQ(engine->Evict(10, root.key, nullptr), 1u);
 }
 
 TEST(Lc5PuctTest, GatherBatchRespectsOutOfOrderEvalCap) {
@@ -1405,7 +1405,7 @@ TEST(Lc5PuctTest, GatherBatchWorksWithMinimalPickEdgeToVisitPolicy) {
     engine.CancelPath(leaf.path);
   }
   // Zero leaked reservations: both materialized children can be evicted cleanly.
-  EXPECT_EQ(engine.Evict(nullptr, 10, root.key, nullptr), 2u);
+  EXPECT_EQ(engine.Evict(10, root.key, nullptr), 2u);
 }
 
 TEST(Lc5PuctTest, TwoFoldDescendsBuildsSubtreeAndDoesNotPingPong) {
@@ -1837,7 +1837,7 @@ TEST(Lc5PuctTest,
   EXPECT_EQ(metrics.two_fold_visits.load(), 2u);
   EXPECT_EQ(engine->GetNodeSummary(leaf1.key).visits, 2u);
   EXPECT_EQ(engine->GetNodeSummary(leaf1.key).best_edge_visits, 1u);
-  EXPECT_EQ(engine->Evict(nullptr, 10, root.key, nullptr), 4u);
+  EXPECT_EQ(engine->Evict(10, root.key, nullptr), 4u);
 }
 
 }  // namespace

@@ -51,7 +51,6 @@ void Lc5Engine::AbortAndWait() {
 void Lc5Engine::ClearGraph() {
   session_.reset();
   if (algorithm_) algorithm_->Clear();
-  if (node_store_) node_store_->Clear();
 }
 
 void Lc5Engine::SetBackend(Backend* backend) {
@@ -96,17 +95,11 @@ void Lc5Engine::StartSearch(const GoParams& params) {
   if (!algorithm_ || algorithm_policy_ != policy) {
     algorithm_ = MakeSearchAlgorithm(policy);
     algorithm_policy_ = policy;
-    node_store_.reset();
-    node_store_kind_ = NodeStoreKind::kNone;
   }
   algorithm_->Configure(*options_, backend_->GetAttributes());
   const Settings settings(*options_);
   const Settings::Resolved resolved =
       settings.Resolve(backend_->GetAttributes());
-  if (node_store_kind_ != resolved.node_store) {
-    node_store_ = MakeNodeStore(resolved.node_store);
-    node_store_kind_ = resolved.node_store;
-  }
   VisitOrigin root{
       .key = MakeNodeKey(*root_history_, settings.history_key_length()),
       .history = *root_history_};
@@ -117,8 +110,7 @@ void Lc5Engine::StartSearch(const GoParams& params) {
       root.history.Last().GetGamePly(), algorithm_->GetGraphSize() == 0, start);
   session_ = std::make_unique<SearchSession>(
       algorithm_.get(), backend_, uci_responder_, resolved,
-      std::move(time_budget), std::move(root), params, start,
-      node_store_.get());
+      std::move(time_budget), std::move(root), params, start);
   session_->Start();
 }
 

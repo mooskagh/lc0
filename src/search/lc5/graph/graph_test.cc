@@ -166,7 +166,8 @@ TEST(Lc5GraphTest, DuplicatePublicationDoesNotDisturbExistingNode) {
   EXPECT_EQ(node->stats.visits, 2u);
   graph.ReleaseEdge(key, move);
 
-  ASSERT_TRUE(graph.EraseNode(key, graph.SnapshotNode(key)->version));
+  ASSERT_EQ(
+      graph.EvictNodes(1, 1.0, /*current_epoch=*/0, /*keep=*/NodeKey{999}), 1u);
   EXPECT_FALSE(graph.ContainsNode(key));
   EXPECT_TRUE(graph.InsertNode(key, replacement));
 
@@ -250,22 +251,6 @@ TEST(Lc5GraphTest, ProvenBoundsGoUpAndStopSelectionWhenAsked) {
   EXPECT_EQ(graph.SnapshotNode(parent)->tried[0].in_flight, 0u);
 }
 
-TEST(Lc5GraphTest, RecreatedNodeGetsNewVersion) {
-  Graph graph;
-  const NodeKey key{123};
-  const NodeEval eval{.moves = {M(kFileA, kFileA)}, .priors = {1.0f}};
-  graph.InsertNode(key, eval);
-  const uint32_t first_version = graph.SnapshotNode(key)->version;
-  ASSERT_TRUE(graph.EraseNode(key, first_version));
-  EXPECT_FALSE(graph.SnapshotNode(key));
-
-  graph.InsertNode(key, eval);
-  EXPECT_GT(graph.SnapshotNode(key)->version, first_version);
-  const auto selected = graph.SelectAndReserveEdge(key, TestParams(), false);
-  EXPECT_EQ(selected.status, SelectResult::kEdgeSelected);
-  EXPECT_EQ(TriedAt(*graph.SnapshotNode(key), 0).in_flight, 1u);
-}
-
 TEST(Lc5GraphTest, SizeCountsEvalInsertionAndSuccessfulErasure) {
   Graph graph;
   NodeKey key{123};
@@ -274,19 +259,19 @@ TEST(Lc5GraphTest, SizeCountsEvalInsertionAndSuccessfulErasure) {
   EXPECT_EQ(graph.Size(), 1u);
   EXPECT_FALSE(graph.InsertNode(key, eval));
   EXPECT_EQ(graph.Size(), 1u);
-  EXPECT_FALSE(graph.EraseNode(NodeKey{456}, 0));
+  EXPECT_EQ(graph.EvictNodes(1, 1.0, /*current_epoch=*/0, /*keep=*/key), 0u);
   EXPECT_EQ(graph.Size(), 1u);
-  const uint32_t version = graph.SnapshotNode(key)->version;
-  EXPECT_TRUE(graph.EraseNode(key, version));
+  EXPECT_EQ(
+      graph.EvictNodes(1, 1.0, /*current_epoch=*/0, /*keep=*/NodeKey{999}), 1u);
   EXPECT_EQ(graph.Size(), 0u);
-  EXPECT_FALSE(graph.EraseNode(key, version));
+  EXPECT_EQ(
+      graph.EvictNodes(1, 1.0, /*current_epoch=*/0, /*keep=*/NodeKey{999}), 0u);
   EXPECT_EQ(graph.Size(), 0u);
   EXPECT_TRUE(graph.InsertNode(key, eval));
   EXPECT_EQ(graph.Size(), 1u);
   EXPECT_TRUE(graph.InsertNode(NodeKey{456}, eval));
   EXPECT_EQ(graph.Size(), 2u);
-  EXPECT_TRUE(
-      graph.EraseNode(NodeKey{456}, graph.SnapshotNode(NodeKey{456})->version));
+  EXPECT_EQ(graph.EvictNodes(1, 1.0, /*current_epoch=*/0, /*keep=*/key), 1u);
   EXPECT_EQ(graph.Size(), 1u);
 }
 
@@ -301,18 +286,14 @@ TEST(Lc5GraphTest, ClearResetsSizeAndAllowsReuse) {
   EXPECT_EQ(graph.Size(), 32u);
   graph.Clear();
   EXPECT_EQ(graph.Size(), 0u);
-  const auto after_clear = graph.EvictNodes(64, 1.0, 0, NodeKey{999},
-                                            /*collect_for_store=*/false);
-  EXPECT_EQ(after_clear.erased_count, 0u);
-  EXPECT_TRUE(after_clear.nodes_to_store.empty());
+  EXPECT_EQ(graph.EvictNodes(64, 1.0, 0, NodeKey{999}), 0u);
   graph.Clear();
   EXPECT_EQ(graph.Size(), 0u);
   EXPECT_TRUE(graph.InsertNode(NodeKey{0}, eval));
   EXPECT_EQ(graph.Size(), 1u);
   graph.InsertNode(NodeKey{1}, eval);
   EXPECT_EQ(graph.Size(), 2u);
-  EXPECT_TRUE(
-      graph.EraseNode(NodeKey{0}, graph.SnapshotNode(NodeKey{0})->version));
+  EXPECT_EQ(graph.EvictNodes(1, 1.0, 0, NodeKey{1}), 1u);
   EXPECT_EQ(graph.Size(), 1u);
   graph.Clear();
   EXPECT_EQ(graph.Size(), 0u);
@@ -520,82 +501,6 @@ TEST(Lc5GraphTest, IncomingParentsKeepIndependentEdgeStatistics) {
   EXPECT_EQ(TriedAt(*graph.SnapshotNode(NodeKey{2}), 0).stats.visits, 0u);
 }
 
-// A node with two of its three edges tried, visits and proven bounds.
-Graph::Node BackedUpNode(Graph& graph, NodeKey key) {
-  graph.InsertNode(
-      key, {.leaf = {.q = 0.5f, .d = 0.25f, .m = 6.0f},
-            .moves = {M(kFileA, kFileA), M(kFileB, kFileB), M(kFileC, kFileC)},
-            .priors = {0.5f, 0.3f, 0.2f}});
-  const auto params = TestParams();
-  for (int i = 0; i < 2; ++i) {
-    const auto selected = graph.SelectAndReserveEdge(key, params, false);
-    EXPECT_EQ(selected.status, SelectResult::kEdgeSelected);
-    graph.BackupThroughEdge(key, selected.move,
-                            TestPolicy::MakeLeafBackup(
-                                {.q = -0.75f, .d = 0.25f, .m = 3.0f}, i == 0));
-  }
-  return *graph.SnapshotNode(key);
-}
-
-TEST(Lc5GraphTest, RestoreKeepsStatisticsUnderANewVersion) {
-  Graph graph;
-  const NodeKey key{42};
-  const auto original = BackedUpNode(graph, key);
-  ASSERT_TRUE(graph.EraseNode(key, original.version));
-  EXPECT_EQ(graph.Size(), 0u);
-
-  auto restored = original;
-  restored.in_flight = 3;
-  restored.tried[0].in_flight = 3;
-  EXPECT_TRUE(graph.InsertNode(key, restored));
-  EXPECT_EQ(graph.Size(), 1u);
-  // Duplicate restore is rejected.
-  EXPECT_FALSE(graph.InsertNode(key, restored));
-  EXPECT_EQ(graph.Size(), 1u);
-
-  const auto node = graph.SnapshotNode(key);
-  ASSERT_TRUE(node);
-  EXPECT_GT(node->version, original.version);
-  EXPECT_EQ(node->in_flight, 0u);
-  EXPECT_EQ(node->stats.visits, original.stats.visits);
-  EXPECT_EQ(node->stats.Q(), original.stats.Q());
-  ASSERT_EQ(node->tried.size(), original.tried.size());
-  EXPECT_EQ(node->tried[0].in_flight, 0u);
-  EXPECT_EQ(node->tried[0].stats.visits, original.tried[0].stats.visits);
-  // A stale eviction for the old version is rejected.
-  EXPECT_FALSE(graph.EraseNode(key, original.version));
-  EXPECT_TRUE(graph.BackupLeaf(
-      key,
-      TestPolicy::MakeLeafBackup({.q = 0.0f, .d = 1.0f, .m = 0.0f}, false)));
-  EXPECT_EQ(graph.SnapshotNode(key)->stats.visits, original.stats.visits + 1);
-}
-
-TEST(Lc5GraphTest, EraseNodeRefusesAfterAnyChange) {
-  Graph graph;
-  const NodeKey key{42};
-  const auto params = TestParams();
-  auto node = BackedUpNode(graph, key);
-  // A backup.
-  graph.BackupLeaf(key, TestPolicy::MakeLeafBackup(
-                            {.q = 0.0f, .d = 1.0f, .m = 0.0f}, false));
-  EXPECT_FALSE(graph.EraseNode(key, node.version));
-  // A reservation, which also makes the node not evictable.
-  node = *graph.SnapshotNode(key);
-  const auto selected = graph.SelectAndReserveEdge(key, params, false);
-  EXPECT_FALSE(graph.EraseNode(key, node.version));
-  node = *graph.SnapshotNode(key);
-  EXPECT_FALSE(graph.EraseNode(key, node.version));
-  // A cancelled reservation.
-  graph.ReleaseEdge(key, selected.move);
-  EXPECT_FALSE(graph.EraseNode(key, node.version));
-  // Another version.
-  node = *graph.SnapshotNode(key);
-  EXPECT_FALSE(graph.EraseNode(key, node.version + 1));
-  EXPECT_TRUE(graph.EraseNode(key, node.version));
-  EXPECT_FALSE(graph.SnapshotNode(key));
-  EXPECT_EQ(graph.Size(), 0u);
-}
-
 TEST(Lc5GraphTest, EraseDrawByRuleNodeDropsOnlyRuleDrawStubs) {
   Graph graph;
   for (const auto [hash, kind] :
@@ -624,7 +529,7 @@ TEST(Lc5GraphTest, EraseDrawByRuleNodeDropsOnlyRuleDrawStubs) {
   EXPECT_EQ(graph.Size(), 3u);
 }
 
-TEST(Lc5GraphTest, EpochUpdatesAndBumpsVersion) {
+TEST(Lc5GraphTest, EpochUpdatesOnTouchAndSelect) {
   Graph graph;
   const auto params = TestParams();
   const Move move = M(kFileA, kFileA);
@@ -634,31 +539,25 @@ TEST(Lc5GraphTest, EpochUpdatesAndBumpsVersion) {
                                /*epoch=*/3));
   EXPECT_EQ(graph.SnapshotNode(normal)->epoch, 3u);
 
-  // TouchNode with same epoch does not bump version; new epoch bumps version.
-  const uint32_t v0 = graph.SnapshotNode(normal)->version;
+  // TouchNode refreshes epoch.
   graph.TouchNode(normal, 3);
-  EXPECT_EQ(graph.SnapshotNode(normal)->version, v0);
+  EXPECT_EQ(graph.SnapshotNode(normal)->epoch, 3u);
   graph.TouchNode(normal, 5);
   EXPECT_EQ(graph.SnapshotNode(normal)->epoch, 5u);
-  EXPECT_GT(graph.SnapshotNode(normal)->version, v0);
-  EXPECT_FALSE(graph.EraseNode(normal, v0));
 
-  // SelectAndReserveEdge updates epoch on terminal hit and bumps version.
+  // SelectAndReserveEdge updates epoch on terminal hit.
   ASSERT_TRUE(graph.InsertNode(terminal,
                                {.terminal = TerminalKind::kCheckmate,
                                 .leaf = TerminalValue(TerminalKind::kCheckmate),
                                 .moves = {},
                                 .priors = {}},
                                /*epoch=*/1));
-  const uint32_t term_v = graph.SnapshotNode(terminal)->version;
   const auto term_sel =
       graph.SelectAndReserveEdge(terminal, params, false, /*epoch=*/6);
   EXPECT_EQ(term_sel.status, SelectResult::kNodeTerminal);
   EXPECT_EQ(graph.SnapshotNode(terminal)->epoch, 6u);
-  EXPECT_GT(graph.SnapshotNode(terminal)->version, term_v);
-  EXPECT_FALSE(graph.EraseNode(terminal, term_v));
 
-  // SelectAndReserveEdge updates epoch on proven hit and bumps version.
+  // SelectAndReserveEdge updates epoch on proven hit.
   ASSERT_TRUE(graph.InsertNode(
       proven_parent, {.moves = {move}, .priors = {1.0f}}, /*epoch=*/2));
   ASSERT_TRUE(graph.InsertNode(proven_child,
@@ -679,52 +578,34 @@ TEST(Lc5GraphTest, EpochUpdatesAndBumpsVersion) {
   graph.BackupThroughEdge(proven_parent, move, *from_child);
   auto sticky_params = params;
   sticky_params.sticky_endgames = true;
-  const uint32_t proven_v = graph.SnapshotNode(proven_parent)->version;
   const auto proven_sel = graph.SelectAndReserveEdge(
       proven_parent, sticky_params, /*stop_at_proven=*/true, /*epoch=*/7);
   EXPECT_EQ(proven_sel.status, SelectResult::kNodeProven);
   EXPECT_EQ(graph.SnapshotNode(proven_parent)->epoch, 7u);
-  EXPECT_GT(graph.SnapshotNode(proven_parent)->version, proven_v);
-  EXPECT_FALSE(graph.EraseNode(proven_parent, proven_v));
-
-  // Restore sets epoch to the provided epoch.
-  auto restored = *graph.SnapshotNode(normal);
-  ASSERT_TRUE(graph.EraseNode(normal, restored.version));
-  ASSERT_TRUE(graph.InsertNode(normal, std::move(restored), /*epoch=*/9));
-  EXPECT_EQ(graph.SnapshotNode(normal)->epoch, 9u);
 }
 
-TEST(Lc5GraphTest, EvictNodesSkipReservedNodesAndCollectMultiVisitForStore) {
+TEST(Lc5GraphTest, EvictNodesSkipsReservedNodes) {
   Graph graph;
   const auto params = TestParams();
   const NodeKey reserved{2}, idle{4};
   for (const NodeKey key : {reserved, idle}) {
     graph.InsertNode(key, {.moves = {M(kFileA, kFileA)}, .priors = {1.0f}});
   }
-  // Give `idle` a second visit so collect_for_store collects it instead of
-  // erasing in place.
   ASSERT_TRUE(graph.BackupLeaf(
       idle,
       TestPolicy::MakeLeafBackup({.q = 0.0f, .d = 1.0f, .m = 0.0f}, false)));
   ASSERT_EQ(graph.SelectAndReserveEdge(reserved, params, false).status,
             SelectResult::kEdgeSelected);
   EXPECT_EQ(graph.SnapshotNode(reserved)->in_flight, 1u);
-  const auto scan = graph.EvictNodes(10, 1.0, /*current_epoch=*/0,
-                                     /*keep=*/NodeKey{999},
-                                     /*collect_for_store=*/true);
-  EXPECT_EQ(scan.erased_count, 0u);
-  ASSERT_EQ(scan.nodes_to_store.size(), 1u);
-  EXPECT_EQ(scan.nodes_to_store[0].first, idle);
-  const auto node = graph.SnapshotNode(idle);
-  EXPECT_EQ(scan.nodes_to_store[0].second.version, node->version);
-  EXPECT_EQ(scan.nodes_to_store[0].second.stats.visits, node->stats.visits);
-  ASSERT_EQ(scan.nodes_to_store[0].second.edges.size(), node->edges.size());
-  EXPECT_EQ(scan.nodes_to_store[0].second.edges[0].move, node->edges[0].move);
-  // Multi-visit store candidates are not erased until EraseNode confirms.
-  EXPECT_EQ(graph.Size(), 2u);
+  EXPECT_EQ(
+      graph.EvictNodes(10, 1.0, /*current_epoch=*/0, /*keep=*/NodeKey{999}),
+      1u);
+  EXPECT_FALSE(graph.ContainsNode(idle));
+  EXPECT_TRUE(graph.ContainsNode(reserved));
+  EXPECT_EQ(graph.Size(), 1u);
 }
 
-TEST(Lc5GraphTest, EvictNodesInPlaceVsStoreAndKeepExclusion) {
+TEST(Lc5GraphTest, EvictNodesErasesInPlaceAndProtectsKeep) {
   Graph graph;
   const NodeEval eval{.moves = {M(kFileA, kFileA)}, .priors = {1.0f}};
   const NodeKey keep{1}, one_visit{2}, multi_visit{3};
@@ -735,24 +616,10 @@ TEST(Lc5GraphTest, EvictNodesInPlaceVsStoreAndKeepExclusion) {
       multi_visit,
       TestPolicy::MakeLeafBackup({.q = 0.0f, .d = 1.0f, .m = 0.0f}, false)));
 
-  // With collect_for_store=true: visits==1 erases in place, visits>=2 goes to
-  // nodes_to_store, and `keep` is untouched.
-  const auto scan = graph.EvictNodes(10, 1.0, /*current_epoch=*/0, keep,
-                                     /*collect_for_store=*/true);
-  EXPECT_EQ(scan.erased_count, 1u);
+  // Both single-visit and multi-visit nodes erase directly in place, while
+  // `keep` remains protected.
+  EXPECT_EQ(graph.EvictNodes(10, 1.0, /*current_epoch=*/0, keep), 2u);
   EXPECT_FALSE(graph.ContainsNode(one_visit));
-  ASSERT_EQ(scan.nodes_to_store.size(), 1u);
-  EXPECT_EQ(scan.nodes_to_store[0].first, multi_visit);
-  EXPECT_TRUE(graph.ContainsNode(multi_visit));
-  EXPECT_TRUE(graph.ContainsNode(keep));
-  EXPECT_EQ(graph.Size(), 2u);
-
-  // With collect_for_store=false: multi-visit nodes also erase directly in
-  // place, while `keep` remains protected.
-  const auto direct = graph.EvictNodes(10, 1.0, /*current_epoch=*/0, keep,
-                                       /*collect_for_store=*/false);
-  EXPECT_EQ(direct.erased_count, 1u);
-  EXPECT_TRUE(direct.nodes_to_store.empty());
   EXPECT_FALSE(graph.ContainsNode(multi_visit));
   EXPECT_TRUE(graph.ContainsNode(keep));
   EXPECT_EQ(graph.Size(), 1u);
@@ -793,10 +660,10 @@ TEST(Lc5GraphTest, EvictNodesRanksOldestEpochFirstThenFewestVisits) {
 
   // Evict ~1/3 of the graph: old-epoch nodes should be evicted far more than
   // current-epoch nodes, and low-visit nodes more than high-visit nodes.
-  const auto scan =
+  const size_t erased_count =
       graph.EvictNodes(kPerGroup, 1.0 / 3.0, /*current_epoch=*/10,
-                       /*keep=*/NodeKey{9999999}, /*collect_for_store=*/false);
-  EXPECT_GT(scan.erased_count, 0u);
+                       /*keep=*/NodeKey{9999999});
+  EXPECT_GT(erased_count, 0u);
   const size_t old_rem = count_remaining(0);
   const size_t low_rem = count_remaining(kPerGroup);
   const size_t high_rem = count_remaining(2 * kPerGroup);
@@ -814,11 +681,10 @@ TEST(Lc5GraphTest, EvictStaleNodes) {
   ASSERT_TRUE(graph.InsertNode(recent, eval, /*epoch=*/9));
   ASSERT_TRUE(graph.InsertNode(current, eval, /*epoch=*/10));
   const std::atomic<bool> is_stopping{false};
-  const auto stale_scan =
-      graph.EvictStaleNodes(10, /*current_epoch=*/10, /*min_age=*/2,
-                            /*keep=*/NodeKey{999999},
-                            /*collect_for_store=*/false, is_stopping);
-  EXPECT_EQ(stale_scan.erased_count, 1u);
+  const size_t erased_count = graph.EvictStaleNodes(
+      10, /*current_epoch=*/10, /*min_age=*/2,
+      /*keep=*/NodeKey{999999}, is_stopping);
+  EXPECT_EQ(erased_count, 1u);
   EXPECT_FALSE(graph.ContainsNode(stale));
   EXPECT_TRUE(graph.ContainsNode(recent));
   EXPECT_TRUE(graph.ContainsNode(current));
@@ -833,17 +699,15 @@ TEST(Lc5GraphTest, EvictStaleNodesStopsWhenFlagSet) {
   }
   const NodeKey kNoKeep{std::numeric_limits<uint64_t>::max()};
   std::atomic<bool> is_stopping{true};
-  const auto stopped_scan =
-      graph.EvictStaleNodes(kTotal, /*current_epoch=*/10, /*min_age=*/2,
-                            kNoKeep, /*collect_for_store=*/false, is_stopping);
-  EXPECT_EQ(stopped_scan.erased_count, 0u);
+  EXPECT_EQ(graph.EvictStaleNodes(kTotal, /*current_epoch=*/10, /*min_age=*/2,
+                                  kNoKeep, is_stopping),
+            0u);
   EXPECT_EQ(graph.Size(), kTotal);
 
   is_stopping.store(false);
-  const auto full_scan =
-      graph.EvictStaleNodes(kTotal, /*current_epoch=*/10, /*min_age=*/2,
-                            kNoKeep, /*collect_for_store=*/false, is_stopping);
-  EXPECT_EQ(full_scan.erased_count, kTotal);
+  EXPECT_EQ(graph.EvictStaleNodes(kTotal, /*current_epoch=*/10, /*min_age=*/2,
+                                  kNoKeep, is_stopping),
+            kTotal);
   EXPECT_EQ(graph.Size(), 0u);
 }
 
@@ -858,18 +722,13 @@ TEST(Lc5GraphTest, EvictNodesDrainsEntireGraphAcrossBatches) {
     ASSERT_TRUE(graph.BackupLeaf(NodeKey{i}, leaf_backup));
   }
   const NodeKey kNoKeep{std::numeric_limits<uint64_t>::max()};
-  size_t erased = 0;
+  size_t erased_count = 0;
   while (graph.Size() > 0) {
-    const auto scan = graph.EvictNodes(512, 1.0, 0, kNoKeep,
-                                       /*collect_for_store=*/true);
-    EXPECT_EQ(scan.erased_count, 0u);
-    ASSERT_FALSE(scan.nodes_to_store.empty());
-    for (const auto& [key, node] : scan.nodes_to_store) {
-      EXPECT_TRUE(graph.EraseNode(key, node.version));
-      ++erased;
-    }
+    const size_t batch_erased_count = graph.EvictNodes(512, 1.0, 0, kNoKeep);
+    ASSERT_GT(batch_erased_count, 0u);
+    erased_count += batch_erased_count;
   }
-  EXPECT_EQ(erased, kTotal);
+  EXPECT_EQ(erased_count, kTotal);
 }
 
 TEST(Lc5GraphTest, NonPrefixEdgeReservationExpandsTriedCleanly) {

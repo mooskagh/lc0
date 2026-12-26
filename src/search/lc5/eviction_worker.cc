@@ -132,8 +132,8 @@ void EvictionWorker::RunActiveLoop() {
     }
 
     const size_t evicted = target_.algorithm->Evict(
-        target_.store, std::min(nodes_to_drain, kMaxEvictionBatch),
-        target_.keep, target_.metrics);
+        std::min(nodes_to_drain, kMaxEvictionBatch), target_.keep,
+        target_.metrics);
     if (evicted == 0 || evicted >= nodes_to_drain) is_draining = false;
 
     if (evicted == 0) {
@@ -154,7 +154,7 @@ void EvictionWorker::RunIdleEviction() {
       const size_t size = target_.algorithm->GetGraphSize();
       if (size <= target_size) break;
       const size_t batch = std::min(size - target_size, kMaxEvictionBatch);
-      if (target_.algorithm->Evict(target_.store, batch, target_.keep,
+      if (target_.algorithm->Evict(batch, target_.keep,
                                    /*metrics=*/nullptr) == 0) {
         return;
       }
@@ -163,8 +163,8 @@ void EvictionWorker::RunIdleEviction() {
 
   if (HasStaleLimit(target_)) {
     while (!is_stopped()) {
-      if (target_.algorithm->EvictStale(target_.store, kMaxEvictionBatch,
-                                        target_.keep, target_.min_recall,
+      if (target_.algorithm->EvictStale(kMaxEvictionBatch, target_.keep,
+                                        target_.min_recall,
                                         /*metrics=*/nullptr,
                                         is_stopping_) == 0) {
         return;

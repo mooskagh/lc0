@@ -41,7 +41,6 @@
 #include "search/lc5/graph/key.h"
 #include "search/lc5/graph/node_eval.h"
 #include "search/lc5/metrics.h"
-#include "search/lc5/store/node_store.h"
 #include "search/lc5/visit.h"
 #include "utils/optionsdict.h"
 
@@ -61,9 +60,9 @@ struct NodeSummary {
 };
 
 // The search-algorithm side of a visit: everything that reads or writes node
-// and edge statistics, and owns the graph. SearchSession owns visits,
-// materializations, batching, store threads, and evaluators. Implementations
-// must be thread-safe; each call locks at most one graph shard at a time.
+// and edge statistics, and owns the graph. SearchSession owns batching and
+// evaluators. Implementations must be thread-safe; each call locks at most one
+// graph shard at a time.
 class SearchAlgorithm {
  public:
   virtual ~SearchAlgorithm() = default;
@@ -119,7 +118,7 @@ class SearchAlgorithm {
   virtual void SetRemainingPlayouts(
       std::optional<uint64_t> remaining_playouts) = 0;
 
-  // Graph node lifecycle and cold-tier serialization.
+  // Graph node lifecycle and eviction.
   virtual size_t GetGraphSize() const = 0;
   virtual bool ContainsNode(NodeKey key) const = 0;
   // Drops `root` if it is an unexpanded draw-by-rule stub; called while idle.
@@ -127,19 +126,14 @@ class SearchAlgorithm {
   // Inserts a node from `eval` (counting `eval.leaf` as its first visit).
   // Returns false if already present.
   virtual bool InsertNode(NodeKey key, const NodeEval& eval) = 0;
-  // Restores a node serialized by Evict; returns false if already present or
-  // rejected (e.g. a draw-by-rule stub when `is_root`).
-  virtual bool RestoreNode(NodeKey key, absl::Span<const uint8_t> record,
-                           bool is_root) = 0;
-  // Evicts up to `max` unreserved nodes (never `keep`), persisting multi-visit
-  // nodes to `store` if non-null. `metrics` may be null. Returns count evicted.
-  virtual size_t Evict(NodeStore* store, size_t max, NodeKey keep,
-                       Metrics* metrics) = 0;
+  // Evicts up to `max` unreserved nodes (never `keep`). `metrics` may be null.
+  // Returns count evicted.
+  virtual size_t Evict(size_t max, NodeKey keep, Metrics* metrics) = 0;
   // Like Evict, but only evicts stale nodes while keeping live-node recall
   // under `keep` >= `min_recall`. Stops scanning promptly if `is_stopping`
   // becomes true.
-  virtual size_t EvictStale(NodeStore* store, size_t max, NodeKey keep,
-                            float min_recall, Metrics* metrics,
+  virtual size_t EvictStale(size_t max, NodeKey keep, float min_recall,
+                            Metrics* metrics,
                             const std::atomic<bool>& is_stopping) = 0;
 };
 

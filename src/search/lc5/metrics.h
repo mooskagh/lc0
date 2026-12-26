@@ -44,8 +44,8 @@ struct Metrics {
   std::atomic<uint64_t> visits_cancelled{0};
   // The longest a worker's queue of runnable visits got after admission.
   std::atomic<uint64_t> visits_ready_high_water{0};
-  // Visits parked waiting for a node to be materialized (evaluated or loaded
-  // from the store), either as the materialization owner or as a waiter on it.
+  // Visits parked waiting for a node to be materialized, either as the
+  // materialization owner or as a waiter on it.
   std::atomic<uint64_t> visits_suspended{0};
   // Suspended visits that continued selecting below the now-materialized node.
   std::atomic<uint64_t> visits_resumed{0};
@@ -63,19 +63,8 @@ struct Metrics {
   // waited on its materialization instead of starting one.
   std::atomic<uint64_t> materialization_waiters{0};
   std::atomic<uint64_t> maximum_waiters_per_materialization{0};
-  std::atomic<uint64_t> node_store_load_batches{0};
-  std::atomic<uint64_t> node_store_load_keys{0};
-  std::atomic<uint64_t> node_store_hits{0};
-  std::atomic<uint64_t> node_store_misses{0};
-  std::atomic<uint64_t> node_store_evict_batches{0};
-  // Nodes evicted from the graph, written to the cold store, and restored.
+  // Nodes evicted from the graph.
   std::atomic<uint64_t> nodes_evicted{0};
-  std::atomic<uint64_t> nodes_stored{0};
-  std::atomic<uint64_t> nodes_restored{0};
-  // Eviction candidates that changed before they could be erased.
-  std::atomic<uint64_t> evictions_skipped{0};
-  // Store hits whose record was rejected, so the node was evaluated instead.
-  std::atomic<uint64_t> restores_rejected{0};
   std::atomic<uint64_t> graph_nodes_created{0};
   std::atomic<uint64_t> graph_size_high_water{0};
   std::atomic<uint64_t> eval_requests{0};
@@ -96,7 +85,7 @@ struct Metrics {
   // Posts to a worker's inbox from another thread (wakeups or
   // finished jobs).
   std::atomic<uint64_t> inbox_notifications{0};
-  // Load and eval jobs in flight across all workers.
+  // Eval batches in flight across all workers.
   std::atomic<uint64_t> io_jobs_high_water{0};
   // Materialization results that were not installed because the node was no
   // longer materializing under that materialization_id.

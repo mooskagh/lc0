@@ -74,9 +74,6 @@ struct BatchGatherConfig {
   bool is_early_exit_on_idle_eval = false;
   const std::atomic<size_t>* active_eval_batches_count = nullptr;
   const std::atomic<bool>* is_stopping = nullptr;
-  // When true, missing leaves are returned as kPending so SearchSession can
-  // batch-load them from NodeStore before DetectTerminal / NN evaluation.
-  bool has_node_store = false;
 };
 
 // Exact dag_classic power-law collision budget curve: 1 visit at or below
@@ -102,19 +99,11 @@ inline int CalculateCollisionsLeft(int64_t nodes,
                             ratio));
 }
 
-// One unmaterialized leaf gathered for NodeStore lookup or NN evaluation.
+// One unmaterialized leaf gathered for NN evaluation.
 // Stores the last 8 positions inline (zero heap allocation per leaf); both
 // NN encoding and terminal/cache checks only read at most the last 8 positions.
 struct GatheredLeaf {
   static constexpr size_t kMaxRecentPositions = 8;
-
-  enum class State : uint8_t {
-    kPending,    // Needs NodeStore lookup or NN AddInput.
-    kStoreHit,   // `record` loaded from NodeStore.
-    kStoreMiss,  // Missed NodeStore; needs DetectTerminal / NN eval.
-    kQueued,     // Added to BackendComputation; awaiting ComputeBlocking.
-    kEvaluated,  // `eval` holds the completed NN evaluation.
-  };
 
   NodeKey key{};
   std::vector<PathStep> path{};
@@ -126,8 +115,6 @@ struct GatheredLeaf {
   std::optional<size_t> first_two_fold_step_index{};
   int two_fold_cycle_plies = 0;
   NodeEval eval{};
-  std::vector<uint8_t> record{};
-  State state = State::kPending;
 
   std::span<const Position> recent_position_span() const {
     return std::span<const Position>(recent_positions.data(),
@@ -136,13 +123,14 @@ struct GatheredLeaf {
 };
 
 // Whole batch produced by SearchAlgorithm::GatherBatch and executed directly
-// by EvalWorkerPool (or StoreWorker when NodeStore is enabled).
+// by EvalWorkerPool.
 // `leaves` is pre-reserved to `target_batch_size` before any `AddInput` so
 // `EvalPosition` and `EvalResultPtr` references stay valid until `computation`
 // is destroyed.
 struct GatheredBatch {
   std::vector<GatheredLeaf> leaves{};
   std::unique_ptr<BackendComputation> computation{};
+  bool is_evaluated = false;
   size_t out_of_order_completed_count = 0;
   size_t collision_events_count = 0;
   size_t collision_visits_count = 0;

@@ -57,16 +57,14 @@ TEST(Lc5SettingsTest, DefaultsResolveAgainstBackend) {
   EXPECT_FLOAT_EQ(resolved.max_out_of_order_evals_factor, 2.4f);
   EXPECT_EQ(resolved.graph_node_limit, 10'000'000u);
   EXPECT_FLOAT_EQ(resolved.eviction_min_recall, 0.9999f);
-  EXPECT_EQ(resolved.node_store, NodeStoreKind::kNone);
   EXPECT_EQ(settings.history_key_length(), 0);
 }
 
-TEST(Lc5SettingsTest, ParsesEvictionAndNodeStoreSettings) {
+TEST(Lc5SettingsTest, ParsesEvictionSettings) {
   OptionsParser parser;
   Settings::Populate(&parser);
   parser.SetUciOption("Lc5GraphNodeLimit", "5000");
   parser.SetUciOption("Lc5EvictionMinRecall", "0.99");
-  parser.SetUciOption("Lc5NodeStore", "memory");
   Settings settings(parser.GetOptionsDict());
   BackendAttributes attrs{.has_mlh = true,
                           .has_wdl = true,
@@ -77,15 +75,12 @@ TEST(Lc5SettingsTest, ParsesEvictionAndNodeStoreSettings) {
   auto resolved = settings.Resolve(attrs);
   EXPECT_EQ(resolved.graph_node_limit, 5000u);
   EXPECT_FLOAT_EQ(resolved.eviction_min_recall, 0.99f);
-  EXPECT_EQ(resolved.node_store, NodeStoreKind::kMemory);
 
   parser.SetUciOption("Lc5GraphNodeLimit", "0");
   parser.SetUciOption("Lc5EvictionMinRecall", "1");
-  parser.SetUciOption("Lc5NodeStore", "none");
   resolved = Settings(parser.GetOptionsDict()).Resolve(attrs);
   EXPECT_EQ(resolved.graph_node_limit, 0u);
   EXPECT_FLOAT_EQ(resolved.eviction_min_recall, 1.0f);
-  EXPECT_EQ(resolved.node_store, NodeStoreKind::kNone);
 }
 
 TEST(Lc5SettingsTest, DefaultGpuEvalThreadsOverlapUnlessSingleThreaded) {

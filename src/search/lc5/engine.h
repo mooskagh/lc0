@@ -58,7 +58,7 @@ class Lc5Engine final : public SearchBase {
 
  private:
   void AbortAndWait();
-  // Drops the graph and the stored nodes.
+  // Drops the graph.
   void ClearGraph();
 
   // The UCI options.
@@ -66,9 +66,6 @@ class Lc5Engine final : public SearchBase {
   // Owns the graph, kept for the whole game; recreated when Lc5Policy changes.
   std::unique_ptr<SearchAlgorithm> algorithm_;
   std::string algorithm_policy_;
-  // Cold store for evicted nodes, controlled by Lc5NodeStore.
-  std::unique_ptr<NodeStore> node_store_;
-  NodeStoreKind node_store_kind_ = NodeStoreKind::kNone;
   // Game-scoped time manager; kept across moves and reset on NewGame.
   TimeManager time_manager_;
   // The current search, or the last one until the next go.

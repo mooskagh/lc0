@@ -71,10 +71,8 @@ SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
                              Settings::Resolved settings,
                              TimeManager::MoveBudget time_budget,
                              VisitOrigin root, GoParams go_params,
-                             steady_clock::time_point start_time,
-                             NodeStore* store)
+                             steady_clock::time_point start_time)
     : algorithm_(algorithm),
-      store_(store),
       backend_(backend),
       responder_(responder),
       settings_(settings),
@@ -87,14 +85,12 @@ SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
         return algorithm_->GetNodeSummary(root_.key).visits;
       }()),
       scratch_history_(root_.history),
-      eval_workers_({.backend = *backend_,
-                     .settings = settings_,
+      eval_workers_({.settings = settings_,
                      .is_stopping = is_stopping_,
                      .metrics = metrics_,
                      .completed_batches = completed_batches_}),
       eviction_worker_({
           .algorithm = algorithm_,
-          .store = store_,
           .keep = root_.key,
           .max_graph_size = settings_.graph_node_limit,
           .min_recall = settings_.eviction_min_recall,
@@ -118,11 +114,6 @@ void SearchSession::Start() {
     Stop();
   }
   if (!IsStopping()) eviction_worker_.StartActiveSearchEviction();
-  if (store_) {
-    for (int i = 0; i < settings_.eval_threads; ++i) {
-      store_threads_.emplace_back(&SearchSession::RunStoreWorkerBlocking, this);
-    }
-  }
   eval_workers_.Start();
   gatherer_thread_ = std::thread(&SearchSession::RunGathererLoopBlocking, this);
   controller_thread_ =
@@ -208,10 +199,6 @@ void SearchSession::RunControllerWorkerBlocking() {
 
   // Join all worker threads before stopping/switching eviction.
   if (gatherer_thread_.joinable()) gatherer_thread_.join();
-  store_batches_.Close();
-  for (auto& thread : store_threads_) {
-    if (thread.joinable()) thread.join();
-  }
   eval_workers_.Join();
   if (is_aborted_.load(std::memory_order_acquire)) {
     eviction_worker_.Stop();
@@ -370,17 +357,14 @@ void SearchSession::RunGathererLoopBlocking() {
             settings_.max_collision_visits_scaling_end,
         .max_collision_visits_scaling_power =
             settings_.max_collision_visits_scaling_power,
-        .is_early_exit_on_idle_eval =
-            !store_ && settings_.eval_threads > 1,
+        .is_early_exit_on_idle_eval = settings_.eval_threads > 1,
         .active_eval_batches_count = &eval_workers_.active_eval_batches_count(),
         .is_stopping = &is_stopping_,
-        .has_node_store = store_ != nullptr,
     };
 
     auto batch = std::make_unique<GatheredBatch>();
-    algorithm_->GatherBatch(root_, gather_config, store_ ? nullptr : backend_,
-                            scratch_history_, in_flight_keys_, *batch,
-                            metrics_);
+    algorithm_->GatherBatch(root_, gather_config, backend_, scratch_history_,
+                            in_flight_keys_, *batch, metrics_);
 
     if (batch->out_of_order_completed_count > 0) {
       RecordCompletedVisits(batch->out_of_order_completed_count);
@@ -413,11 +397,7 @@ void SearchSession::RunGathererLoopBlocking() {
                                  batch->leaves.size();
     RaiseHighWater(metrics_.io_jobs_high_water, batches_in_flight_count_);
     RaiseHighWater(metrics_.active_visits_high_water, new_in_flight);
-    if (store_) {
-      store_batches_.Push(std::move(batch));
-    } else {
-      eval_workers_.PushBatch(std::move(batch));
-    }
+    eval_workers_.PushBatch(std::move(batch));
   }
 
   assert(batches_in_flight_count_ == 0);
@@ -446,110 +426,31 @@ void SearchSession::FinishCompletedBatch(std::unique_ptr<GatheredBatch> batch) {
   leaves_in_flight_count_.fetch_sub(batch->leaves.size(),
                                     std::memory_order_relaxed);
 
-  std::unique_ptr<GatheredBatch> eval_followup_batch;
-  uint64_t completed_count = 0;
-  bool is_root_materialized = false;
-
-  const auto enqueue_store_miss_for_eval = [&](GatheredLeaf& leaf) {
-    if (IsStopping()) {
-      in_flight_keys_.erase(leaf.key);
-      algorithm_->CancelPath(leaf.path);
-      return;
-    }
-    leaf.eval = DetectTerminal(leaf.recent_position_span(), leaf.is_root);
-    if (leaf.eval.terminal != TerminalKind::kNonTerminal) {
-      in_flight_keys_.erase(leaf.key);
-      const bool is_accepted = algorithm_->InsertNode(leaf.key, leaf.eval);
-      if (is_accepted) {
-        metrics_.graph_nodes_created.fetch_add(1, std::memory_order_relaxed);
-        RaiseHighWater(metrics_.graph_size_high_water,
-                       algorithm_->GetGraphSize());
-        if (leaf.is_root) is_root_materialized = true;
-        algorithm_->BackupPath(leaf.path, leaf.eval.leaf, metrics_,
-                               leaf.eval.terminal,
-                               leaf.first_two_fold_step_index,
-                               leaf.two_fold_cycle_plies);
-        ++completed_count;
-      } else {
-        metrics_.publications_rejected.fetch_add(1, std::memory_order_relaxed);
-        algorithm_->CancelPath(leaf.path);
-      }
-      return;
-    }
-
-    metrics_.eval_requests.fetch_add(1, std::memory_order_relaxed);
-    leaf.eval.priors.resize(leaf.eval.moves.size());
-    leaf.state = GatheredLeaf::State::kPending;
-    if (!eval_followup_batch) {
-      eval_followup_batch = std::make_unique<GatheredBatch>();
-      eval_followup_batch->leaves.reserve(batch->leaves.size());
-    }
-    eval_followup_batch->leaves.push_back(std::move(leaf));
-  };
-
-  for (auto& leaf : batch->leaves) {
-    switch (leaf.state) {
-      case GatheredLeaf::State::kEvaluated: {
-        in_flight_keys_.erase(leaf.key);
-        SortByPrior(leaf.eval);
-        const bool is_accepted = algorithm_->InsertNode(leaf.key, leaf.eval);
-        if (is_accepted) {
-          metrics_.graph_nodes_created.fetch_add(1, std::memory_order_relaxed);
-          RaiseHighWater(metrics_.graph_size_high_water,
-                         algorithm_->GetGraphSize());
-          if (leaf.is_root) is_root_materialized = true;
-          algorithm_->BackupPath(leaf.path, leaf.eval.leaf, metrics_,
-                                 leaf.eval.terminal,
-                                 leaf.first_two_fold_step_index,
-                                 leaf.two_fold_cycle_plies);
-          ++completed_count;
-        } else {
-          metrics_.publications_rejected.fetch_add(1,
-                                                   std::memory_order_relaxed);
-          algorithm_->CancelPath(leaf.path);
-        }
-        break;
-      }
-      case GatheredLeaf::State::kStoreHit: {
-        metrics_.node_store_hits.fetch_add(1, std::memory_order_relaxed);
-        if (algorithm_->RestoreNode(leaf.key, leaf.record, leaf.is_root)) {
-          in_flight_keys_.erase(leaf.key);
-          metrics_.nodes_restored.fetch_add(1, std::memory_order_relaxed);
-          RaiseHighWater(metrics_.graph_size_high_water,
-                         algorithm_->GetGraphSize());
-          if (leaf.is_root) is_root_materialized = true;
-          // A restored node already holds its statistics and has no new leaf
-          // evaluation to back up; release reservations so the next gather
-          // descends through it.
-          algorithm_->CancelPath(leaf.path);
-        } else {
-          metrics_.restores_rejected.fetch_add(1, std::memory_order_relaxed);
-          leaf.record.clear();
-          enqueue_store_miss_for_eval(leaf);
-        }
-        break;
-      }
-      case GatheredLeaf::State::kStoreMiss:
-        metrics_.node_store_misses.fetch_add(1, std::memory_order_relaxed);
-        enqueue_store_miss_for_eval(leaf);
-        break;
-      case GatheredLeaf::State::kPending:
-      case GatheredLeaf::State::kQueued:
-        in_flight_keys_.erase(leaf.key);
-        algorithm_->CancelPath(leaf.path);
-        break;
-    }
+  if (!batch->is_evaluated) {
+    CancelBatchLeaves(*batch);
+    return;
   }
 
-  if (eval_followup_batch && !eval_followup_batch->leaves.empty()) {
-    ++batches_in_flight_count_;
-    const size_t new_in_flight = leaves_in_flight_count_.fetch_add(
-                                     eval_followup_batch->leaves.size(),
-                                     std::memory_order_relaxed) +
-                                 eval_followup_batch->leaves.size();
-    RaiseHighWater(metrics_.io_jobs_high_water, batches_in_flight_count_);
-    RaiseHighWater(metrics_.active_visits_high_water, new_in_flight);
-    eval_workers_.PushBatch(std::move(eval_followup_batch));
+  uint64_t completed_count = 0;
+  bool is_root_materialized = false;
+  for (auto& leaf : batch->leaves) {
+    in_flight_keys_.erase(leaf.key);
+    SortByPrior(leaf.eval);
+    const bool is_accepted = algorithm_->InsertNode(leaf.key, leaf.eval);
+    if (is_accepted) {
+      metrics_.graph_nodes_created.fetch_add(1, std::memory_order_relaxed);
+      RaiseHighWater(metrics_.graph_size_high_water,
+                     algorithm_->GetGraphSize());
+      if (leaf.is_root) is_root_materialized = true;
+      algorithm_->BackupPath(leaf.path, leaf.eval.leaf, metrics_,
+                             leaf.eval.terminal,
+                             leaf.first_two_fold_step_index,
+                             leaf.two_fold_cycle_plies);
+      ++completed_count;
+    } else {
+      metrics_.publications_rejected.fetch_add(1, std::memory_order_relaxed);
+      algorithm_->CancelPath(leaf.path);
+    }
   }
 
   if (is_root_materialized) controller_signal_.Notify();
@@ -587,41 +488,6 @@ void SearchSession::MaybeRequestEviction() {
   if (settings_.graph_node_limit > 0 &&
       algorithm_->GetGraphSize() > settings_.graph_node_limit) {
     eviction_worker_.Notify();
-  }
-}
-
-//////////////////////////////////////////////////////////////////////////////
-// Store threads: batch-load missing keys and return them to the gatherer.
-//////////////////////////////////////////////////////////////////////////////
-
-void SearchSession::RunStoreWorkerBlocking() {
-  assert(store_);
-  std::unique_ptr<GatheredBatch> batch;
-  while (store_batches_.Pop(&batch)) {
-    if (IsStopping()) {
-      completed_batches_.Push(std::move(batch));
-      continue;
-    }
-    std::vector<NodeKey> keys;
-    keys.reserve(batch->leaves.size());
-    for (const auto& leaf : batch->leaves) {
-      keys.push_back(leaf.key);
-    }
-    auto loaded = store_->LoadBatch(keys);
-    assert(loaded.size() == batch->leaves.size());
-    for (size_t i = 0; i < loaded.size(); ++i) {
-      auto& leaf = batch->leaves[i];
-      if (loaded[i]) {
-        leaf.record = std::move(*loaded[i]);
-        leaf.state = GatheredLeaf::State::kStoreHit;
-      } else {
-        leaf.state = GatheredLeaf::State::kStoreMiss;
-      }
-    }
-    metrics_.node_store_load_batches.fetch_add(1, std::memory_order_relaxed);
-    metrics_.node_store_load_keys.fetch_add(keys.size(),
-                                            std::memory_order_relaxed);
-    completed_batches_.Push(std::move(batch));
   }
 }
 

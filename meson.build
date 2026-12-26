@@ -242,8 +242,6 @@ if get_option('lc5')
     'src/search/lc5/engine.cc',
     'src/search/lc5/eviction_worker.cc',
     'src/search/lc5/metrics.cc',
-    'src/search/lc5/store/memory_node_store.cc',
-    'src/search/lc5/store/node_store.cc',
     'src/search/lc5/policies/puct.cc',
     'src/search/lc5/policies/puct_averaging.cc',
     'src/search/lc5/policies/puct_dag.cc',
@@ -1247,8 +1245,6 @@ if get_option('gtest')
         'src/search/lc5/session/search_session.cc',
         'src/search/lc5/engine.cc',
         'src/search/lc5/eviction_worker.cc',
-        'src/search/lc5/store/memory_node_store.cc',
-        'src/search/lc5/store/node_store.cc',
         'src/search/lc5/metrics.cc',
         'src/search/lc5/policies/registry.cc',
         'src/search/lc5/policies/puct.cc',
@@ -1292,14 +1288,6 @@ if get_option('gtest')
         include_directories: includes, link_with: lc0_lib,
         dependencies: [gtest, absl_flat_hash_map_dep, absl_synchronization_dep]),
       args: '--gtest_output=xml:lc5_puct_test.xml', timeout: 90)
-
-    test('Lc5NodeSerialization',
-      executable('lc5_node_serialization_test',
-        'src/search/lc5/policies/node_serialization_test.cc',
-        pb_files,
-        include_directories: includes, link_with: lc0_lib,
-        dependencies: [gtest, absl_flat_hash_map_dep, absl_synchronization_dep]),
-      args: '--gtest_output=xml:lc5_node_serialization_test.xml', timeout: 90)
   endif
 endif
 

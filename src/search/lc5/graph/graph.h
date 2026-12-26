@@ -138,11 +138,6 @@ class GameGraph {
   using BackupValue = typename P::BackupValue;
   using SelectResult = lc5::SelectResult<P>;
 
-  struct EvictScanResult {
-    size_t erased_count = 0;
-    std::vector<std::pair<NodeKey, Node>> nodes_to_store;
-  };
-
   size_t Size() const { return size_.load(std::memory_order_relaxed); }
   bool ContainsNode(NodeKey key) const;
   uint32_t GetNodeVisits(NodeKey key) const;
@@ -153,12 +148,7 @@ class GameGraph {
   // first visit) if absent; returns true if inserted, false if already present.
   bool InsertNode(NodeKey key, const NodeEval& eval, uint16_t epoch = 0);
 
-  // Inserts `node` (e.g. restored from the store, with in_flight reset to 0) if
-  // absent; returns true if inserted, false if already present.
-  bool InsertNode(NodeKey key, Node node, uint16_t epoch = 0);
-
-  // Refreshes the node's epoch to `epoch` (bumping version if changed) when
-  // present.
+  // Refreshes the node's epoch to `epoch` when present.
   void TouchNode(NodeKey key, uint16_t epoch);
 
   // Selects and reserves an edge (in_flight += 1), or reports why the node
@@ -204,26 +194,18 @@ class GameGraph {
   BackupValue BackupThroughEdgeByIndex(NodeKey key, uint16_t edge_index,
                                        BackupValue backup);
 
-  // Selects up to `max` unreserved nodes (in_flight == 0, key != keep) from
+  // Erases up to `max` unreserved nodes (in_flight == 0, key != keep) from
   // rolling shard windows (`fraction` of each), evicting oldest epoch first and
-  // then fewest visits. Victims are erased in place when
-  // `!collect_for_store || visits <= 1`, else copied into `nodes_to_store`.
-  EvictScanResult EvictNodes(size_t max, double fraction,
-                             uint16_t current_epoch, NodeKey keep,
-                             bool collect_for_store);
+  // then fewest visits. Returns the number of erased nodes.
+  size_t EvictNodes(size_t max, double fraction, uint16_t current_epoch,
+                    NodeKey keep);
 
-  // Sweeps shards globally for up to `max` unreserved nodes (key != keep) with
-  // epoch age >= `min_age`. Erases in place or copies into `nodes_to_store`
-  // under the same rule as EvictNodes. Stops scanning promptly between shards
-  // (and within large shards) if `is_stopping` becomes true.
-  EvictScanResult EvictStaleNodes(size_t max, uint16_t current_epoch,
-                                  uint16_t min_age, NodeKey keep,
-                                  bool collect_for_store,
-                                  const std::atomic<bool>& is_stopping);
-
-  // Erases the node if still at `version` with no reservations (in_flight ==
-  // 0); returns true if erased.
-  bool EraseNode(NodeKey key, uint32_t version);
+  // Sweeps shards globally and erases up to `max` unreserved nodes
+  // (key != keep) with epoch age >= `min_age`. Stops scanning promptly between
+  // shards (and within large shards) if `is_stopping` becomes true. Returns the
+  // number of erased nodes.
+  size_t EvictStaleNodes(size_t max, uint16_t current_epoch, uint16_t min_age,
+                         NodeKey keep, const std::atomic<bool>& is_stopping);
 
   // Erases the node if it is a draw-by-rule terminal stub with no reservations
   // (in_flight == 0); returns true if erased.
@@ -236,7 +218,6 @@ class GameGraph {
   struct Shard {
     mutable absl::Mutex mutex;
     Map nodes ABSL_GUARDED_BY(mutex);
-    uint32_t version ABSL_GUARDED_BY(mutex) = 0;
   };
 
   // Generic fallback for policies that only implement P::PickEdgeToVisit (no
@@ -335,12 +316,8 @@ class GameGraph {
   Shard& ShardFor(NodeKey key) { return shards_[ShardIndex(key)]; }
   const Shard& ShardFor(NodeKey key) const { return shards_[ShardIndex(key)]; }
 
-  static void TouchNodeLocked(Shard& shard, Node& node, uint16_t epoch)
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(shard.mutex) {
-    if (node.epoch != epoch) {
-      node.epoch = epoch;
-      node.version = ++shard.version;
-    }
+  static void TouchNodeLocked(Node& node, uint16_t epoch) {
+    if (node.epoch != epoch) node.epoch = epoch;
   }
 
   // The index of the edge with `move`, or edges.size() if not found.
@@ -352,35 +329,29 @@ class GameGraph {
   }
 
   // Reserves the edge at `index` (in_flight += 1) and returns its move.
-  static Move ReserveEdgeLocked(Shard& shard, Node& node, size_t index)
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(shard.mutex) {
+  static Move ReserveEdgeLocked(Node& node, size_t index) {
     if (index >= node.tried.size()) node.tried.resize(index + 1);
     Tried& tried = node.tried[index];
     assert(tried.in_flight < std::numeric_limits<uint32_t>::max());
     ++tried.in_flight;
     ++node.in_flight;
-    node.version = ++shard.version;
     return node.edges[index].move;
   }
 
   // Releases one reservation of the edge at `index` (in_flight -= 1).
-  static void ReleaseEdgeLocked(Shard& shard, Node& node, size_t index)
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(shard.mutex) {
+  static void ReleaseEdgeLocked(Node& node, size_t index) {
     assert(index < node.tried.size());
     assert(node.tried[index].in_flight > 0);
     assert(node.in_flight > 0);
     --node.tried[index].in_flight;
     --node.in_flight;
-    node.version = ++shard.version;
   }
 
   // Walks shards round-robin under evict_mutex_ until `max` victims are
-  // selected, all shards are visited, or `is_stopping` becomes true, erasing or
-  // collecting each victim.
+  // erased, all shards are visited, or `is_stopping` becomes true.
   template <typename PickFn>
-  EvictScanResult EvictFromShards(
-      size_t max, bool collect_for_store, PickFn&& pick_in_shard,
-      const std::atomic<bool>* is_stopping = nullptr);
+  size_t EvictFromShards(size_t max, PickFn&& pick_in_shard,
+                         const std::atomic<bool>* is_stopping = nullptr);
 
   static constexpr size_t kEvictWindow = 4096;
   struct EvictCursor {
@@ -442,7 +413,6 @@ bool GameGraph<P>::InsertNode(NodeKey key, const NodeEval& eval,
   if (!inserted) return false;
   size_.fetch_add(1, std::memory_order_relaxed);
   Node& node = it->second;
-  node.version = ++shard.version;
   node.terminal = eval.terminal;
   node.epoch = epoch;
   node.edges.reserve(eval.moves.size());
@@ -455,25 +425,11 @@ bool GameGraph<P>::InsertNode(NodeKey key, const NodeEval& eval,
 }
 
 template <typename P>
-bool GameGraph<P>::InsertNode(NodeKey key, Node restored, uint16_t epoch) {
-  auto& shard = ShardFor(key);
-  absl::MutexLock lock(shard.mutex);
-  if (shard.nodes.contains(key)) return false;
-  restored.version = ++shard.version;
-  restored.in_flight = 0;
-  restored.epoch = epoch;
-  for (auto& tried : restored.tried) tried.in_flight = 0;
-  shard.nodes.emplace(key, std::move(restored));
-  size_.fetch_add(1, std::memory_order_relaxed);
-  return true;
-}
-
-template <typename P>
 void GameGraph<P>::TouchNode(NodeKey key, uint16_t epoch) {
   auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
   if (Node* node = FindOrNull(shard.nodes, key)) {
-    TouchNodeLocked(shard, *node, epoch);
+    TouchNodeLocked(*node, epoch);
   }
 }
 
@@ -487,7 +443,7 @@ SelectResult<P> GameGraph<P>::SelectAndReserveEdge(
   absl::MutexLock lock(shard.mutex);
   Node* node = FindOrNull(shard.nodes, key);
   if (!node) return {.status = SelectResult::kNodeMissing};
-  TouchNodeLocked(shard, *node, epoch);
+  TouchNodeLocked(*node, epoch);
   if (node->terminal != TerminalKind::kNonTerminal || node->edges.empty()) {
     return {.status = SelectResult::kNodeTerminal, .terminal = node->terminal};
   }
@@ -504,7 +460,7 @@ SelectResult<P> GameGraph<P>::SelectAndReserveEdge(
     }
   }
   const size_t index = P::PickEdgeToVisit(*node, params, remaining_playouts);
-  const Move move = ReserveEdgeLocked(shard, *node, index);
+  const Move move = ReserveEdgeLocked(*node, index);
   return {.status = SelectResult::kEdgeSelected,
           .move = move,
           .edge_stats = node->tried[index].in_flight == 1
@@ -519,9 +475,9 @@ Move GameGraph<P>::ReselectAndReserveEdge(NodeKey key, Move move,
   auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
   Node& node = FindOrAssert(shard.nodes, key);
-  ReleaseEdgeLocked(shard, node, GetEdgeIndex(node, move));
+  ReleaseEdgeLocked(node, GetEdgeIndex(node, move));
   return ReserveEdgeLocked(
-      shard, node, P::PickEdgeToVisit(node, params, remaining_playouts));
+      node, P::PickEdgeToVisit(node, params, remaining_playouts));
 }
 
 template <typename P>
@@ -531,7 +487,6 @@ std::optional<typename P::BackupValue> GameGraph<P>::BackupLeaf(
   absl::MutexLock lock(shard.mutex);
   Node* node = FindOrNull(shard.nodes, key);
   if (!node) return std::nullopt;
-  node->version = ++shard.version;
   return P::BackupLeaf(*node, backup);
 }
 
@@ -542,7 +497,7 @@ typename P::BackupValue GameGraph<P>::BackupThroughEdge(NodeKey key, Move move,
   absl::MutexLock lock(shard.mutex);
   Node& node = FindOrAssert(shard.nodes, key);
   const size_t index = GetEdgeIndex(node, move);
-  ReleaseEdgeLocked(shard, node, index);
+  ReleaseEdgeLocked(node, index);
   return P::BackupThroughEdge(node, node.tried[index], backup);
 }
 
@@ -551,7 +506,7 @@ void GameGraph<P>::ReleaseEdge(NodeKey key, Move move) {
   auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
   Node& node = FindOrAssert(shard.nodes, key);
-  ReleaseEdgeLocked(shard, node, GetEdgeIndex(node, move));
+  ReleaseEdgeLocked(node, GetEdgeIndex(node, move));
 }
 
 template <typename P>
@@ -565,7 +520,7 @@ BatchSelectResult<P> GameGraph<P>::SelectEdgesForBatch(
   absl::MutexLock lock(shard.mutex);
   Node* node = FindOrNull(shard.nodes, key);
   if (!node) return {.status = BatchSelectResult<P>::kNodeMissing};
-  TouchNodeLocked(shard, *node, epoch);
+  TouchNodeLocked(*node, epoch);
   if (node->terminal != TerminalKind::kNonTerminal || node->edges.empty()) {
     return {.status = BatchSelectResult<P>::kNodeTerminal,
             .terminal = node->terminal};
@@ -582,16 +537,12 @@ BatchSelectResult<P> GameGraph<P>::SelectEdgesForBatch(
               .diverged_backup = *diverged_backup};
     }
   }
-  const uint32_t in_flight_before = node->in_flight;
   if constexpr (HasPickEdgesForBatch<P>) {
     P::PickEdgesForBatch(*node, params, visits_to_distribute, max_limit_io,
                          remaining_playouts, picks_out);
   } else {
     PickEdgesForBatchFallback(*node, params, visits_to_distribute, max_limit_io,
                               remaining_playouts, picks_out);
-  }
-  if (node->in_flight != in_flight_before) {
-    node->version = ++shard.version;
   }
   return {.status = BatchSelectResult<P>::kEdgesPicked};
 }
@@ -606,7 +557,6 @@ void GameGraph<P>::AddEdgeInFlight(NodeKey key, uint16_t edge_index,
   assert(edge_index < node.tried.size());
   node.tried[edge_index].in_flight += delta;
   node.in_flight += delta;
-  node.version = ++shard.version;
 }
 
 template <typename P>
@@ -621,7 +571,6 @@ void GameGraph<P>::ReleaseEdgeInFlight(NodeKey key, uint16_t edge_index,
   assert(node.in_flight >= delta);
   node.tried[edge_index].in_flight -= delta;
   node.in_flight -= delta;
-  node.version = ++shard.version;
 }
 
 template <typename P>
@@ -630,19 +579,18 @@ typename P::BackupValue GameGraph<P>::BackupThroughEdgeByIndex(
   auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
   Node& node = FindOrAssert(shard.nodes, key);
-  ReleaseEdgeLocked(shard, node, edge_index);
+  ReleaseEdgeLocked(node, edge_index);
   return P::BackupThroughEdge(node, node.tried[edge_index], backup);
 }
 
 template <typename P>
 template <typename PickFn>
-typename GameGraph<P>::EvictScanResult GameGraph<P>::EvictFromShards(
-    size_t max, bool collect_for_store, PickFn&& pick_in_shard,
-    const std::atomic<bool>* is_stopping) {
-  EvictScanResult result;
+size_t GameGraph<P>::EvictFromShards(size_t max, PickFn&& pick_in_shard,
+                                     const std::atomic<bool>* is_stopping) {
+  size_t erased_count = 0;
   absl::MutexLock evict_lock(evict_mutex_);
-  size_t selected = 0;
-  for (size_t scanned = 0; scanned < kShardCount && selected < max; ++scanned) {
+  for (size_t scanned = 0; scanned < kShardCount && erased_count < max;
+       ++scanned) {
     if (is_stopping && is_stopping->load(std::memory_order_relaxed)) break;
     const size_t shard_index = evict_cursor_.shard;
     evict_cursor_.shard = (shard_index + 1) % kShardCount;
@@ -650,30 +598,24 @@ typename GameGraph<P>::EvictScanResult GameGraph<P>::EvictFromShards(
     absl::MutexLock lock(shard.mutex);
     if (shard.nodes.empty()) continue;
 
-    size_t shard_erased = 0;
+    size_t shard_erased_count = 0;
     const auto evict_node = [&](typename Map::iterator it) {
-      if (!collect_for_store || it->second.stats.visits <= 1) {
-        shard.nodes.erase(it);
-        ++shard_erased;
-      } else {
-        result.nodes_to_store.emplace_back(it->first, it->second);
-      }
-      ++selected;
+      shard.nodes.erase(it);
+      ++shard_erased_count;
     };
     pick_in_shard(shard.nodes, evict_cursor_.next_keys[shard_index],
-                  max - selected, evict_node);
-    if (shard_erased > 0) {
-      size_.fetch_sub(shard_erased, std::memory_order_relaxed);
-      result.erased_count += shard_erased;
+                  max - erased_count, evict_node);
+    if (shard_erased_count > 0) {
+      size_.fetch_sub(shard_erased_count, std::memory_order_relaxed);
+      erased_count += shard_erased_count;
     }
   }
-  return result;
+  return erased_count;
 }
 
 template <typename P>
-typename GameGraph<P>::EvictScanResult GameGraph<P>::EvictNodes(
-    size_t max, double fraction, uint16_t current_epoch, NodeKey keep,
-    bool collect_for_store) {
+size_t GameGraph<P>::EvictNodes(size_t max, double fraction,
+                                uint16_t current_epoch, NodeKey keep) {
   struct Candidate {
     uint16_t inv_age;  // ~age (older first).
     uint32_t visits;   // Fewest visits first.
@@ -683,9 +625,8 @@ typename GameGraph<P>::EvictScanResult GameGraph<P>::EvictNodes(
   candidates.reserve(kEvictWindow);
 
   return EvictFromShards(
-      max, collect_for_store,
-      [&](Map& nodes, std::optional<NodeKey>& next_key, size_t remaining,
-          auto& evict_node) {
+      max, [&](Map& nodes, std::optional<NodeKey>& next_key, size_t remaining,
+               auto& evict_node) {
         auto it = next_key ? nodes.find(*next_key) : nodes.end();
         if (it == nodes.end()) it = nodes.begin();
 
@@ -726,11 +667,11 @@ typename GameGraph<P>::EvictScanResult GameGraph<P>::EvictNodes(
 }
 
 template <typename P>
-typename GameGraph<P>::EvictScanResult GameGraph<P>::EvictStaleNodes(
-    size_t max, uint16_t current_epoch, uint16_t min_age, NodeKey keep,
-    bool collect_for_store, const std::atomic<bool>& is_stopping) {
+size_t GameGraph<P>::EvictStaleNodes(size_t max, uint16_t current_epoch,
+                                     uint16_t min_age, NodeKey keep,
+                                     const std::atomic<bool>& is_stopping) {
   return EvictFromShards(
-      max, collect_for_store,
+      max,
       [&](Map& nodes, std::optional<NodeKey>& /*next_key*/, size_t remaining,
           auto& evict_node) {
         size_t scanned_in_shard = 0;
@@ -751,17 +692,6 @@ typename GameGraph<P>::EvictScanResult GameGraph<P>::EvictStaleNodes(
         }
       },
       &is_stopping);
-}
-
-template <typename P>
-bool GameGraph<P>::EraseNode(NodeKey key, uint32_t version) {
-  auto& shard = ShardFor(key);
-  absl::MutexLock lock(shard.mutex);
-  const Node* node = FindOrNull(shard.nodes, key);
-  if (!node || node->version != version || node->in_flight > 0) return false;
-  shard.nodes.erase(key);
-  size_.fetch_sub(1, std::memory_order_relaxed);
-  return true;
 }
 
 template <typename P>

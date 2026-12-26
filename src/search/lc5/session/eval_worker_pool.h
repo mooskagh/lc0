@@ -33,7 +33,6 @@
 #include <thread>
 #include <vector>
 
-#include "neural/backend.h"
 #include "search/lc5/batch_gather.h"
 #include "search/lc5/metrics.h"
 #include "search/lc5/session/messages.h"
@@ -48,7 +47,6 @@ namespace lczero::lc5 {
 class EvalWorkerPool {
  public:
   struct Context {
-    Backend& backend;
     const Settings::Resolved& settings;
     const std::atomic<bool>& is_stopping;
     Metrics& metrics;

@@ -42,7 +42,6 @@
 #include <vector>
 
 #include "search/lc5/graph/graph.h"
-#include "search/lc5/policies/node_serialization.h"
 #include "search/lc5/search_algorithm.h"
 #include "search/lc5/settings.h"
 
@@ -159,16 +158,9 @@ class PolicyAlgorithm final : public SearchAlgorithm {
   bool InsertNode(NodeKey key, const NodeEval& eval) override {
     return graph_.InsertNode(key, eval, reuse_history_.current_epoch());
   }
-  bool RestoreNode(NodeKey key, absl::Span<const uint8_t> record,
-                   bool is_root) override {
-    Node<P> node = DeserializeNode<P>(record);
-    if (is_root && IsDrawByRule(node.terminal)) return false;
-    return graph_.InsertNode(key, std::move(node), reuse_history_.current_epoch());
-  }
-  size_t Evict(NodeStore* store, size_t max, NodeKey keep,
-               Metrics* metrics) override;
-  size_t EvictStale(NodeStore* store, size_t max, NodeKey keep,
-                    float min_recall, Metrics* metrics,
+  size_t Evict(size_t max, NodeKey keep, Metrics* metrics) override;
+  size_t EvictStale(size_t max, NodeKey keep, float min_recall,
+                    Metrics* metrics,
                     const std::atomic<bool>& is_stopping) override;
 
  private:
@@ -177,9 +169,6 @@ class PolicyAlgorithm final : public SearchAlgorithm {
   static constexpr uint64_t kUnlimitedPlayouts =
       std::numeric_limits<uint64_t>::max();
 
-  size_t FinishEvict(NodeStore* store,
-                     typename GameGraph<P>::EvictScanResult scan,
-                     Metrics* metrics);
   void Backup(const Visit& visit, const VisitValue& value, bool exact,
               bool update_leaf, bool is_repetition, Metrics& metrics);
   void BackupPath(const Visit& visit, typename P::BackupValue backup,
@@ -363,6 +352,7 @@ void PolicyAlgorithm<P>::GatherBatch(
     Metrics& metrics) {
   batch_out.leaves.clear();
   batch_out.computation.reset();
+  batch_out.is_evaluated = false;
   batch_out.out_of_order_completed_count = 0;
   batch_out.collision_events_count = 0;
   batch_out.collision_visits_count = 0;
@@ -488,22 +478,6 @@ void PolicyAlgorithm<P>::GatherBatch(
       return false;
     }
 
-    if (config.has_node_store) {
-      assert(batch_out.leaves.size() < batch_out.leaves.capacity());
-      auto& leaf = batch_out.leaves.emplace_back();
-      leaf.key = leaf_key;
-      leaf.path = full_path;
-      leaf.recent_positions_count =
-          CopyRecentPositions(scratch_history, leaf.recent_positions);
-      leaf.is_root = is_root_leaf;
-      leaf.first_two_fold_step_index = first_two_fold_step_index;
-      leaf.two_fold_cycle_plies = two_fold_cycle_plies;
-      leaf.state = GatheredLeaf::State::kPending;
-      in_flight_keys.insert(leaf_key);
-      ++total_budget_used;
-      return false;
-    }
-
     NodeEval eval = DetectTerminal(scratch_history.GetPositions(), is_root_leaf);
     if (eval.terminal != TerminalKind::kNonTerminal) {
       const bool is_accepted = InsertNode(leaf_key, eval);
@@ -541,7 +515,6 @@ void PolicyAlgorithm<P>::GatherBatch(
     leaf.eval.priors.resize(leaf.eval.moves.size());
 
     if (backend == nullptr) {
-      leaf.state = GatheredLeaf::State::kPending;
       in_flight_keys.insert(leaf_key);
       ++total_budget_used;
       return false;
@@ -581,7 +554,6 @@ void PolicyAlgorithm<P>::GatherBatch(
       return true;
     }
 
-    leaf.state = GatheredLeaf::State::kQueued;
     in_flight_keys.insert(leaf_key);
     ++total_budget_used;
     return false;
@@ -981,81 +953,30 @@ NodeSummary PolicyAlgorithm<P>::GetNodeSummary(NodeKey key) const {
 }
 
 template <typename P>
-size_t PolicyAlgorithm<P>::Evict(NodeStore* store, size_t max, NodeKey keep,
-                                 Metrics* metrics) {
+size_t PolicyAlgorithm<P>::Evict(size_t max, NodeKey keep, Metrics* metrics) {
   const size_t size = graph_.Size();
   if (size == 0 || max == 0) return 0;
   constexpr double kMinEvictFraction = 0.1;
   const double fraction =
       std::clamp(static_cast<double>(max) / size, kMinEvictFraction, 1.0);
-  return FinishEvict(
-      store,
-      graph_.EvictNodes(max, fraction, reuse_history_.current_epoch(), keep,
-                        /*collect_for_store=*/store != nullptr),
-      metrics);
+  const size_t evicted =
+      graph_.EvictNodes(max, fraction, reuse_history_.current_epoch(), keep);
+  if (metrics && evicted > 0) metrics->nodes_evicted.fetch_add(evicted);
+  return evicted;
 }
 
 template <typename P>
-size_t PolicyAlgorithm<P>::EvictStale(NodeStore* store, size_t max,
-                                      NodeKey keep, float min_recall,
-                                      Metrics* metrics,
+size_t PolicyAlgorithm<P>::EvictStale(size_t max, NodeKey keep,
+                                      float min_recall, Metrics* metrics,
                                       const std::atomic<bool>& is_stopping) {
   if (graph_.Size() == 0 || max == 0) return 0;
   const uint16_t min_age =
       reuse_history_.StaleAgeCutoff(graph_.GetNodeVisits(keep), min_recall);
   if (min_age == 0) return 0;
-  return FinishEvict(store,
-                     graph_.EvictStaleNodes(
-                         max, reuse_history_.current_epoch(), min_age, keep,
-                         /*collect_for_store=*/store != nullptr, is_stopping),
-                     metrics);
-}
-
-template <typename P>
-size_t PolicyAlgorithm<P>::FinishEvict(
-    NodeStore* store, typename GameGraph<P>::EvictScanResult scan,
-    Metrics* metrics) {
-  size_t erased = scan.erased_count;
-  if (scan.nodes_to_store.empty()) {
-    if (metrics && erased > 0) metrics->nodes_evicted.fetch_add(erased);
-    return erased;
-  }
-
-  // Store before erasing so a concurrent miss always finds the record.
-  size_t total_bytes = 0;
-  for (const auto& [key, node] : scan.nodes_to_store) {
-    total_bytes += SerializedNodeSize(node);
-  }
-  std::vector<uint8_t> buffer(total_bytes);
-  std::vector<StoredNode> records;
-  records.reserve(scan.nodes_to_store.size());
-  size_t offset = 0;
-  for (const auto& [key, node] : scan.nodes_to_store) {
-    const size_t record_size = SerializedNodeSize(node);
-    const absl::Span<uint8_t> record =
-        absl::MakeSpan(buffer).subspan(offset, record_size);
-    SerializeNode(node, record);
-    records.push_back({.key = key, .record = record});
-    offset += record_size;
-  }
-  store->StoreBatch(records);
-
-  // Modified nodes stay in the graph; stale store records are harmless
-  // because the graph is checked first.
-  size_t store_erased = 0;
-  for (const auto& [key, node] : scan.nodes_to_store) {
-    if (graph_.EraseNode(key, node.version)) ++store_erased;
-  }
-  erased += store_erased;
-  const size_t skipped = scan.nodes_to_store.size() - store_erased;
-
-  if (metrics) {
-    metrics->node_store_evict_batches.fetch_add(1);
-    metrics->nodes_stored.fetch_add(records.size());
-    if (erased > 0) metrics->nodes_evicted.fetch_add(erased);
-    if (skipped > 0) metrics->evictions_skipped.fetch_add(skipped);
-  }
-  return erased;
+  const size_t evicted = graph_.EvictStaleNodes(
+      max, reuse_history_.current_epoch(), min_age, keep, is_stopping);
+  if (metrics && evicted > 0) metrics->nodes_evicted.fetch_add(evicted);
+  return evicted;
 }
 
 template <typename P>

@@ -2,8 +2,8 @@
 
 Lc5 is an experimental search, started with `lc0 lc5`. PUCT, FPU, collision
 scaling, and their defaults match `dag_classic`; what differs is the persistent
-graph representation, cold-tier node store, and clean separation between search
-policies, batch gathering, and evaluation. Code is in `src/search/lc5/`.
+graph representation and clean separation between search policies, batch
+gathering, and evaluation. Code is in `src/search/lc5/`.
 
 ## Differences from classic
 
@@ -14,8 +14,7 @@ policies, batch gathering, and evaluation. Code is in `src/search/lc5/`.
   `position` the root is simply looked up again; nothing is promoted or pruned.
   It is cleared on `ucinewgame`, a different start position, or a backend
   change. By default `Lc5GraphNodeLimit` caps the graph at 10M nodes and
-  `EvictionWorker` proactively trims stale or low-visit nodes (see "Eviction
-  and node store").
+  `EvictionWorker` proactively trims stale or low-visit nodes (see "Eviction").
 - **Statistics on edges.** Each edge records its own visits and value. Under
   the default `puct-dag` policy, an edge caches the child's current value so
   every parent sees the shared node's full value; with `Lc5Policy=puct`, each
@@ -74,11 +73,10 @@ Code: `session/search_session.cc`, `session/eval_worker_pool.cc`,
      divergence short-circuiting suppressed at the two-fold ply); during backup,
      real values propagate below that ply and a path-local draw is substituted
      above it without marking the graph node terminal.
-   - The node **doesn't exist yet**: if a `NodeStore` is active, queued for
-     store lookup; otherwise checked for terminals, added directly to the
-     batch's `BackendComputation` (using an inline 8-position slice), and either
-     backed up immediately on an NN cache hit (`FETCHED_IMMEDIATELY`) or queued
-     for GPU evaluation.
+   - The node **doesn't exist yet**: checked for terminals, added directly to
+     the batch's `BackendComputation` (using an inline 8-position slice), and
+     either backed up immediately on an NN cache hit (`FETCHED_IMMEDIATELY`) or
+     queued for GPU evaluation.
 
 3. **Collision cancellation and double-buffered evaluation.** Before returning
    `GatheredBatch` to `EvalWorkerPool`, an `absl::Cleanup` cancels every
@@ -131,25 +129,15 @@ Collision budget per batch follows `dag_classic`'s power-law curve on
 - **The controller** (1 thread per search): watches the clock, updates
   remaining playouts for root smart-pruning, prints `info`, triggers
   eviction, and handles stopping.
-- **Eviction worker** (`EvictionWorker`): background thread for graph eviction
-  and optional `NodeStore` writes/restores.
+- **Eviction worker** (`EvictionWorker`): background thread for graph eviction.
 
-## Eviction and node store
+## Eviction
 
 With `Lc5GraphNodeLimit` > 0 (default `10,000,000`), `EvictionWorker` keeps the
 graph near the limit and proactively trims stale nodes from earlier search
-epochs (`Lc5EvictionMinRecall`, default `0.9999`) while idle:
-
-- **Eviction.** Picks unreserved (`in_flight == 0`) non-root nodes from rolling
-  shard windows, evicting oldest epochs first and then fewest visits. When
-  `Lc5NodeStore=memory` is enabled, multi-visit nodes (`visits > 1`) are
-  serialized (`policies/node_serialization.h`) and written to the store in two
-  phases (snapshot under shard lock, write to store, then erase only if the
-  node's `version` is unchanged).
-- **Restore.** When `Lc5NodeStore` is active, missing leaves are looked up in
-  the store before terminal detection / NN evaluation; on a hit, the node is
-  restored directly into the graph (`RestoreNode`) with `in_flight = 0` and
-  counted as a restore rather than an NN evaluation.
+epochs (`Lc5EvictionMinRecall`, default `0.9999`) while idle. It picks
+unreserved (`in_flight == 0`) non-root nodes from rolling shard windows,
+evicting oldest epochs first and then fewest visits, and erases them in place.
 
 ## Time management
 
@@ -196,23 +184,22 @@ Reading the `info` line:
 
 ## Code map
 
-Four subdirectories: `graph/` is the node data model, `store/` is the graph's
-cold tier, `session/` is the `SearchSession` / `EvalWorkerPool` machinery, and
-`policies/` holds the search policies. `store/` sees only node keys and opaque
-records; the graph does not include it. The root holds the engine, settings,
-batch-gather types, eviction worker, time manager, and the `SearchAlgorithm`
-seam between `session/` and `policies/`.
+Three subdirectories: `graph/` is the node data model, `session/` is the
+`SearchSession` / `EvalWorkerPool` machinery, and `policies/` holds the search
+policies. The root holds the engine, settings, batch-gather types, eviction
+worker, time manager, and the `SearchAlgorithm` seam between `session/` and
+`policies/`.
 
 | File | What's there |
 |---|---|
-| `engine.h/.cc` | UCI glue: owns `SearchAlgorithm` (and its graph), `NodeStore`, `EvictionWorker`, starts a `SearchSession` per `go`, carries saved time. |
+| `engine.h/.cc` | UCI glue: owns `SearchAlgorithm` (and its graph), `EvictionWorker`, starts a `SearchSession` per `go`, carries saved time. |
 | `search_algorithm.h` | `SearchAlgorithm` interface: `GatherBatch`, `BackupPath`, `CancelPath`, `RunVisit`, eviction, reporting. |
 | `batch_gather.h` | `BatchGatherConfig`, `GatheredLeaf`, `GatheredBatch`, `CalculateCollisionsLeft`, `CopyRecentPositions`. |
 | `visit.h` | `PathStep` (with O(1) `edge_index`), `VisitOrigin`, `Visit`. |
 | `settings.h/.cc` | Machinery options, collision scaling options, and automatic resolution. |
 | `metrics.h/.cc` | Debug counters bumped by both `session/` and `policies/`. |
 | `time_manager.h/.cc` | Per-move deadline, smart pruning's visit estimate, saved time. |
-| `eviction_worker.h/.cc` | Background graph eviction and optional `NodeStore` persistence. |
+| `eviction_worker.h/.cc` | Background graph eviction. |
 | `session/search_session.h/.cc` | `SearchSession`: controller, early stop, `info`/`bestmove`, double-buffered gather/finish loop. |
 | `session/eval_worker_pool.h/.cc` | `EvalWorkerPool`: runs whole `GatheredBatch`es concurrently across `EvalThreads`. |
 | `session/messages.h` | `NodeEval` terminal/prior helpers shared by session and policies. |
@@ -220,8 +207,6 @@ seam between `session/` and `policies/`.
 | `graph/graph.h` | `GameGraph<P>`: sharded node map, `BatchEdgePick<P>`, `SelectEdgesForBatch` (with generic `PickEdgeToVisit` fallback), O(1) indexed reservations/backup, rolling eviction. |
 | `graph/key.h`, `graph/value.h`, `graph/prior.h` | Node keys; value stats, bounds, perspective flips; fp16 priors. |
 | `graph/node.h`, `graph/node_eval.h` | Node, edge and tried-edge state; node evaluations and terminal kinds. |
-| `store/node_store.h/.cc`, `store/memory_node_store.h/.cc` | Cold-tier `NodeStore` interface and in-RAM implementation. |
-| `policies/node_serialization.h` | Trivially-copyable node serialization for `NodeStore`. |
 | `policies/policy_algorithm.h` | `PolicyAlgorithm<P>` implements `SearchAlgorithm` on `GameGraph<P>`: multivisit `GatherBatch` DFS, collision upsizing/cancellation, backup, PV walk. |
 | `policies/puct.h/.cc` | `PuctPolicy<Self>`: PUCT selection (`PickEdgeToVisit` and closed-form `PickEdgesForBatch`), PV edge, bounds, score/WDL, and PUCT options (`PuctParams`). |
 | `policies/puct_averaging.cc` | `PuctAveraging` (`puct`): running-average edge/node backup. |
@@ -246,7 +231,6 @@ seam between `session/` and `policies/`.
 | `Lc5Policy` | `puct-dag` | Search policy: `puct-dag` or `puct` (see "Policies"). |
 | `Lc5GraphNodeLimit` | 10000000 | Graph nodes kept in RAM (`0` keeps all nodes). |
 | `Lc5EvictionMinRecall` | 0.9999 | Minimum live-node recall for idle proactive stale eviction (`1.0` disables). |
-| `Lc5NodeStore` | `none` | Cold-tier node store (`none` or `memory`). |
 | `MaxActiveVisits`, `ActiveVisitsRatio`, `MaxBatchDelayMs` | legacy | Retained for CLI/UCI compatibility. |
 
 Options shared by `puct` and `puct-dag`:
@@ -293,7 +277,6 @@ own repetitions (both policies).
 ## Not done yet
 
 - Proving repetition draws, Syzygy, MultiPV, training data output, a
-  memory-based limit (the limit counts nodes), an on-disk node store, and
-  saving and reloading a graph.
+  memory-based limit (the limit counts nodes), and saving and reloading a graph.
 
 `scripts/benchmark_lc5.py` is a speed benchmark harness.

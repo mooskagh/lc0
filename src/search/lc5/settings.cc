@@ -28,9 +28,7 @@
 #include "search/lc5/settings.h"
 
 #include <algorithm>
-#include <string>
 #include <thread>
-#include <vector>
 
 #include "search/lc5/graph/graph.h"
 #include "utils/exception.h"
@@ -74,16 +72,12 @@ const OptionId kMaxOutOfOrderEvalsFactor{
 const OptionId kGraphNodeLimit{
     "lc5-graph-node-limit", "Lc5GraphNodeLimit",
     "Lc5 graph nodes kept in RAM. Above it, stale and low-visit nodes are "
-    "evicted (and optionally moved to a node store when Lc5NodeStore is set). "
-    "0 keeps every node in the graph."};
+    "evicted. 0 keeps every node in the graph."};
 const OptionId kEvictionMinRecall{
     "lc5-eviction-min-recall", "Lc5EvictionMinRecall",
     "Minimum live-node recall to maintain when proactively evicting stale "
     "nodes below Lc5GraphNodeLimit while idle. 1.0 disables proactive "
     "eviction."};
-const OptionId kNodeStore{
-    "lc5-node-store", "Lc5NodeStore",
-    "Cold-tier node store for multi-visit nodes evicted from the Lc5 graph."};
 const OptionId kMoveOverhead{"move-overhead", "MoveOverheadMs",
                              "Time reserved for communication overhead."};
 const OptionId kSmartPruningFactor{
@@ -91,11 +85,6 @@ const OptionId kSmartPruningFactor{
     "Stop early once the best root move cannot be overtaken by the remaining "
     "visits divided by this factor; the unused time is spent on the next "
     "move. 0 disables it."};
-
-NodeStoreKind ParseNodeStoreKind(const std::string& value) {
-  if (value == "memory") return NodeStoreKind::kMemory;
-  return NodeStoreKind::kNone;
-}
 
 }  // namespace
 
@@ -117,9 +106,6 @@ void Settings::Populate(OptionsParser* options) {
   options->Add<FloatOption>(kMaxOutOfOrderEvalsFactor, 0.0f, 100.0f) = 2.4f;
   options->Add<IntOption>(kGraphNodeLimit, 0, 2'000'000'000) = 10'000'000;
   options->Add<FloatOption>(kEvictionMinRecall, 0.5f, 1.0f) = 0.9999f;
-  options->Add<ChoiceOption>(kNodeStore,
-                             std::vector<std::string>{"none", "memory"}) =
-      "none";
   options->Add<IntOption>(kMoveOverhead, 0, 100000000) = 200;
   options->Add<FloatOption>(kSmartPruningFactor, 0.0f, 10.0f) = 1.33f;
 }
@@ -143,9 +129,7 @@ Settings::Settings(const OptionsDict& options)
                   .graph_node_limit =
                       static_cast<size_t>(options.Get<int>(kGraphNodeLimit)),
                   .eviction_min_recall =
-                      options.Get<float>(kEvictionMinRecall),
-                  .node_store =
-                      ParseNodeStoreKind(options.Get<std::string>(kNodeStore))},
+                      options.Get<float>(kEvictionMinRecall)},
       history_key_length_(options.Get<int>(kHistoryKeyLength)),
       time_management_{
           .move_overhead_ms = options.Get<int>(kMoveOverhead),
