@@ -48,16 +48,21 @@ namespace {
 //
 // When an edge enters an already-evaluated or diverged transposed child,
 // GetDivergentChildBackup refreshes the parent edge in place without an NN
-// evaluation. A two-fold draw is cached by the edge that reached it and reaches
-// ancestors only through the nodes' values.
+// evaluation. Repetition draws are path-dependent, so they blend as a single
+// incremental visit instead of retroactively replacing prior visits on a
+// shared edge.
 struct PuctDag : PuctPolicy<PuctDag> {
   static constexpr std::string_view kName = "puct-dag";
 
   // Sent to the parent during backprop: the node's current mean and bounds.
-  static BackupValue MakeCurrentBackup(const Node<PuctDag>& node) {
+  static BackupValue MakeCurrentBackup(const Node<PuctDag>& node,
+                                       bool is_repetition = false) {
     const ValueStats& stats = node.stats;
-    return {VisitValue{.q = stats.Q(), .d = stats.D(), .m = stats.M()}.Parent(),
-            stats.bounds.Parent()};
+    return {
+        .value =
+            VisitValue{.q = stats.Q(), .d = stats.D(), .m = stats.M()}.Parent(),
+        .bounds = stats.bounds.Parent(),
+        .is_repetition = is_repetition};
   }
 
   // Short-circuits descent at a transposed child whose stats or bounds have
@@ -95,16 +100,23 @@ struct PuctDag : PuctPolicy<PuctDag> {
   static BackupValue BackupLeaf(Node<PuctDag>& node,
                                 const BackupValue& backup) {
     BackupLeafNode(node, backup);
-    return MakeCurrentBackup(node);
+    return MakeCurrentBackup(node, backup.is_repetition);
   }
 
   // Folds `backup` into the node and the edge the visit took, and returns the
   // node's current value and bounds. The node's mean swaps the edge's old
   // contribution (n visits at its cached value) for the new one (n + 1 visits
-  // at the child's value).
+  // at the child's value). Repetition draws are path-dependent, so they blend
+  // as a single incremental visit instead of replacing prior edge visits.
   static BackupValue BackupThroughEdge(Node<PuctDag>& node,
                                        TriedEdge<PuctDag>& edge,
                                        const BackupValue& backup) {
+    if (backup.is_repetition) {
+      node.stats.Add(backup.value);
+      edge.stats.Add(backup.value);
+      UpdateEdgeBounds(node, edge, edge.stats.bounds.Tighten(backup.bounds));
+      return MakeCurrentBackup(node);
+    }
     ValueStats& stats = node.stats;
     ValueStats& edge_stats = edge.stats;
     const VisitValue& value = backup.value;

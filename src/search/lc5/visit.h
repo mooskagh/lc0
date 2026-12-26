@@ -27,7 +27,9 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "chess/position.h"
@@ -58,6 +60,11 @@ struct Visit {
   NodeKey tip_node_key{};
   // Reserved edges from the origin to tip_node_key.
   std::vector<PathStep> path{};
+  // Path depth (`path.size()`) of the first in-search two-fold repetition
+  // encountered during descent. Backup propagates real leaf values below this
+  // node and switches to a path-local repetition draw above it.
+  std::optional<size_t> first_two_fold_step_index{};
+  int two_fold_cycle_plies = 0;
 };
 
 }  // namespace lczero::lc5

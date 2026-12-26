@@ -466,7 +466,9 @@ void SearchSession::FinishCompletedBatch(std::unique_ptr<GatheredBatch> batch) {
                        algorithm_->GetGraphSize());
         if (leaf.is_root) is_root_materialized = true;
         algorithm_->BackupPath(leaf.path, leaf.eval.leaf, metrics_,
-                               leaf.eval.terminal);
+                               leaf.eval.terminal,
+                               leaf.first_two_fold_step_index,
+                               leaf.two_fold_cycle_plies);
         ++completed_count;
       } else {
         metrics_.publications_rejected.fetch_add(1, std::memory_order_relaxed);
@@ -497,7 +499,9 @@ void SearchSession::FinishCompletedBatch(std::unique_ptr<GatheredBatch> batch) {
                          algorithm_->GetGraphSize());
           if (leaf.is_root) is_root_materialized = true;
           algorithm_->BackupPath(leaf.path, leaf.eval.leaf, metrics_,
-                                 leaf.eval.terminal);
+                                 leaf.eval.terminal,
+                                 leaf.first_two_fold_step_index,
+                                 leaf.two_fold_cycle_plies);
           ++completed_count;
         } else {
           metrics_.publications_rejected.fetch_add(1,
