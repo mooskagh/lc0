@@ -28,6 +28,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 #include "neural/backend.h"
 #include "search/lc5/store/node_store.h"
@@ -45,8 +46,19 @@ class Settings {
     int minibatch_size;         // Target NN batch size.
     int max_active_visits;      // VisitPool capacity: live visits, hard cap.
     int max_batch_delay_ms;     // Longest wait to fill a partial batch.
-    // Collision waiters <= 1 + this * max(0, tree visits - 28).
+    // Retained for CLI compatibility (unused; collisions use MaxCollision*).
     float active_visits_ratio;
+    // Maximum temporary ancestor collision visits allowed between completions.
+    int max_collision_visits;
+    // Maximum collision events allowed between completions.
+    int max_collision_events;
+    // Tree size where max collision visits starts scaling up from 1.
+    int max_collision_visits_scaling_start;
+    // Tree size where max collision visits reaches max_collision_visits (0
+    // disables scaling).
+    int max_collision_visits_scaling_end;
+    // Curve exponent for collision visit scaling between start and end.
+    float max_collision_visits_scaling_power;
     // Graph nodes kept in RAM; 0 means unlimited.
     size_t graph_node_limit;
     // Minimum live-node recall to maintain during proactive idle eviction below
@@ -72,5 +84,10 @@ class Settings {
   int history_key_length_;
   TimeManager::Config time_management_;
 };
+
+// Computes the scaled collision visit budget for `tree_visits` matching
+// classic/dag_classic's scaling curve.
+int CalculateCollisionsLeft(uint64_t tree_visits,
+                            const Settings::Resolved& settings);
 
 }  // namespace lczero::lc5

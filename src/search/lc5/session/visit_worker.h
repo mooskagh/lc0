@@ -65,6 +65,7 @@ class VisitWorker {
     const NodeStore* store;
     const Settings::Resolved& settings;
     const VisitOrigin& root;
+    uint64_t root_visits_at_start;
     VisitPool& visit_pool;
     Metrics& metrics;
     VisitLimiter& limiter;
@@ -115,36 +116,39 @@ class VisitWorker {
     return !queued_loads_.empty() || !queued_evals_.empty();
   }
 
+  struct ActiveCollision {
+    std::vector<PathStep> path;
+    uint32_t in_flight_count = 0;
+  };
+
   // Admission and wakeups.
   // Admits new visits from the root, up to kVisitsPerPass and this worker's
   // share of the pool.
   void AdmitNewRootVisits();
-  void WakeAdmissionWaiters();
+  void WakeAdmissionWaiters(bool is_progress_made);
   void DeliverWakeup(const VisitWakeup& wakeup);
-  void SendVisitWakeups(size_t to, std::vector<VisitWakeup>& batch);
 
-  struct QueuedVisit {
-    VisitId id;
-    bool reselect_at_parent = false;
-  };
-
-  // Visit steps.
-  void AdvanceVisit(QueuedVisit queued);
+  // Visit steps and completion-reset ancestor collisions.
+  void AdvanceVisit(VisitId id);
   void HandleWakeup(const VisitWakeup& wakeup);
+  void HandleEdgeCollision(Visit& visit);
+  void HandleAlreadyOpenCollision(Visit& visit);
+  void ResetCollisions();
+  void RefundUnstartedReadyVisits();
   void CancelVisit(Visit& visit);
   void ReleaseVisit(VisitId id, bool completed);
+  void ReleaseCollisionVisit(VisitId id);
 
   // Materializations.
-  // Opens or subscribes to a materialization for `visit.tip_node_key` and
-  // suspends `visit`. Returns false if the node is already materialized, so the
-  // caller can descend.
-  bool SuspendVisit(const Visit& visit);
+  // Attempts to open a materialization for `visit.tip_node_key`. Returns false
+  // if the node is already materialized (caller continues descending); handles
+  // `kAlreadyOpen` as a collision and returns true; opens and suspends `visit`
+  // on `kOpened` and returns true.
+  bool SuspendOrCollideVisit(Visit& visit);
   // Resolves a materialization by evaluation: cancels if stopping, publishes
   // immediately if terminal or cached, or enqueues for async NN evaluation.
   void EvaluateMaterialization(Materialization materialization);
-  // Closes `key` in the materialization table, releases its collision waiters
-  // from the limiter, and returns the owner and waiters to wake.
-  MaterializationTable::Waiters CloseMaterialization(NodeKey key);
+  MaterializationTable::Owner CloseMaterialization(NodeKey key);
   void PublishMaterialization(NodeKey key, NodeEval eval);
   // Publishes a node restored from the store; returns false, with the
   // materialization still open, if the record was rejected.
@@ -169,14 +173,19 @@ class VisitWorker {
                              // (`context_.visit_worker_inboxes[worker_id_]`).
 
   // Visits and wakeups.
-  std::deque<QueuedVisit> ready_visits_;
-  // Owned visits: ready or waiting on a materialization.
+  std::deque<VisitId> ready_visits_;
+  // Owned visits: ready or waiting on an open materialization.
   size_t active_visits_ = 0;
+  // Temporary ancestor collision virtual losses held until the next
+  // completion/restore resets them.
+  std::vector<ActiveCollision> active_collisions_;
+  int remaining_collision_visits_count_ = 1;
+  int remaining_collision_events_count_ = 1;
+  uint64_t collision_epoch_ = 0;
+  bool is_collision_paused_ = false;
   // Wakeups for this worker's own visits (e.g. from a terminal or cached leaf
   // closed during AdvanceVisit), drained via DrainLocalWakeups.
   std::vector<VisitWakeup> local_wakeups_;
-  // Indexed by target worker.
-  std::vector<std::vector<VisitWakeup>> outgoing_wakeups_;
 
   // Materializations and in-flight jobs.
   static constexpr size_t kMaxRecycledHistoriesCount = 512;
@@ -192,7 +201,8 @@ class VisitWorker {
 
   // Per-pass notifications and shutdown/drain state.
   // Set during a pass and flushed once in FlushNotifications.
-  bool notify_admission_waiters_ = false;
+  bool notify_slot_waiters_ = false;
+  bool notify_progress_waiters_ = false;
   bool notify_controller_ = false;
   // Set once ready visits are drained on stop; prevents re-waking on stop and
   // gates `drained_`.

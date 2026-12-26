@@ -89,8 +89,9 @@ void SortByPrior(NodeEval& eval) {
 VisitWorker::VisitWorker(size_t worker_id, const Context& context)
     : worker_id_(worker_id),
       context_(context),
-      inbox_(context.visit_worker_inboxes[worker_id]),
-      outgoing_wakeups_(context.visit_worker_inboxes.size()) {}
+      inbox_(context.visit_worker_inboxes[worker_id]) {
+  ResetCollisions();
+}
 
 bool VisitWorker::IsDrained() {
   absl::MutexLock lock(inbox_.mutex);
@@ -104,10 +105,16 @@ bool VisitWorker::IsDrained() {
 
 void VisitWorker::AdmitNewRootVisits() {
   // A modest per-worker share prevents one worker from monopolizing the pool.
+  // Cap the burst by `remaining_collision_visits_count_` so small trees
+  // (remaining_collision_visits_count_ == 1) pause immediately after a root
+  // collision without over-admitting visits.
   const size_t share = CeilDiv(context_.visit_pool.capacity(),
                                context_.visit_worker_inboxes.size());
+  const size_t max_burst = std::min<size_t>(
+      kVisitsPerPass,
+      static_cast<size_t>(std::max(1, remaining_collision_visits_count_)));
   const size_t count =
-      std::min(kVisitsPerPass, share - std::min(share, active_visits_));
+      std::min(max_burst, share - std::min(share, active_visits_));
   const size_t granted = context_.limiter.TryAcquireVisits(worker_id_, count);
   for (size_t i = 0; i < granted; ++i) {
     Visit* visit = context_.visit_pool.Allocate();
@@ -115,40 +122,27 @@ void VisitWorker::AdmitNewRootVisits() {
     visit->tip_node_history.Reserve(context_.root.history.GetLength() + 64);
     visit->tip_node_history = context_.root.history;
     visit->tip_node_key = context_.root.key;
-    ready_visits_.push_back({.id = visit->id});
+    ready_visits_.push_back(visit->id);
   }
   active_visits_ += granted;
   RaiseHighWater(context_.metrics.visits_ready_high_water,
                  ready_visits_.size());
 }
 
-void VisitWorker::WakeAdmissionWaiters() {
-  for (size_t index : context_.limiter.TakeWorkersToWake()) {
+void VisitWorker::WakeAdmissionWaiters(bool is_progress_made) {
+  for (size_t index : context_.limiter.TakeWorkersToWake(is_progress_made)) {
     auto& inbox = context_.visit_worker_inboxes[index];
     absl::MutexLock lock(inbox.mutex);
     inbox.admission_ready = true;
   }
 }
 
-void VisitWorker::SendVisitWakeups(size_t to, std::vector<VisitWakeup>& batch) {
-  if (batch.empty()) return;
-  {
-    auto& inbox = context_.visit_worker_inboxes[to];
-    absl::MutexLock lock(inbox.mutex);
-    inbox.wakeups.insert(inbox.wakeups.end(), batch.begin(), batch.end());
-  }
-  batch.clear();
-  context_.metrics.inbox_notifications.fetch_add(1);
-}
-
 void VisitWorker::DeliverWakeup(const VisitWakeup& wakeup) {
-  (wakeup.worker == worker_id_ ? local_wakeups_
-                               : outgoing_wakeups_[wakeup.worker])
-      .push_back(wakeup);
+  assert(wakeup.worker == worker_id_);
+  local_wakeups_.push_back(wakeup);
 }
 
 void VisitWorker::HandleWakeup(const VisitWakeup& wakeup) {
-  // Each suspended visit waits on one materialization and is woken once.
   Visit& visit = context_.visit_pool.Get(wakeup.id);
   // Even on stop, visits that already have a leaf value to back up may finish.
   if (wakeup.kind == VisitWakeup::Kind::kBackup) {
@@ -162,41 +156,44 @@ void VisitWorker::HandleWakeup(const VisitWakeup& wakeup) {
     return;
   }
   context_.metrics.visits_resumed.fetch_add(1);
-  ready_visits_.push_back(
-      {.id = wakeup.id,
-       .reselect_at_parent =
-           wakeup.kind == VisitWakeup::Kind::kReselectAndDescend});
+  ready_visits_.push_back(wakeup.id);
 }
 
 void VisitWorker::RunBlocking() {
   for (;;) {
     ProcessInbox();  // Ingest finished store/eval jobs and visit wakeups.
     const bool stopping = IsStopping();
-    if (stopping) visits_cancelled_ = true;
+    if (stopping) {
+      visits_cancelled_ = true;
+      ResetCollisions();
+    }
     // Step up to kVisitsPerPass visits (or cancel all remaining visits when
-    // stopping). Admit new root visits only when ready_visits_ is empty, so
-    // each admitted batch is stepped and updates the collision waiter count
-    // before we ask the limiter for more.
+    // stopping). Admit new root visits only when ready_visits_ is empty and
+    // collision admission is not paused.
     for (size_t i = 0;; ++i) {
       // Process wakeups queued for this worker's own visits (e.g. synchronous
       // terminal/cached leaf completions from AdvanceVisit).
       DrainLocalWakeups();
-      if (ready_visits_.empty() && !IsStopping()) {
+      if (ready_visits_.empty() && !IsStopping() && !is_collision_paused_) {
         AdmitNewRootVisits();
       }
       if (ready_visits_.empty() || (!stopping && i == kVisitsPerPass)) break;
-      const QueuedVisit queued = ready_visits_.front();
+      const VisitId id = ready_visits_.front();
       ready_visits_.pop_front();
-      AdvanceVisit(queued);
+      AdvanceVisit(id);
     }
     SendJobs();  // Dispatch queued store loads and NN evals as AsyncJobs.
-    for (size_t i = 0; i < context_.visit_worker_inboxes.size(); ++i) {
-      SendVisitWakeups(i, outgoing_wakeups_[i]);  // Wake peers' waiting visits.
-    }
     FlushNotifications();  // Signal controller, admission waiters, evaluator.
     if (shutdown_) break;
     if (HasReadyWork()) continue;  // Start next pass without locking inbox_.
-    // Sleep until new inbox work, admission capacity, or stop/shutdown arrives.
+    if (is_collision_paused_ && !IsStopping()) {
+      if (!context_.limiter.PauseForProgress(worker_id_, collision_epoch_)) {
+        ResetCollisions();
+        ReportProducingStatus(true);
+        continue;
+      }
+    }
+    // Sleep until new inbox work, admission/progress wakeup, or stop/shutdown.
     absl::MutexLock lock(inbox_.mutex);
     const auto ready = [&] {
       inbox_.mutex.AssertReaderHeld();
@@ -228,6 +225,9 @@ void VisitWorker::ProcessInbox() {
   for (const auto& wakeup : wakeups) HandleWakeup(wakeup);
   for (auto& job : completions) FinishJob(std::move(job));
   DrainLocalWakeups();
+  if (admission_ready || !completions.empty()) {
+    ResetCollisions();
+  }
 }
 
 void VisitWorker::DrainLocalWakeups() {
@@ -240,10 +240,15 @@ void VisitWorker::DrainLocalWakeups() {
 
 void VisitWorker::FlushNotifications() {
   const bool drained = visits_cancelled_ && active_visits_ == 0 &&
+                       active_collisions_.empty() &&
                        materializations_in_flight_ == 0 && !HasQueuedIo() &&
                        local_wakeups_.empty();
   if (drained_.exchange(drained) != drained) notify_controller_ = true;
-  if (std::exchange(notify_admission_waiters_, false)) WakeAdmissionWaiters();
+  const bool is_progress_made = std::exchange(notify_progress_waiters_, false);
+  const bool is_slot_freed = std::exchange(notify_slot_waiters_, false);
+  if (is_progress_made || is_slot_freed) {
+    WakeAdmissionWaiters(is_progress_made);
+  }
   if (std::exchange(notify_controller_, false)) {
     context_.controller_signal.Notify();
   }
@@ -255,24 +260,136 @@ bool VisitWorker::HasReadyWork() const {
          (CanSendJob() && HasQueuedIo());
 }
 
-void VisitWorker::AdvanceVisit(QueuedVisit queued) {
-  Visit& visit = context_.visit_pool.Get(queued.id);
+void VisitWorker::AdvanceVisit(VisitId id) {
+  Visit& visit = context_.visit_pool.Get(id);
   for (;;) {
     if (IsStopping()) {
       CancelVisit(visit);
       return;
     }
-    if (context_.algorithm.RunVisit(
-            visit, context_.metrics,
-            std::exchange(queued.reselect_at_parent, false)) ==
-        SearchAlgorithm::RunResult::kCompleted) {
+    const auto result = context_.algorithm.RunVisit(visit, context_.metrics);
+    if (result == SearchAlgorithm::RunResult::kCompleted) {
       ReleaseVisit(visit.id, /*completed=*/true);
       return;
     }
-    // If the node happens to have appeared meanwhile, SuspendVisit will return
-    // false we continue the descent.
-    if (SuspendVisit(visit)) return;
+    if (result == SearchAlgorithm::RunResult::kCollision) {
+      HandleEdgeCollision(visit);
+      return;
+    }
+    // If the node happens to have appeared meanwhile, SuspendOrCollideVisit
+    // returns false and we continue descending.
+    if (SuspendOrCollideVisit(visit)) return;
   }
+}
+
+void VisitWorker::HandleEdgeCollision(Visit& visit) {
+  if (visit.path.empty()) {
+    // Root selected an unvisited edge already in flight; no ancestors exist to
+    // upsize, so pause admission until a completion arrives (matching
+    // dag_classic).
+    remaining_collision_visits_count_ = 0;
+    is_collision_paused_ = true;
+    context_.metrics.collision_events.fetch_add(1);
+    ReleaseCollisionVisit(visit.id);
+    RefundUnstartedReadyVisits();
+    return;
+  }
+  if (remaining_collision_visits_count_ <= 0 ||
+      remaining_collision_events_count_ <= 0) {
+    context_.algorithm.CancelVisit(visit);
+    is_collision_paused_ = true;
+    ReleaseCollisionVisit(visit.id);
+    RefundUnstartedReadyVisits();
+    return;
+  }
+  const int extra_in_flight_count = std::clamp(
+      visit.min_visits_to_change, 1, remaining_collision_visits_count_);
+  // `visit.path` already holds 1 tentative `in_flight` on each edge; add the
+  // remaining `extra_in_flight_count - 1` so ancestors divert in one collision
+  // event.
+  if (extra_in_flight_count > 1) {
+    context_.algorithm.AddPathInFlight(
+        visit.path, static_cast<uint32_t>(extra_in_flight_count - 1));
+  }
+  active_collisions_.push_back(
+      {.path = std::move(visit.path),
+       .in_flight_count = static_cast<uint32_t>(extra_in_flight_count)});
+  remaining_collision_visits_count_ -= extra_in_flight_count;
+  --remaining_collision_events_count_;
+  context_.metrics.collision_events.fetch_add(1);
+  context_.metrics.collision_visits.fetch_add(
+      static_cast<uint64_t>(extra_in_flight_count));
+  ReleaseCollisionVisit(visit.id);
+  if (remaining_collision_visits_count_ <= 0 ||
+      remaining_collision_events_count_ <= 0) {
+    is_collision_paused_ = true;
+    RefundUnstartedReadyVisits();
+  }
+}
+
+void VisitWorker::HandleAlreadyOpenCollision(Visit& visit) {
+  if (visit.path.empty()) {
+    // Root itself is already being materialized by another worker.
+    remaining_collision_visits_count_ = 0;
+    is_collision_paused_ = true;
+    context_.metrics.collision_events.fetch_add(1);
+    ReleaseCollisionVisit(visit.id);
+    RefundUnstartedReadyVisits();
+    return;
+  }
+  if (remaining_collision_visits_count_ <= 0 ||
+      remaining_collision_events_count_ <= 0) {
+    context_.algorithm.CancelVisit(visit);
+    is_collision_paused_ = true;
+    ReleaseCollisionVisit(visit.id);
+    RefundUnstartedReadyVisits();
+    return;
+  }
+  // Keep the 1 reservation along `visit.path` so the leaf's incoming unvisited
+  // edge stays capped at in_flight == 1 while blocking duplicate descents.
+  active_collisions_.push_back(
+      {.path = std::move(visit.path), .in_flight_count = 1});
+  --remaining_collision_visits_count_;
+  --remaining_collision_events_count_;
+  context_.metrics.collision_events.fetch_add(1);
+  context_.metrics.collision_visits.fetch_add(1);
+  ReleaseCollisionVisit(visit.id);
+  if (remaining_collision_visits_count_ <= 0 ||
+      remaining_collision_events_count_ <= 0) {
+    is_collision_paused_ = true;
+    RefundUnstartedReadyVisits();
+  }
+}
+
+void VisitWorker::ResetCollisions() {
+  for (const ActiveCollision& collision : active_collisions_) {
+    context_.algorithm.ReleasePathInFlight(collision.path,
+                                           collision.in_flight_count);
+  }
+  active_collisions_.clear();
+  const uint64_t tree_visits =
+      context_.root_visits_at_start +
+      context_.metrics.visits_completed.load(std::memory_order_relaxed);
+  remaining_collision_visits_count_ =
+      CalculateCollisionsLeft(tree_visits, context_.settings);
+  remaining_collision_events_count_ = context_.settings.max_collision_events;
+  collision_epoch_ = context_.limiter.completion_epoch();
+  is_collision_paused_ = false;
+}
+
+void VisitWorker::RefundUnstartedReadyVisits() {
+  std::deque<VisitId> remaining;
+  while (!ready_visits_.empty()) {
+    const VisitId id = ready_visits_.front();
+    ready_visits_.pop_front();
+    Visit& visit = context_.visit_pool.Get(id);
+    if (visit.path.empty()) {
+      ReleaseCollisionVisit(id);
+    } else {
+      remaining.push_back(id);
+    }
+  }
+  ready_visits_.swap(remaining);
 }
 
 void VisitWorker::CancelVisit(Visit& visit) {
@@ -286,7 +403,7 @@ void VisitWorker::ReleaseVisit(VisitId id, bool completed) {
   // or stop, so both the next acquirer and the controller's final info see the
   // released slot.
   context_.visit_pool.Release(id);
-  context_.limiter.ReleaseVisits(1);
+  context_.limiter.ReleaseVisits(1, /*is_refund_budget=*/false);
   if (completed) {
     const uint64_t count = context_.metrics.visits_completed.fetch_add(1) + 1;
     if (count >= context_.limiter.node_limit()) {
@@ -299,27 +416,33 @@ void VisitWorker::ReleaseVisit(VisitId id, bool completed) {
     context_.metrics.visits_cancelled.fetch_add(1);
   }
   // Admission and the controller are signalled once per pass, not per visit.
-  notify_admission_waiters_ = true;
+  notify_progress_waiters_ = true;
+}
+
+void VisitWorker::ReleaseCollisionVisit(VisitId id) {
+  --active_visits_;
+  context_.visit_pool.Release(id);
+  context_.limiter.ReleaseVisits(1, /*is_refund_budget=*/true);
+  notify_slot_waiters_ = true;
 }
 
 //////////////////////////////////////////////////////////////////////////////
-// Materialization: waiters, materializations and jobs.
+// Materialization: opening, closing and jobs.
 //////////////////////////////////////////////////////////////////////////////
 
-bool VisitWorker::SuspendVisit(const Visit& visit) {
-  const auto [status, waiters] = context_.materializations.OpenOrSubscribe(
-      visit.tip_node_key, visit.id, worker_id_,
-      [&] { return !context_.algorithm.ContainsNode(visit.tip_node_key); });
+bool VisitWorker::SuspendOrCollideVisit(Visit& visit) {
+  const MaterializationTable::OpenStatus status =
+      context_.materializations.TryOpen(
+          visit.tip_node_key, visit.id, worker_id_,
+          [&] { return !context_.algorithm.ContainsNode(visit.tip_node_key); });
   if (status == MaterializationTable::OpenStatus::kNotNeeded) return false;
 
-  context_.metrics.visits_suspended.fetch_add(1);
-  if (status == MaterializationTable::OpenStatus::kSubscribed) {
-    context_.metrics.materialization_waiters.fetch_add(1);
-    RaiseHighWater(context_.metrics.maximum_waiters_per_materialization,
-                   waiters);
+  if (status == MaterializationTable::OpenStatus::kAlreadyOpen) {
+    HandleAlreadyOpenCollision(visit);
     return true;
   }
 
+  context_.metrics.visits_suspended.fetch_add(1);
   context_.metrics.materializations_started.fetch_add(1);
   MaybeRequestEviction();
   Materialization materialization{
@@ -361,17 +484,15 @@ void VisitWorker::EvaluateMaterialization(Materialization materialization) {
   queued_evals_.push_back(std::move(materialization));
 }
 
-MaterializationTable::Waiters VisitWorker::CloseMaterialization(NodeKey key) {
-  auto waiters = context_.materializations.Close(key);
-  if (!waiters.waiters.empty()) notify_admission_waiters_ = true;
-  return waiters;
+MaterializationTable::Owner VisitWorker::CloseMaterialization(NodeKey key) {
+  return context_.materializations.Close(key);
 }
 
 void VisitWorker::PublishMaterialization(NodeKey key, NodeEval eval) {
   const bool accepted = context_.algorithm.InsertNode(key, eval);
-  const auto waiters = CloseMaterialization(key);
+  const auto owner = CloseMaterialization(key);
   if (key == context_.root.key && accepted) notify_controller_ = true;
-  assert(waiters.owner.worker == worker_id_);
+  assert(owner.worker == worker_id_);
   if (accepted) {
     context_.metrics.graph_nodes_created.fetch_add(1);
     RaiseHighWater(context_.metrics.graph_size_high_water,
@@ -380,60 +501,43 @@ void VisitWorker::PublishMaterialization(NodeKey key, NodeEval eval) {
   } else {
     context_.metrics.publications_rejected.fetch_add(1);
   }
-  // The owner backs up the new leaf value; waiters reselect and descend. A
-  // rejected publication resumes descending for everyone.
-  const auto wake = [&](MaterializationTable::Waiter waiter, bool owner) {
-    DeliverWakeup(
-        accepted && owner
-            ? VisitWakeup{.id = waiter.id,
-                          .worker = waiter.worker,
-                          .kind = VisitWakeup::Kind::kBackup,
-                          .terminal = eval.terminal,
-                          .value = eval.leaf}
-            : VisitWakeup{.id = waiter.id,
-                          .worker = waiter.worker,
-                          .kind = VisitWakeup::Kind::kReselectAndDescend});
-  };
-  // Wake the owner first so ProcessInbox backs it up before any waiter resumes.
-  wake(waiters.owner, true);
-  for (const auto& waiter : waiters.waiters) wake(waiter, false);
+  DeliverWakeup(accepted ? VisitWakeup{.id = owner.id,
+                                       .worker = owner.worker,
+                                       .kind = VisitWakeup::Kind::kBackup,
+                                       .terminal = eval.terminal,
+                                       .value = eval.leaf}
+                         : VisitWakeup{.id = owner.id,
+                                       .worker = owner.worker,
+                                       .kind = VisitWakeup::Kind::kRestored});
 }
 
 bool VisitWorker::TryRestoreMaterialization(NodeKey key,
                                             absl::Span<const uint8_t> record) {
   const bool is_root = key == context_.root.key;
   if (!context_.algorithm.RestoreNode(key, record, is_root)) return false;
-  const auto waiters = CloseMaterialization(key);
+  const auto owner = CloseMaterialization(key);
   if (is_root) notify_controller_ = true;
-  assert(waiters.owner.worker == worker_id_);
+  assert(owner.worker == worker_id_);
   context_.metrics.nodes_restored.fetch_add(1);
   RaiseHighWater(context_.metrics.graph_size_high_water,
                  context_.algorithm.GetGraphSize());
   MaybeRequestEviction();
-  // The node has its statistics back and nothing new to back up, so the owner
-  // and the waiters all select below it.
-  const auto wake = [&](MaterializationTable::Waiter waiter) {
-    DeliverWakeup({.id = waiter.id,
-                   .worker = waiter.worker,
-                   .kind = VisitWakeup::Kind::kRestored});
-  };
-  wake(waiters.owner);
-  for (const auto& waiter : waiters.waiters) wake(waiter);
+  context_.limiter.NotifyProgress();
+  notify_progress_waiters_ = true;
+  DeliverWakeup({.id = owner.id,
+                 .worker = owner.worker,
+                 .kind = VisitWakeup::Kind::kRestored});
   return true;
 }
 
 void VisitWorker::CancelMaterialization(NodeKey key) {
   // Only called on stop, for evaluations that will never be computed. The
-  // owner and waiters are still alive and must be woken to cancel.
-  const auto waiters = CloseMaterialization(key);
-  assert(waiters.owner.worker == worker_id_);
-  const auto wake = [&](MaterializationTable::Waiter waiter) {
-    DeliverWakeup({.id = waiter.id,
-                   .worker = waiter.worker,
-                   .kind = VisitWakeup::Kind::kCancel});
-  };
-  wake(waiters.owner);
-  for (const auto& waiter : waiters.waiters) wake(waiter);
+  // owner is still alive and must be woken to cancel.
+  const auto owner = CloseMaterialization(key);
+  assert(owner.worker == worker_id_);
+  DeliverWakeup({.id = owner.id,
+                 .worker = owner.worker,
+                 .kind = VisitWakeup::Kind::kCancel});
 }
 
 void VisitWorker::MaybeRequestEviction() {

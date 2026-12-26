@@ -118,11 +118,14 @@ class PolicyAlgorithm final : public SearchAlgorithm {
     remaining_playouts_.store(kUnlimitedPlayouts, std::memory_order_relaxed);
   }
 
-  RunResult RunVisit(Visit& visit, Metrics& metrics,
-                     bool reselect_at_parent) override;
+  RunResult RunVisit(Visit& visit, Metrics& metrics) override;
   void BackupVisit(const Visit& visit, const VisitValue& value,
                    Metrics& metrics, TerminalKind terminal) override;
   void CancelVisit(const Visit& visit) override;
+  void AddPathInFlight(absl::Span<const PathStep> path,
+                       uint32_t count) override;
+  void ReleasePathInFlight(absl::Span<const PathStep> path,
+                           uint32_t count) override;
   void FillThinkingInfo(const VisitOrigin& root,
                         ThinkingInfo& info) const override;
   NodeSummary GetNodeSummary(NodeKey key) const override;
@@ -184,8 +187,8 @@ class PolicyAlgorithm final : public SearchAlgorithm {
 };
 
 template <typename P>
-SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(
-    Visit& visit, Metrics& metrics, bool reselect_at_parent) {
+SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(Visit& visit,
+                                                        Metrics& metrics) {
   const auto step_edge = [&](Move move, uint16_t edge_index) {
     visit.path.push_back(
         {.key = visit.tip_node_key, .move = move, .edge_index = edge_index});
@@ -197,23 +200,6 @@ SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(
     return is_root ? remaining_playouts_.load(std::memory_order_relaxed)
                    : kUnlimitedPlayouts;
   };
-  // At the origin there is no parent edge to reselect.
-  if (reselect_at_parent && !visit.path.empty()) {
-    const PathStep parent = visit.path.back();
-    // The leaf's owner has already backed up, so the parent edge holds its
-    // value.
-    const auto [reselected_move, reselected_edge_index] =
-        graph_.ReselectAndReserveEdgeByIndex(
-            parent.key, parent.edge_index, params_,
-            remaining_playouts(visit.path.size() == 1));
-    if (reselected_move != parent.move) {
-      metrics.visits_reselected.fetch_add(1);
-      visit.tip_node_key = parent.key;
-      visit.path.pop_back();
-      visit.tip_node_history.Pop();
-      step_edge(reselected_move, reselected_edge_index);
-    }
-  }
   size_t selection_steps = 0;
   const absl::Cleanup flush_metrics = [&] {
     RaiseHighWater(metrics.max_selected_depth, visit.path.size() + 1);
@@ -245,6 +231,8 @@ SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(
     switch (selection.status) {
       case SelectResult::kNodeMissing:
         return RunResult::kNeedsMaterialization;
+      case SelectResult::kEdgeCollision:
+        return RunResult::kCollision;
       case SelectResult::kNodeTerminal:
         metrics.terminal_visits.fetch_add(1);
         Backup(visit, TerminalValue(selection.terminal),
@@ -260,6 +248,9 @@ SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(
         BackupPath(visit, selection.diverged_backup, /*leaf_steps=*/0, metrics);
         return RunResult::kCompleted;
       case SelectResult::kEdgeSelected:
+        visit.min_visits_to_change =
+            std::min(visit.min_visits_to_change,
+                     selection.estimated_visits_to_change_best);
         incoming_edge_stats = selection.edge_stats;
         break;
     }
@@ -281,6 +272,24 @@ template <typename P>
 void PolicyAlgorithm<P>::CancelVisit(const Visit& visit) {
   for (const PathStep& step : visit.path) {
     graph_.ReleaseEdgeByIndex(step.key, step.edge_index);
+  }
+}
+
+template <typename P>
+void PolicyAlgorithm<P>::AddPathInFlight(absl::Span<const PathStep> path,
+                                         uint32_t count) {
+  if (count == 0) return;
+  for (const PathStep& step : path) {
+    graph_.AddEdgeInFlightByIndex(step.key, step.edge_index, count);
+  }
+}
+
+template <typename P>
+void PolicyAlgorithm<P>::ReleasePathInFlight(absl::Span<const PathStep> path,
+                                             uint32_t count) {
+  if (count == 0) return;
+  for (const PathStep& step : path) {
+    graph_.ReleaseEdgeInFlightByIndex(step.key, step.edge_index, count);
   }
 }
 

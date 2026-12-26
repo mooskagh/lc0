@@ -64,6 +64,11 @@ Settings::Resolved TestSettings(int threads = 1, int capacity = 4) {
           .max_active_visits = capacity,
           .max_batch_delay_ms = 0,
           .active_visits_ratio = 0.0f,
+          .max_collision_visits = 80000,
+          .max_collision_events = 917,
+          .max_collision_visits_scaling_start = 28,
+          .max_collision_visits_scaling_end = 145000,
+          .max_collision_visits_scaling_power = 1.25f,
           .graph_node_limit = 0,
           .eviction_min_recall = 1.0f,
           .node_store = NodeStoreKind::kNone};
@@ -422,7 +427,7 @@ void GiveExtraVisit(SearchAlgorithm& engine, const VisitOrigin& origin,
   Visit visit{
       .id = {}, .tip_node_history = origin.history, .tip_node_key = origin.key};
   Metrics ignored;
-  ASSERT_EQ(engine.RunVisit(visit, ignored, false),
+  ASSERT_EQ(engine.RunVisit(visit, ignored),
             SearchAlgorithm::RunResult::kNeedsMaterialization);
   engine.BackupVisit(visit, child_value, ignored, TerminalKind::kNonTerminal);
 }
@@ -697,9 +702,9 @@ TEST(Lc5SearchTest, OwnerBacksUpLeafWhileWaitersResumeSelection) {
   session.Start();
   session.Wait();
   ExpectIdleFinalOutput(responder, 4);
-  // 4 suspensions at the root (1 owner + 3 waiters), then 3 at distinct
-  // children after the waiters resume.
-  EXPECT_EQ(CommentMetric(responder.thinking.back(), "suspended"), 7u);
+  // 1 suspension at the root (owner only; colliding visits pause instead of
+  // parking as waiters), then 3 at distinct children after the root finishes.
+  EXPECT_EQ(CommentMetric(responder.thinking.back(), "suspended"), 4u);
   const NodeSummary stats = engine->GetNodeSummary(root.key);
   ASSERT_TRUE(stats.materialized);
   EXPECT_EQ(stats.visits, 4u);
@@ -732,7 +737,7 @@ TEST(Lc5SearchTest, WaitersDrainAndCountOnce) {
   }
 }
 
-TEST(Lc5SearchTest, WaiterReselectsAfterOwnerBackup) {
+TEST(Lc5SearchTest, RootCollisionPausesAndReevaluatesAfterBackup) {
   const auto root = Origin();
   const auto moves = root.history.Last().GetBoard().GenerateLegalMoves();
   for (const int threads : {1, 2}) {
@@ -747,9 +752,9 @@ TEST(Lc5SearchTest, WaiterReselectsAfterOwnerBackup) {
       backend.q = child_bad_for_root ? 0.9f : -0.9f;
       RecordingResponder responder;
       auto settings = TestSettings(threads, 4);
-      // Hold the 1-item batch until every worker blocks on admission/waiter
-      // suspension, so both visits pick moves[0] (0.8, then 0.8 / 2 = 0.4 >
-      // 0.2) before the owner's evaluation flushes on starvation.
+      // First visit opens moves[0]; second visit collides on unvisited
+      // moves[0] at root (depth 0), pausing admission and flushing the 1-item
+      // batch immediately on starvation without waiting for the 60s timer.
       settings.max_batch_delay_ms = 60'000;
       SearchSession session(engine.get(), &backend, &responder, settings,
                             TimeManager::MoveBudget{}, root, GoParams{.nodes = 2},
@@ -758,11 +763,8 @@ TEST(Lc5SearchTest, WaiterReselectsAfterOwnerBackup) {
       session.Wait();
       ExpectIdleFinalOutput(responder, 3);
       const auto& final = responder.thinking.back();
-      // Owner + waiter on moves[0], then waiter suspends once more on moves[1]
-      // (reselected) or on moves[0]'s child.
-      EXPECT_EQ(CommentMetric(final, "suspended"), 3u);
-      EXPECT_EQ(CommentMetric(final, "reselected"),
-                child_bad_for_root ? 1u : 0u);
+      // Only real materializations suspend (no duplicate waiter on moves[0]).
+      EXPECT_EQ(CommentMetric(final, "suspended"), 2u);
       const NodeSummary stats = engine->GetNodeSummary(root.key);
       ASSERT_TRUE(stats.materialized);
       EXPECT_EQ(stats.visits, 3u);
@@ -879,7 +881,7 @@ TEST(Lc5SearchTest, TwoFoldDrawBacksUpToRoot) {
               .tip_node_history = origins.front().history,
               .tip_node_key = origins.front().key,
               .path = {}};
-  ASSERT_EQ(engine->RunVisit(visit, metrics, false),
+  ASSERT_EQ(engine->RunVisit(visit, metrics),
             SearchAlgorithm::RunResult::kNeedsMaterialization);
   ASSERT_EQ(visit.path.size(), kNodes);
   EXPECT_EQ(visit.tip_node_key, cur.key);
@@ -964,7 +966,7 @@ TEST(Lc5SearchTest, TerminalOwnerAndWaitersNeverEvaluate) {
       EXPECT_EQ(backend.inputs.load(), 0u);
       EXPECT_EQ(backend.computes.load(), 0u);
       const auto& final = responder.thinking.back();
-      EXPECT_EQ(CommentMetric(final, "suspended"), with_store ? 4u : 1u);
+      EXPECT_EQ(CommentMetric(final, "suspended"), 1u);
       const NodeSummary stats = engine->GetNodeSummary(root.key);
       ASSERT_TRUE(stats.materialized);
       EXPECT_EQ(stats.edges, 0u);
@@ -1162,8 +1164,8 @@ TEST(Lc5SearchTest, BlockedBackendStopAndAbortDrainReservations) {
           }));
     } else {
       ExpectFinalOutput(responder, 1);
-      // 1 owner + 3 waiters were suspended on the child when bestmove emitted.
-      EXPECT_EQ(CommentMetric(responder.thinking.back(), "suspended"), 4u);
+      // Only the 1 owner was suspended on the child when bestmove emitted.
+      EXPECT_EQ(CommentMetric(responder.thinking.back(), "suspended"), 1u);
     }
     // Every reservation was released, so both nodes can be evicted.
     EXPECT_EQ(engine->GetGraphSize(), 2u);
@@ -1506,7 +1508,7 @@ TEST(Lc5SearchTest, BlockedStoreLoadsDrainAfterStopOrAbort) {
             }));
       } else {
         ExpectFinalOutput(responder, 1);
-        EXPECT_EQ(CommentMetric(responder.thinking.back(), "suspended"), 4u);
+        EXPECT_EQ(CommentMetric(responder.thinking.back(), "suspended"), 1u);
       }
       ExpectNoLeakedReservations(*engine);
     }
@@ -2313,11 +2315,11 @@ TEST(Lc5SearchTest, SingleActiveVisitWithCachedEvaluationsDoesNotHang) {
   }
 }
 
-TEST(Lc5SearchTest, WaiterLimitFlushesForcedLineAndFillsBroadBatch) {
+TEST(Lc5SearchTest, CollisionBudgetFlushesForcedLineAndFillsBroadBatch) {
   constexpr std::string_view kWideFen =
       "kr6/pp6/3Q4/1Q2Q2Q/8/2Q2Q2/1Q4Q1/3RK3 w - - 0 1";
   // 1. Broad root at tree = 1: 0 collisions, so non-colliding leaves fill the
-  //    entire 32-item minibatch despite active_visits_ratio > 0.
+  //    entire 32-item minibatch despite collisions_left == 1.
   {
     auto engine = MakeTestEngine();
     ControlledBackend backend(ControlledBackend::Cache::kNone, false, 32);
@@ -2327,7 +2329,6 @@ TEST(Lc5SearchTest, WaiterLimitFlushesForcedLineAndFillsBroadBatch) {
     auto settings = TestSettings(2, 64);
     settings.minibatch_size = 32;
     settings.max_batch_delay_ms = 60'000;
-    settings.active_visits_ratio = 0.01f;
     SearchSession session(engine.get(), &backend, &responder, settings,
                           TimeManager::MoveBudget{}, root, GoParams{.nodes = 32},
                           std::chrono::steady_clock::now(), nullptr);
@@ -2339,9 +2340,9 @@ TEST(Lc5SearchTest, WaiterLimitFlushesForcedLineAndFillsBroadBatch) {
     ExpectNoLeakedReservations(*engine);
   }
 
-  // 2. Forced 1-move root at tree = 1: 1st visit opens child, 2nd visit parks
-  //    as the 1 allowed waiter -> admission pauses and flushes the 1-item batch
-  //    immediately on starvation without waiting for the 60s batch timer.
+  // 2. Forced 1-move root at tree = 1: 1st visit opens child, 2nd visit
+  //    collides at root (depth 0) -> admission pauses and flushes the 1-item
+  //    batch immediately on starvation without waiting for the 60s batch timer.
   {
     auto engine = MakeTestEngine();
     ControlledBackend backend(ControlledBackend::Cache::kNone, false, 32);
@@ -2353,7 +2354,6 @@ TEST(Lc5SearchTest, WaiterLimitFlushesForcedLineAndFillsBroadBatch) {
     auto settings = TestSettings(2, 64);
     settings.minibatch_size = 32;
     settings.max_batch_delay_ms = 60'000;
-    settings.active_visits_ratio = 0.01f;
     SearchSession session(engine.get(), &backend, &responder, settings,
                           TimeManager::MoveBudget{}, root,
                           GoParams{.nodes = 9, .infinite = true},
@@ -2365,6 +2365,76 @@ TEST(Lc5SearchTest, WaiterLimitFlushesForcedLineAndFillsBroadBatch) {
     EXPECT_EQ(backend.batch_sizes.front(), 1u);
     ExpectNoLeakedReservations(*engine);
   }
+}
+
+TEST(Lc5SearchTest,
+     AncestorCollisionUpsizingDivertsToSiblingAndResetsOnCompletion) {
+  // Root has visited edge A (prior 0.8, 1 visit at Q=0.0 -> needs 3 extra
+  // visits to divert) and untried edge B (prior 0.2). Child A has 1 unvisited
+  // edge A1. With scaling_end = 0 (full collision budget), a single batch
+  // opens A1, hits kCollision at child A, upsizes root -> A in one shot, and
+  // immediately opens B in the SAME 2-item batch before resetting collisions!
+  auto engine = MakeTestEngine();
+  ControlledBackend backend(ControlledBackend::Cache::kNone, false, 16);
+  RecordingResponder responder;
+  const auto root = Origin();
+  auto legal = root.history.Last().GetBoard().GenerateLegalMoves();
+  absl::c_sort(legal,
+               [](Move a, Move b) { return a.raw_data() < b.raw_data(); });
+  const Move move_a = legal[0];
+  const Move move_b = legal[1];
+  ASSERT_TRUE(engine->InsertNode(
+      root.key, {.moves = {move_a, move_b}, .priors = {0.8f, 0.2f}}));
+
+  // Give move_a 1 visit at Q = 0.0 and materialize child_a with 1 edge A1.
+  GiveExtraVisit(*engine, root, {.q = 0.0f});
+  VisitOrigin child_a = root;
+  child_a.history.Append(move_a);
+  child_a.key = MakeNodeKey(child_a.history, 7);
+  const Move a1 = child_a.history.Last().GetBoard().GenerateLegalMoves()[0];
+  ASSERT_TRUE(
+      engine->InsertNode(child_a.key, {.moves = {a1}, .priors = {1.0f}}));
+
+  auto settings = TestSettings(1, 16);
+  settings.minibatch_size = 2;
+  settings.max_batch_delay_ms = 60'000;
+  settings.max_collision_visits_scaling_end =
+      0;  // Enable full collision budget.
+  SearchSession session(engine.get(), &backend, &responder, settings,
+                        TimeManager::MoveBudget{}, root, GoParams{.nodes = 2},
+                        std::chrono::steady_clock::now(), nullptr);
+  session.Start();
+  session.Wait();
+  ExpectIdleFinalOutput(responder, 4);
+  // Both A1 and B were packed into ONE 2-item batch via ancestor upsizing!
+  EXPECT_EQ(backend.batch_sizes, (std::vector<size_t>{2}));
+  const NodeSummary stats = engine->GetNodeSummary(root.key);
+  EXPECT_EQ(stats.best_edge_visits, 2u);
+  EXPECT_EQ(stats.second_edge_visits, 1u);
+  ExpectNoLeakedReservations(*engine);
+}
+
+TEST(Lc5SearchTest,
+     MultiWorkerCollisionPauseWakesWithoutDeadlockOnExactBudget) {
+  // 4 workers contending on a narrow forced-root search with exact node budget
+  // and 60s batch delay: verifies epoch-based wakeups never deadlock and
+  // collision budget refunds yield exact completed visit count.
+  auto engine = MakeTestEngine();
+  ControlledBackend backend(ControlledBackend::Cache::kNone, false, 16);
+  RecordingResponder responder;
+  const auto root = Origin();
+  auto settings = TestSettings(4, 16);
+  settings.eval_threads = 2;
+  settings.minibatch_size = 16;
+  settings.max_batch_delay_ms = 60'000;
+  SearchSession session(engine.get(), &backend, &responder, settings,
+                        TimeManager::MoveBudget{}, root, GoParams{.nodes = 15},
+                        std::chrono::steady_clock::now(), nullptr);
+  session.Start();
+  session.Wait();
+  ExpectIdleFinalOutput(responder, 15);
+  EXPECT_EQ(engine->GetNodeSummary(root.key).visits, 15u);
+  ExpectNoLeakedReservations(*engine);
 }
 
 TEST(Lc5SearchTest, MultipleEvaluatorsDoNotSplitStarvedPartialBatch) {

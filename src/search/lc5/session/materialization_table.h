@@ -30,85 +30,59 @@
 #include <absl/container/flat_hash_map.h>
 #include <absl/synchronization/mutex.h>
 
-#include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
-#include <utility>
-#include <vector>
 
 #include "search/lc5/graph/key.h"
 #include "search/lc5/visit.h"
 
 namespace lczero::lc5 {
 
-// Tracks in-flight node materializations, at most one per NodeKey. Any visit
-// worker may open or subscribe to a materialization; only its owner's worker
-// closes it (after installing the node in the graph, or on cancel).
+// Tracks in-flight node materializations, at most one owner per NodeKey. Any
+// visit worker may attempt to open a materialization; only its owner's worker
+// closes it (after installing the node in the graph, or on cancel). Later
+// visits hitting an already-open NodeKey receive `kAlreadyOpen` and handle it
+// as an ancestor collision rather than parking as waiters.
 //
-// `OpenOrSubscribe` runs `is_needed()` under `mutex_` (lock order:
+// `TryOpen` runs `is_needed()` under `mutex_` (lock order:
 // MaterializationTable -> one graph shard), preventing a race between
 // `Close()` publishing a node and another worker opening a duplicate.
 class MaterializationTable {
  public:
-  struct Waiter {
+  struct Owner {
     VisitId id;
     size_t worker;
   };
 
-  struct Waiters {
-    Waiter owner;                   // Visit that opened the materialization.
-    std::vector<Waiter> waiters{};  // Later visits subscribed to it.
-  };
-
   enum class OpenStatus : uint8_t {
-    kNotNeeded,   // Not open and `is_needed()` returned false.
-    kOpened,      // Opened a new materialization; caller is the owner.
-    kSubscribed,  // Subscribed to an existing materialization as a waiter.
+    kNotNeeded,    // Not open and `is_needed()` returned false.
+    kOpened,       // Opened a new materialization; caller is the owner.
+    kAlreadyOpen,  // Already open by another visit (collision).
   };
 
-  struct OpenResult {
-    OpenStatus status;
-    size_t waiters = 0;  // Waiter count (excluding owner) when kSubscribed.
-  };
-
-  // Subscribes to the open materialization for `key`, or opens a new one if
-  // `is_needed()` returns true. Returns `kNotNeeded` if none is open and
-  // `is_needed()` returns false (the node is already materialized).
+  // Opens a new materialization for `key` if not already open and `is_needed()`
+  // returns true. Returns `kAlreadyOpen` if a materialization for `key` is
+  // currently in flight, or `kNotNeeded` if `is_needed()` returns false.
   template <typename IsNeeded>
-  OpenResult OpenOrSubscribe(NodeKey key, VisitId visit_id, size_t worker,
-                             IsNeeded&& is_needed) {
+  OpenStatus TryOpen(NodeKey key, VisitId visit_id, size_t worker,
+                     IsNeeded&& is_needed) {
     absl::MutexLock lock(mutex_);
-    if (const auto it = open_.find(key); it != open_.end()) {
-      it->second.waiters.push_back({.id = visit_id, .worker = worker});
-      active_waiters_count_.fetch_add(1);
-      return {.status = OpenStatus::kSubscribed,
-              .waiters = it->second.waiters.size()};
-    }
-    if (!is_needed()) return {.status = OpenStatus::kNotNeeded};
-    open_.emplace(key, Waiters{.owner = {.id = visit_id, .worker = worker}});
-    return {.status = OpenStatus::kOpened};
+    if (open_.contains(key)) return OpenStatus::kAlreadyOpen;
+    if (!is_needed()) return OpenStatus::kNotNeeded;
+    open_.emplace(key, Owner{.id = visit_id, .worker = worker});
+    return OpenStatus::kOpened;
   }
 
-  // Closes `key`'s open materialization and returns its owner and waiters.
-  // Callers installing a node in the graph must do so before calling `Close`.
-  Waiters Close(NodeKey key) {
+  // Closes `key`'s open materialization and returns its owner. Callers
+  // installing a node in the graph must do so before calling `Close`.
+  Owner Close(NodeKey key) {
     absl::MutexLock lock(mutex_);
     const auto it = open_.find(key);
     assert(it != open_.end());
-    Waiters entry = std::move(it->second);
+    const Owner owner = it->second;
     open_.erase(it);
-    if (!entry.waiters.empty()) {
-      const size_t prev = active_waiters_count_.fetch_sub(entry.waiters.size());
-      assert(prev >= entry.waiters.size());
-      (void)prev;
-    }
-    return entry;
-  }
-
-  // Total visits currently parked as waiters across all open materializations.
-  const std::atomic<size_t>& active_waiters_count() const {
-    return active_waiters_count_;
+    return owner;
   }
 
   bool empty() const {
@@ -118,8 +92,7 @@ class MaterializationTable {
 
  private:
   mutable absl::Mutex mutex_;
-  absl::flat_hash_map<NodeKey, Waiters> open_ ABSL_GUARDED_BY(mutex_);
-  std::atomic<size_t> active_waiters_count_{0};
+  absl::flat_hash_map<NodeKey, Owner> open_ ABSL_GUARDED_BY(mutex_);
 };
 
 }  // namespace lczero::lc5

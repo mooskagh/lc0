@@ -53,6 +53,7 @@ template <typename P>
 struct SelectResult {
   enum class Status {
     kEdgeSelected,
+    kEdgeCollision,
     kNodeMissing,
     kNodeTerminal,
     kNodeProven,
@@ -60,6 +61,7 @@ struct SelectResult {
   };
   // `using enum Status;` triggers a GCC 11 ICE (tsubst_copy) in templates.
   static constexpr Status kEdgeSelected = Status::kEdgeSelected;
+  static constexpr Status kEdgeCollision = Status::kEdgeCollision;
   static constexpr Status kNodeMissing = Status::kNodeMissing;
   static constexpr Status kNodeTerminal = Status::kNodeTerminal;
   static constexpr Status kNodeProven = Status::kNodeProven;
@@ -68,6 +70,7 @@ struct SelectResult {
   Status status = kNodeMissing;
   Move move{};
   uint16_t edge_index = 0;
+  int estimated_visits_to_change_best = std::numeric_limits<int>::max();
   TerminalKind terminal = TerminalKind::kNonTerminal;
   VisitValue value{};  // The proven value, for kNodeProven.
   // Parent-frame backup when short-circuiting at a diverged DAG child.
@@ -115,8 +118,9 @@ class GameGraph {
   void TouchNode(NodeKey key, uint16_t epoch);
 
   // Selects and reserves an edge (in_flight += 1), or reports why the node
-  // cannot be selected from (missing, terminal, proven if `stop_at_proven`, or
-  // diverged from `incoming_edge_stats`).
+  // cannot be selected from (missing, terminal, proven if `stop_at_proven`,
+  // diverged from `incoming_edge_stats`, or colliding on an unvisited edge
+  // that already has a reservation in flight).
   SelectResult SelectAndReserveEdge(
       NodeKey key, const typename P::Params& params, bool stop_at_proven,
       uint16_t epoch = 0,
@@ -124,17 +128,12 @@ class GameGraph {
           std::nullopt,
       uint64_t remaining_playouts = std::numeric_limits<uint64_t>::max());
 
-  // Releases `move` (in_flight -= 1) and selects and reserves an edge
-  // (in_flight += 1); returns the selected move.
-  Move ReselectAndReserveEdge(
-      NodeKey key, Move move, const typename P::Params& params,
-      uint64_t remaining_playouts = std::numeric_limits<uint64_t>::max());
+  // Adds `count` temporary virtual-loss reservations to `edge_index`.
+  void AddEdgeInFlightByIndex(NodeKey key, uint16_t edge_index, uint32_t count);
 
-  // O(1) indexed variant of ReselectAndReserveEdge; returns `{move,
-  // edge_index}`.
-  std::pair<Move, uint16_t> ReselectAndReserveEdgeByIndex(
-      NodeKey key, uint16_t edge_index, const typename P::Params& params,
-      uint64_t remaining_playouts = std::numeric_limits<uint64_t>::max());
+  // Releases `count` virtual-loss reservations from `edge_index`.
+  void ReleaseEdgeInFlightByIndex(NodeKey key, uint16_t edge_index,
+                                  uint32_t count);
 
   // Updates a leaf node (no outgoing edge reservation); returns the backup
   // value for the parent, or nullopt if the node is absent.
@@ -218,7 +217,8 @@ class GameGraph {
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(shard.mutex) {
     if (index >= node.tried.size()) node.tried.resize(index + 1);
     Tried& tried = node.tried[index];
-    assert(tried.in_flight < kMaxActiveVisitsLimit);
+    assert(tried.in_flight < std::numeric_limits<uint32_t>::max());
+    assert(node.in_flight < std::numeric_limits<uint32_t>::max());
     ++tried.in_flight;
     ++node.in_flight;
     node.version = ++shard.version;
@@ -365,39 +365,60 @@ SelectResult<P> GameGraph<P>::SelectAndReserveEdge(
               .diverged_backup = *diverged_backup};
     }
   }
-  const size_t index = P::PickEdgeToVisit(*node, params, remaining_playouts);
+  const auto pick =
+      P::PickEdgeWithChangeEstimate(*node, params, remaining_playouts);
+  const size_t index = pick.edge_index;
+  // Cap virtual loss at 1 on unvisited edges (matching dag_classic): a second
+  // visit selecting the same unvisited edge reports a collision without adding
+  // in_flight here, allowing ancestor collision upsizing to divert instead.
+  if (index < node->tried.size() && node->tried[index].stats.visits == 0 &&
+      node->tried[index].in_flight > 0) {
+    return {.status = SelectResult::kEdgeCollision,
+            .move = node->edges[index].move,
+            .edge_index = static_cast<uint16_t>(index),
+            .estimated_visits_to_change_best =
+                pick.estimated_visits_to_change_best};
+  }
   const Move move = ReserveEdgeLocked(shard, *node, index);
-  return {.status = SelectResult::kEdgeSelected,
-          .move = move,
-          .edge_index = static_cast<uint16_t>(index),
-          .edge_stats = node->tried[index].in_flight == 1
-                            ? std::optional(node->tried[index].stats)
-                            : std::nullopt};
+  return {
+      .status = SelectResult::kEdgeSelected,
+      .move = move,
+      .edge_index = static_cast<uint16_t>(index),
+      .estimated_visits_to_change_best = pick.estimated_visits_to_change_best,
+      .edge_stats = node->tried[index].in_flight == 1
+                        ? std::optional(node->tried[index].stats)
+                        : std::nullopt};
 }
 
 template <typename P>
-Move GameGraph<P>::ReselectAndReserveEdge(NodeKey key, Move move,
-                                          const typename P::Params& params,
-                                          uint64_t remaining_playouts) {
+void GameGraph<P>::AddEdgeInFlightByIndex(NodeKey key, uint16_t edge_index,
+                                          uint32_t count) {
+  if (count == 0) return;
   auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
   Node& node = FindOrAssert(shard.nodes, key);
-  ReleaseEdgeLocked(shard, node, GetEdgeIndex(node, move));
-  return ReserveEdgeLocked(
-      shard, node, P::PickEdgeToVisit(node, params, remaining_playouts));
+  assert(edge_index < node.tried.size());
+  assert(count <= std::numeric_limits<uint32_t>::max() -
+                      node.tried[edge_index].in_flight);
+  assert(count <= std::numeric_limits<uint32_t>::max() - node.in_flight);
+  node.tried[edge_index].in_flight += count;
+  node.in_flight += count;
+  node.version = ++shard.version;
 }
 
 template <typename P>
-std::pair<Move, uint16_t> GameGraph<P>::ReselectAndReserveEdgeByIndex(
-    NodeKey key, uint16_t edge_index, const typename P::Params& params,
-    uint64_t remaining_playouts) {
+void GameGraph<P>::ReleaseEdgeInFlightByIndex(NodeKey key, uint16_t edge_index,
+                                              uint32_t count) {
+  if (count == 0) return;
   auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
   Node& node = FindOrAssert(shard.nodes, key);
-  ReleaseEdgeLocked(shard, node, edge_index);
-  const size_t new_index = P::PickEdgeToVisit(node, params, remaining_playouts);
-  const Move new_move = ReserveEdgeLocked(shard, node, new_index);
-  return {new_move, static_cast<uint16_t>(new_index)};
+  assert(edge_index < node.tried.size());
+  assert(node.tried[edge_index].in_flight >= count);
+  assert(node.in_flight >= count);
+  node.tried[edge_index].in_flight -= count;
+  node.in_flight -= count;
+  node.version = ++shard.version;
 }
 
 template <typename P>

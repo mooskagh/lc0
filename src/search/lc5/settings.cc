@@ -28,6 +28,7 @@
 #include "search/lc5/settings.h"
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <thread>
 #include <vector>
@@ -53,9 +54,24 @@ const OptionId kMaxBatchDelay{"max-batch-delay-ms", "MaxBatchDelayMs",
                               "Maximum Lc5 partial-batch delay in ms."};
 const OptionId kActiveVisitsRatio{
     "active-visits-ratio", "ActiveVisitsRatio",
-    "Collision waiters on in-flight materializations are limited to 1 plus "
-    "this fraction of the root's visits past 28, capped at min(4, "
-    "MaxActiveVisits); 0 disables the limit."};
+    "Deprecated; retained for CLI compatibility. Collisions are governed by "
+    "MaxCollisionVisits and MaxCollisionEvents."};
+const OptionId kMaxCollisionVisits{
+    "max-collision-visits", "MaxCollisionVisits",
+    "Total allowed ancestor collision visits between completions."};
+const OptionId kMaxCollisionEvents{
+    "max-collision-events", "MaxCollisionEvents",
+    "Allowed collision events between completions."};
+const OptionId kMaxCollisionVisitsScalingStart{
+    "max-collision-visits-scaling-start", "MaxCollisionVisitsScalingStart",
+    "Tree size where max collision visits starts scaling up from 1."};
+const OptionId kMaxCollisionVisitsScalingEnd{
+    "max-collision-visits-scaling-end", "MaxCollisionVisitsScalingEnd",
+    "Tree size where max collision visits reaches max. Set to 0 to disable "
+    "scaling entirely."};
+const OptionId kMaxCollisionVisitsScalingPower{
+    "max-collision-visits-scaling-power", "MaxCollisionVisitsScalingPower",
+    "Power to apply to the interpolation between 1 and max to make it curved."};
 const OptionId kGraphNodeLimit{
     "lc5-graph-node-limit", "Lc5GraphNodeLimit",
     "Lc5 graph nodes kept in RAM. Above it, stale and low-visit nodes are "
@@ -93,6 +109,12 @@ void Settings::Populate(OptionsParser* options) {
   options->Add<IntOption>(kHistoryKeyLength, 0, 7) = 0;
   options->Add<IntOption>(kMaxBatchDelay, 0, 100) = 20;
   options->Add<FloatOption>(kActiveVisitsRatio, 0.0f, 100.0f) = 0.001f;
+  options->Add<IntOption>(kMaxCollisionVisits, 1, 100000000) = 80000;
+  options->Add<IntOption>(kMaxCollisionEvents, 1, 65536) = 917;
+  options->Add<IntOption>(kMaxCollisionVisitsScalingStart, 1, 100000) = 28;
+  options->Add<IntOption>(kMaxCollisionVisitsScalingEnd, 0, 100000000) = 145000;
+  options->Add<FloatOption>(kMaxCollisionVisitsScalingPower, 0.01f, 100.0f) =
+      1.25f;
   options->Add<IntOption>(kGraphNodeLimit, 0, 2'000'000'000) = 10'000'000;
   options->Add<FloatOption>(kEvictionMinRecall, 0.5f, 1.0f) = 0.9999f;
   options->Add<ChoiceOption>(kNodeStore,
@@ -109,10 +131,17 @@ Settings::Settings(const OptionsDict& options)
                   .max_active_visits = options.Get<int>(kMaxActiveVisits),
                   .max_batch_delay_ms = options.Get<int>(kMaxBatchDelay),
                   .active_visits_ratio = options.Get<float>(kActiveVisitsRatio),
+                  .max_collision_visits = options.Get<int>(kMaxCollisionVisits),
+                  .max_collision_events = options.Get<int>(kMaxCollisionEvents),
+                  .max_collision_visits_scaling_start =
+                      options.Get<int>(kMaxCollisionVisitsScalingStart),
+                  .max_collision_visits_scaling_end =
+                      options.Get<int>(kMaxCollisionVisitsScalingEnd),
+                  .max_collision_visits_scaling_power =
+                      options.Get<float>(kMaxCollisionVisitsScalingPower),
                   .graph_node_limit =
                       static_cast<size_t>(options.Get<int>(kGraphNodeLimit)),
-                  .eviction_min_recall =
-                      options.Get<float>(kEvictionMinRecall),
+                  .eviction_min_recall = options.Get<float>(kEvictionMinRecall),
                   .node_store =
                       ParseNodeStoreKind(options.Get<std::string>(kNodeStore))},
       history_key_length_(options.Get<int>(kHistoryKeyLength)),
@@ -158,6 +187,27 @@ Settings::Resolved Settings::Resolve(const BackendAttributes& backend) const {
         "Lc5 MaxActiveVisits must allow at least one visit per evaluator");
   }
   return resolved;
+}
+
+int CalculateCollisionsLeft(uint64_t tree_visits,
+                            const Settings::Resolved& settings) {
+  // Scaling end checked first (0 disables scaling and returns full budget).
+  if (tree_visits >=
+      static_cast<uint64_t>(settings.max_collision_visits_scaling_end)) {
+    return settings.max_collision_visits;
+  }
+  if (tree_visits <=
+      static_cast<uint64_t>(settings.max_collision_visits_scaling_start)) {
+    return 1;
+  }
+  const float ratio = std::pow(
+      static_cast<float>(tree_visits -
+                         settings.max_collision_visits_scaling_start) /
+          static_cast<float>(settings.max_collision_visits_scaling_end -
+                             settings.max_collision_visits_scaling_start),
+      settings.max_collision_visits_scaling_power);
+  return static_cast<int>(std::round(
+      1.0f + static_cast<float>(settings.max_collision_visits - 1) * ratio));
 }
 
 }  // namespace lczero::lc5

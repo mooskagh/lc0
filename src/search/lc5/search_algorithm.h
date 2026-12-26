@@ -72,17 +72,22 @@ class SearchAlgorithm {
   // Drops the whole graph; called while idle.
   virtual void Clear() = 0;
 
-  // Advances `visit` until it completes (backed up and unreserved) or pauses at
-  // a missing `tip_node_key`. If `reselect_at_parent`, reselects at its parent.
-  enum class RunResult { kCompleted, kNeedsMaterialization };
-  virtual RunResult RunVisit(Visit& visit, Metrics& metrics,
-                             bool reselect_at_parent) = 0;
+  // Advances `visit` until it completes (backed up and unreserved), pauses at
+  // a missing `tip_node_key`, or collides on an unvisited in-flight edge.
+  enum class RunResult { kCompleted, kNeedsMaterialization, kCollision };
+  virtual RunResult RunVisit(Visit& visit, Metrics& metrics) = 0;
   // Backs up `value` from `visit.tip_node_key` to root after InsertNode,
   // releasing all edge reservations.
   virtual void BackupVisit(const Visit& visit, const VisitValue& value,
                            Metrics& metrics, TerminalKind terminal) = 0;
   // Releases all edge reservations on `visit.path` without committing a visit.
   virtual void CancelVisit(const Visit& visit) = 0;
+  // Adds `count` temporary virtual-loss reservations along `path`.
+  virtual void AddPathInFlight(absl::Span<const PathStep> path,
+                               uint32_t count) = 0;
+  // Releases `count` virtual-loss reservations along `path`.
+  virtual void ReleasePathInFlight(absl::Span<const PathStep> path,
+                                   uint32_t count) = 0;
 
   // Fills score, WDL, and PV in `info`.
   virtual void FillThinkingInfo(const VisitOrigin& root,

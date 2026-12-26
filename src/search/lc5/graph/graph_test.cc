@@ -469,7 +469,7 @@ TEST(Lc5GraphTest, FirstUntriedEdgeCompetesWithTriedOnes) {
   }
 }
 
-TEST(Lc5GraphTest, ReselectionMovesOnlyTheWaitersReservation) {
+TEST(Lc5GraphTest, UnvisitedEdgeReturnsCollisionAndSupportsBulkInFlight) {
   Graph graph;
   const NodeEval eval{
       .moves = {M(kFileA, kFileA), M(kFileB, kFileB), M(kFileC, kFileC)},
@@ -477,34 +477,39 @@ TEST(Lc5GraphTest, ReselectionMovesOnlyTheWaitersReservation) {
   const Move a = eval.moves[0];
   const Move b = eval.moves[1];
   const auto params = TestParams();
+  const NodeKey key{456};
+  graph.InsertNode(key, eval);
 
-  // Good child: owner backs up 0.9 on A, and the waiter keeps edge A (N = 1,
-  // A scores 0.9 + 0.8 / 2 = 1.3 against B's 0.1).
-  const NodeKey good{456};
-  graph.InsertNode(good, eval);
-  ASSERT_EQ(graph.SelectAndReserveEdge(good, params, false).move, a);
-  ASSERT_EQ(graph.SelectAndReserveEdge(good, params, false).move, a);
-  graph.BackupThroughEdge(good, a, {.value = {.q = 0.9f}});
-  EXPECT_EQ(graph.ReselectAndReserveEdge(good, a, params), a);
-  auto node = graph.SnapshotNode(good);
-  EXPECT_EQ(node->tried.size(), 1u);
-  EXPECT_EQ(TriedAt(*node, 0).stats.visits, 1u);
-  EXPECT_EQ(TriedAt(*node, 0).in_flight, 1u);
+  // First selection reserves unvisited edge A (in_flight == 1) and computes
+  // estimated_visits_to_change_best = 0.8 / 0.1 - 1 + 1 = 8.
+  const auto first = graph.SelectAndReserveEdge(key, params, false);
+  ASSERT_EQ(first.status, SelectResult::kEdgeSelected);
+  EXPECT_EQ(first.move, a);
+  EXPECT_EQ(first.estimated_visits_to_change_best, 8);
 
-  // Bad child: owner backs up -0.9 on A, and the waiter moves to edge B (N = 1,
-  // A scores -0.9 + 0.8 / 2 = -0.5 against B's 0.1).
-  const NodeKey bad{457};
-  graph.InsertNode(bad, eval);
-  ASSERT_EQ(graph.SelectAndReserveEdge(bad, params, false).move, a);
-  ASSERT_EQ(graph.SelectAndReserveEdge(bad, params, false).move, a);
-  graph.BackupThroughEdge(bad, a, {.value = {.q = -0.9f}});
-  EXPECT_EQ(graph.ReselectAndReserveEdge(bad, a, params), b);
-  node = graph.SnapshotNode(bad);
-  EXPECT_EQ(node->tried.size(), 2u);
-  EXPECT_EQ(TriedAt(*node, 0).stats.visits, 1u);
-  EXPECT_EQ(TriedAt(*node, 0).in_flight, 0u);
-  EXPECT_EQ(TriedAt(*node, 1).stats.visits, 0u);
-  EXPECT_EQ(TriedAt(*node, 1).in_flight, 1u);
+  // Second selection still prefers A (0.8 / 2 = 0.4 > 0.1), so it reports
+  // kEdgeCollision without incrementing A's in_flight above 1.
+  const auto collision = graph.SelectAndReserveEdge(key, params, false);
+  EXPECT_EQ(collision.status, SelectResult::kEdgeCollision);
+  EXPECT_EQ(collision.move, a);
+  EXPECT_EQ(TriedAt(*graph.SnapshotNode(key), 0).in_flight, 1u);
+
+  // After backing up A (visits == 1), bulk ancestor collision virtual loss can
+  // exceed uint16_t (65535) and divert selection to B, then cleanly unwind.
+  graph.BackupThroughEdge(key, a, {.value = {.q = 0.0f}});
+  const auto after_backup = graph.SelectAndReserveEdge(key, params, false);
+  ASSERT_EQ(after_backup.status, SelectResult::kEdgeSelected);
+  EXPECT_EQ(after_backup.move, a);
+  constexpr uint32_t kBulk = 70000;
+  graph.AddEdgeInFlightByIndex(key, after_backup.edge_index, kBulk);
+  EXPECT_EQ(TriedAt(*graph.SnapshotNode(key), 0).in_flight, 1u + kBulk);
+  const auto diverted = graph.SelectAndReserveEdge(key, params, false);
+  ASSERT_EQ(diverted.status, SelectResult::kEdgeSelected);
+  EXPECT_EQ(diverted.move, b);
+  graph.ReleaseEdgeByIndex(key, diverted.edge_index);
+  graph.ReleaseEdgeInFlightByIndex(key, after_backup.edge_index, 1u + kBulk);
+  EXPECT_EQ(graph.SnapshotNode(key)->in_flight, 0u);
+  EXPECT_EQ(TriedAt(*graph.SnapshotNode(key), 0).in_flight, 0u);
 }
 
 TEST(Lc5GraphTest, IncomingParentsKeepIndependentEdgeStatistics) {
@@ -874,10 +879,10 @@ TEST(Lc5GraphTest, EvictNodesDrainsEntireGraphAcrossBatches) {
 
 TEST(Lc5GraphTest, NonPrefixEdgeReservationExpandsTriedCleanly) {
   struct NonPrefixPolicy : PuctPolicy<NonPrefixPolicy> {
-    static size_t PickEdgeToVisit(const Node<NonPrefixPolicy>& /*node*/,
-                                  const Params& /*params*/,
-                                  uint64_t /*remaining_playouts*/) {
-      return 2;
+    static EdgePick PickEdgeWithChangeEstimate(
+        const Node<NonPrefixPolicy>& /*node*/, const Params& /*params*/,
+        uint64_t /*remaining_playouts*/) {
+      return {.edge_index = 2};
     }
     static BackupValue BackupThroughEdge(Node<NonPrefixPolicy>& node,
                                          TriedEdge<NonPrefixPolicy>& edge,

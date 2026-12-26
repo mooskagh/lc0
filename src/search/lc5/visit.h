@@ -28,6 +28,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "chess/position.h"
@@ -59,6 +60,9 @@ struct Visit {
   NodeKey tip_node_key{};
   // Reserved edges from the origin to tip_node_key.
   std::vector<PathStep> path{};
+  // Minimum estimated visits along `path` needed to divert selection to a
+  // sibling edge; used to upsize ancestor collisions in one step.
+  int min_visits_to_change = std::numeric_limits<int>::max();
 };
 
 }  // namespace lczero::lc5

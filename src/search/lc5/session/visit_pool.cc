@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <limits>
 
 namespace lczero::lc5 {
 
@@ -65,6 +66,7 @@ void VisitPool::Release(VisitId id) {
   visit.tip_node_history.Trim(0);
   visit.tip_node_key = {};
   visit.path.clear();
+  visit.min_visits_to_change = std::numeric_limits<int>::max();
   // Publish only after resetting the visit.
   absl::MutexLock lock(mutex_);
   free_indices_.push_back(id.value);

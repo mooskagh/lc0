@@ -51,6 +51,11 @@ TEST(Lc5SettingsTest, DefaultsResolveAgainstBackend) {
   EXPECT_EQ(resolved.minibatch_size, 64);
   EXPECT_GE(resolved.max_active_visits, 256);
   EXPECT_FLOAT_EQ(resolved.active_visits_ratio, 0.001f);
+  EXPECT_EQ(resolved.max_collision_visits, 80000);
+  EXPECT_EQ(resolved.max_collision_events, 917);
+  EXPECT_EQ(resolved.max_collision_visits_scaling_start, 28);
+  EXPECT_EQ(resolved.max_collision_visits_scaling_end, 145000);
+  EXPECT_FLOAT_EQ(resolved.max_collision_visits_scaling_power, 1.25f);
   EXPECT_EQ(resolved.graph_node_limit, 10'000'000u);
   EXPECT_FLOAT_EQ(resolved.eviction_min_recall, 0.9999f);
   EXPECT_EQ(resolved.node_store, NodeStoreKind::kNone);
@@ -140,6 +145,28 @@ TEST(Lc5SettingsTest, ExtractsCustomTimingConfiguration) {
 
   EXPECT_EQ(settings.time_management().move_overhead_ms, 100);
   EXPECT_FLOAT_EQ(settings.time_management().smart_pruning_factor, 2.0f);
+}
+
+TEST(Lc5SettingsTest, CalculateCollisionsLeftMatchesClassicCurve) {
+  OptionsParser parser;
+  Settings::Populate(&parser);
+  const BackendAttributes attrs{.has_mlh = true,
+                                .has_wdl = true,
+                                .runs_on_cpu = false,
+                                .suggested_num_search_threads = 1,
+                                .recommended_batch_size = 64,
+                                .maximum_batch_size = 128};
+  auto resolved = Settings(parser.GetOptionsDict()).Resolve(attrs);
+  EXPECT_EQ(CalculateCollisionsLeft(0, resolved), 1);
+  EXPECT_EQ(CalculateCollisionsLeft(28, resolved), 1);
+  EXPECT_GT(CalculateCollisionsLeft(5000, resolved), 1);
+  EXPECT_LT(CalculateCollisionsLeft(5000, resolved), 80000);
+  EXPECT_EQ(CalculateCollisionsLeft(145000, resolved), 80000);
+  EXPECT_EQ(CalculateCollisionsLeft(500000, resolved), 80000);
+
+  // Scaling end = 0 disables scaling and returns full max_collision_visits.
+  resolved.max_collision_visits_scaling_end = 0;
+  EXPECT_EQ(CalculateCollisionsLeft(0, resolved), 80000);
 }
 
 }  // namespace

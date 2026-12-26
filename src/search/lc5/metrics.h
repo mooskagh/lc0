@@ -47,10 +47,11 @@ struct Metrics {
   // Visits parked waiting for a node to be materialized (evaluated or loaded
   // from the store), either as the materialization owner or as a waiter on it.
   std::atomic<uint64_t> visits_suspended{0};
-  // Suspended visits that continued selecting below the now-materialized node.
+  // Suspended visits that continued selecting below a restored node.
   std::atomic<uint64_t> visits_resumed{0};
-  // Waiters that switched edges at their node's parent.
-  std::atomic<uint64_t> visits_reselected{0};
+  // Ancestor collision events and total temporary collision visits applied.
+  std::atomic<uint64_t> collision_events{0};
+  std::atomic<uint64_t> collision_visits{0};
   std::atomic<uint64_t> terminal_visits{0};
   // Visits that backed up a proven node's value (StickyEndgames).
   std::atomic<uint64_t> proven_visits{0};
@@ -59,10 +60,6 @@ struct Metrics {
   std::atomic<uint64_t> selection_node_steps{0};
   std::atomic<uint64_t> backup_node_steps{0};
   std::atomic<uint64_t> materializations_started{0};
-  // Visits that hit a node already being materialized by another visit and
-  // waited on its materialization instead of starting one.
-  std::atomic<uint64_t> materialization_waiters{0};
-  std::atomic<uint64_t> maximum_waiters_per_materialization{0};
   std::atomic<uint64_t> node_store_load_batches{0};
   std::atomic<uint64_t> node_store_load_keys{0};
   std::atomic<uint64_t> node_store_hits{0};

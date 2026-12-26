@@ -42,7 +42,7 @@ std::string Metrics::Format(size_t graph_size, size_t active,
       << " stored=" << nodes_stored.load()
       << " restored=" << nodes_restored.load()
       << " suspended=" << visits_suspended.load()
-      << " reselected=" << visits_reselected.load()
+      << " col=" << collision_events.load() << "/" << collision_visits.load()
       << " proven=" << proven_visits.load()
       << " twofold=" << two_fold_visits.load() << " active=" << active
       << " ready_eval=" << ready_eval << " graph=" << graph_size

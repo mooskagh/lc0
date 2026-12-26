@@ -135,12 +135,27 @@ struct PuctPolicy {
     return {backup.value.Parent(), GameResultBounds{}};
   }
 
-  // The edge index to visit next; `node` is materialized, non-terminal, with
-  // edges. When `remaining_playouts` is finite (at the root), edges that cannot
-  // catch the current best move's visit count are skipped.
-  static size_t PickEdgeToVisit(
+  struct EdgePick {
+    size_t edge_index = 0;
+    int estimated_visits_to_change_best = std::numeric_limits<int>::max();
+  };
+
+  // The edge index to visit next and the estimated extra visits needed on it
+  // before a sibling overtakes its PUCT score. `node` is materialized,
+  // non-terminal, with edges. When `remaining_playouts` is finite (at the
+  // root), edges that cannot catch the current best move's visit count are
+  // skipped.
+  static EdgePick PickEdgeWithChangeEstimate(
       const Node<Self>& node, const Params& params,
       uint64_t remaining_playouts = std::numeric_limits<uint64_t>::max());
+
+  // Convenience wrapper returning only the selected edge index.
+  static size_t PickEdgeToVisit(
+      const Node<Self>& node, const Params& params,
+      uint64_t remaining_playouts = std::numeric_limits<uint64_t>::max()) {
+    return PickEdgeWithChangeEstimate(node, params, remaining_playouts)
+        .edge_index;
+  }
   // The exact value of a proven node, which a visit backs up instead of
   // descending; nullopt if the node is not proven or StickyEndgames is off.
   static std::optional<VisitValue> GetProvenNodeValue(const Node<Self>& node,
@@ -196,30 +211,33 @@ struct PuctPolicy {
 };
 
 template <typename Self>
-size_t PuctPolicy<Self>::PickEdgeToVisit(const Node<Self>& node,
-                                         const Params& params,
-                                         uint64_t remaining_playouts) {
+typename PuctPolicy<Self>::EdgePick
+PuctPolicy<Self>::PickEdgeWithChangeEstimate(const Node<Self>& node,
+                                             const Params& params,
+                                             uint64_t remaining_playouts) {
   assert(!node.edges.empty());
   const NodeStats& stats = node.stats;
 
-  // Started visits (completed plus in flight) count in the parent's totals,
-  // sqrt(N) and the FPU visited policy, as well as in the edge's own U.
-  // Only tried edges have been started, so the sums only need that prefix.
+  // Completed visits only count in sqrt(N) and the FPU visited policy (matching
+  // classic/dag_classic), so temporary ancestor collision virtual loss on one
+  // edge does not inflate the exploration term or distort FPU for siblings.
+  // Started visits (completed + in_flight) still enter each edge's U divider.
   // When `remaining_playouts` is finite (root smart pruning), also track the
   // best tried move in the same single pass to avoid a second scan.
   const bool is_root_pruning_enabled =
       remaining_playouts < std::numeric_limits<uint64_t>::max() &&
       !node.tried.empty();
-  uint64_t children_visits_started = 0;
+  uint64_t completed_children_visits = 0;
   float visited_policy = 0.0f;
   size_t best_move_index = 0;
   auto best_move_rank = std::tuple(0, 0, uint32_t{0}, 0.0f);
   bool has_best_move_rank = false;
   for (size_t i = 0; i < node.tried.size(); ++i) {
     const auto& tried = node.tried[i];
-    const uint32_t n = tried.VisitsStarted();
-    children_visits_started += n;
-    if (n > 0) visited_policy += node.edges[i].prior;
+    if (tried.stats.visits > 0) {
+      completed_children_visits += tried.stats.visits;
+      visited_policy += node.edges[i].prior;
+    }
     if (is_root_pruning_enabled) {
       const EdgeStats s = tried.stats.visits > 0 ? tried.stats : EdgeStats{};
       const int outcome =
@@ -241,7 +259,7 @@ size_t PuctPolicy<Self>::PickEdgeToVisit(const Node<Self>& node,
           std::log((stats.visits + params.cpuct_base) / params.cpuct_base);
   const float puct_mult =
       cpuct * std::sqrt(static_cast<float>(
-                  std::max<uint64_t>(1, children_visits_started)));
+                  std::max<uint64_t>(1, completed_children_visits)));
   const float fpu =
       params.fpu_strategy == FpuStrategy::kAbsolute
           ? params.fpu_value
@@ -264,15 +282,6 @@ size_t PuctPolicy<Self>::PickEdgeToVisit(const Node<Self>& node,
                  : q;
   };
 
-  // Untried edges get neither bounds nor a moves-left term, so they share one
-  // score apart from the prior.
-  const auto score = [&](size_t i) {
-    const float prior = node.edges[i].prior;
-    if (i >= node.tried.size()) return fpu + puct_mult * prior;
-    const auto& tried = node.tried[i];
-    return utility(tried) + puct_mult * prior / (1.0f + tried.VisitsStarted());
-  };
-
   // Per-edge root smart pruning: skip edges that cannot catch the current best
   // move within `remaining_playouts` (matching classic).
   uint64_t min_visits = 0;
@@ -290,31 +299,64 @@ size_t PuctPolicy<Self>::PickEdgeToVisit(const Node<Self>& node,
   }
 
   const auto pick_best = [&](size_t count) {
-    size_t best = node.edges.size();
+    size_t best_index = node.edges.size();
     float best_score = -std::numeric_limits<float>::infinity();
+    float best_without_u = -std::numeric_limits<float>::infinity();
+    uint32_t best_visits_started = 0;
+    float best_prior = 0.0f;
+    float second_best_score = -std::numeric_limits<float>::infinity();
+    bool has_second_best = false;
+
     for (size_t i = 0; i < count; ++i) {
       if (min_visits > 0 &&
           (i >= node.tried.size() || node.tried[i].stats.visits < min_visits)) {
         continue;
       }
+      const float prior = node.edges[i].prior;
+      const bool is_tried = i < node.tried.size();
+      const float util = is_tried ? utility(node.tried[i]) : fpu;
+      const uint32_t visits_started =
+          is_tried ? node.tried[i].VisitsStarted() : 0;
+      const float s = util + puct_mult * prior / (1.0f + visits_started);
       // Ties keep the lower index, which PreferOnTie prefers.
-      if (const float s = score(i);
-          best == node.edges.size() || s > best_score) {
-        best = i;
+      if (best_index == node.edges.size() || s > best_score) {
+        if (best_index != node.edges.size()) {
+          second_best_score = best_score;
+          has_second_best = true;
+        }
+        best_index = i;
         best_score = s;
+        best_without_u = util;
+        best_visits_started = visits_started;
+        best_prior = prior;
+      } else if (!has_second_best || s > second_best_score) {
+        second_best_score = s;
+        has_second_best = true;
       }
     }
-    assert(best < node.edges.size());
-    return best;
+    assert(best_index < node.edges.size());
+
+    int estimated_visits_to_change_best = std::numeric_limits<int>::max();
+    if (has_second_best && best_without_u < second_best_score) {
+      const float n1 = static_cast<float>(best_visits_started) + 1.0f;
+      const float raw =
+          best_prior * puct_mult / (second_best_score - best_without_u) - n1 +
+          1.0f;
+      estimated_visits_to_change_best =
+          static_cast<int>(std::clamp(raw, 1.0f, 1e9f));
+    }
+    return EdgePick{
+        .edge_index = best_index,
+        .estimated_visits_to_change_best = estimated_visits_to_change_best};
   };
 
   // Untried edges share the FPU (and 0 visits for pruning) and are sorted by
-  // PreferOnTie, so the first one beats or ties all later ones and wins the
-  // tie.
-  const size_t best =
-      pick_best(std::min(node.tried.size() + 1, node.edges.size()));
-  assert(pick_best(node.edges.size()) == best);
-  return best;
+  // PreferOnTie, so inspecting up to two untried edges suffices to find both
+  // the best and the second-best scores accurately.
+  const EdgePick pick =
+      pick_best(std::min(node.tried.size() + 2, node.edges.size()));
+  assert(pick_best(node.edges.size()).edge_index == pick.edge_index);
+  return pick;
 }
 
 template <typename Self>

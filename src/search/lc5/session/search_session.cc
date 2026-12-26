@@ -62,14 +62,11 @@ uint64_t GetNodeLimit(const GoParams& go_params, const NodeSummary& root) {
 VisitLimiter::Config MakeLimiterConfig(const Settings::Resolved& settings,
                                        const GoParams& go_params,
                                        const SearchAlgorithm& algorithm,
-                                       NodeKey root_key,
-                                       uint64_t root_visits_at_start) {
+                                       NodeKey root_key) {
   const NodeSummary root = algorithm.GetNodeSummary(root_key);
   return {.workers = static_cast<size_t>(settings.threads),
           .max_active_visits = static_cast<size_t>(settings.max_active_visits),
-          .node_limit = GetNodeLimit(go_params, root),
-          .root_visits_at_start = root_visits_at_start,
-          .collision_waiter_ratio = settings.active_visits_ratio};
+          .node_limit = GetNodeLimit(go_params, root)};
 }
 
 // Always-illegal move ("h1h1q", distinct from Move{} "a1a1") emitted when the
@@ -104,9 +101,8 @@ SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
         return algorithm_->GetNodeSummary(root_.key).visits;
       }()),
       visit_pool_(settings_.max_active_visits),
-      limiter_(MakeLimiterConfig(settings_, go_params, *algorithm_, root_.key,
-                                 root_visits_at_start_),
-               metrics_, materializations_.active_waiters_count()),
+      limiter_(MakeLimiterConfig(settings_, go_params, *algorithm_, root_.key),
+               metrics_),
       visit_worker_inboxes_(settings_.threads),
       eval_workers_({.backend = *backend_,
                      .settings = settings_,
@@ -128,6 +124,7 @@ SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
       .store = store_,
       .settings = settings_,
       .root = root_,
+      .root_visits_at_start = root_visits_at_start_,
       .visit_pool = visit_pool_,
       .metrics = metrics_,
       .limiter = limiter_,

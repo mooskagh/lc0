@@ -39,8 +39,9 @@
 namespace lczero::lc5 {
 
 // Admission control for one search session: grants visit permits up to the
-// node budget, hard in-flight cap, and collision waiter limit, and tracks
-// workers waiting for capacity.
+// node budget and hard in-flight cap, supports budget refunds for collided
+// visits, and coordinates wakeups for both slot-limited and collision-paused
+// workers across threads.
 class VisitLimiter {
  public:
   struct Config {
@@ -49,14 +50,8 @@ class VisitLimiter {
     size_t max_active_visits;
     // Admissions allowed in total: the node budget.
     uint64_t node_limit;
-    // Root visits before the search, for GetCurrentAllowedWaiters.
-    uint64_t root_visits_at_start;
-    // Collision waiters allowed per tree visit past kWaiterScalingStartVisits;
-    // 0 disables the waiter limit.
-    float collision_waiter_ratio;
   };
-  VisitLimiter(const Config& config, Metrics& metrics,
-               const std::atomic<size_t>& active_waiters_count);
+  VisitLimiter(const Config& config, Metrics& metrics);
   uint64_t node_limit() const { return node_limit_.load(); }
   // Lowers node_limit() (currently only to 1 until the root is materialized).
   void CapNodeLimit(uint64_t limit);
@@ -66,42 +61,54 @@ class VisitLimiter {
   // Sets IsStopping() to cancel in-flight work and close visit admission.
   void Stop();
 
+  // Monotonic counter incremented on every non-refund visit release or
+  // NotifyProgress() call (and Stop()). Used by PauseForProgress to avoid lost
+  // wakeups when a worker pauses after exhausting its collision budget.
+  uint64_t completion_epoch() const {
+    return completion_epoch_.load(std::memory_order_acquire);
+  }
+
   // Grants up to `count` in-flight visit permits; if 0 are granted due to the
-  // in-flight or waiter limit, marks `worker` as waiting for TakeWorkersToWake.
+  // in-flight or budget limit, marks `worker` as waiting for a slot.
   size_t TryAcquireVisits(size_t worker, size_t count);
+  // If `!IsStopping()` and `completion_epoch()` still equals `observed_epoch`,
+  // marks `worker` as waiting for progress and returns true; otherwise returns
+  // false so the caller immediately resets collisions and retries.
+  bool PauseForProgress(size_t worker, uint64_t observed_epoch);
   // Returns `count` in-flight visit permits previously granted by
-  // TryAcquireVisits.
-  void ReleaseVisits(size_t count);
-  // Returns waiting workers to wake (up to the available capacity, round-robin)
-  // and clears their waiting flag.
-  std::vector<size_t> TakeWorkersToWake();
+  // TryAcquireVisits. When `is_refund_budget` is true (collided visit), also
+  // refunds `count` to the node budget without advancing `completion_epoch_`;
+  // otherwise advances `completion_epoch_`.
+  void ReleaseVisits(size_t count, bool is_refund_budget = false);
+  // Advances `completion_epoch_` when graph progress occurs without releasing
+  // a visit (e.g. a node restored from the cold store).
+  void NotifyProgress();
+  // Returns waiting workers to wake (all progress-waiting workers when
+  // `is_progress_made` is true, plus slot-waiting workers up to available
+  // capacity in round-robin order) and clears their waiting flags.
+  std::vector<size_t> TakeWorkersToWake(bool is_progress_made = true);
 
  private:
-  // Tree size up to which at most 1 collision waiter is allowed, matching
-  // classic's MaxCollisionVisitsScalingStart.
-  static constexpr uint64_t kWaiterScalingStartVisits = 28;
-
-  // Returns the max number of collision waiters allowed now. Grows with the
-  // tree size (as classic grows its collision limit), so forced lines flush
-  // promptly without starving non-colliding leaf batches on small trees.
-  size_t GetCurrentAllowedWaiters() const;
   bool IsAdmissionClosedLocked() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
   const Config config_;
   Metrics& metrics_;
-  const std::atomic<size_t>& active_waiters_count_;
 
-  // Guards admission and stop together: no visit is admitted after a stop.
+  // Guards admission, stop, and completion epoch handshakes together.
   absl::Mutex mutex_;
   // Written under mutex_, read anywhere.
   std::atomic<uint64_t> node_limit_;
-  // All visits admitted in this session (not just in flight).
+  // All non-refunded visits admitted in this session.
   uint64_t total_admitted_count_ ABSL_GUARDED_BY(mutex_) = 0;
   // Currently held in-flight visit permits.
   std::atomic<size_t> active_visits_{0};
-  // Per worker: whether it is waiting for an in-flight or waiter slot.
-  std::vector<bool> worker_waiting_ ABSL_GUARDED_BY(mutex_);
-  // Where TakeWorkersToWake starts its round-robin scan.
+  // Incremented under mutex_ on every non-refund completion, restore, or Stop.
+  std::atomic<uint64_t> completion_epoch_{0};
+  // Per worker: waiting for a pool slot or refunded budget permit.
+  std::vector<bool> worker_waiting_for_slot_ ABSL_GUARDED_BY(mutex_);
+  // Per worker: paused after exhausting its collision budget until progress.
+  std::vector<bool> worker_waiting_for_progress_ ABSL_GUARDED_BY(mutex_);
+  // Where TakeWorkersToWake starts its round-robin scan for slot waiters.
   size_t next_worker_to_wake_ ABSL_GUARDED_BY(mutex_) = 0;
   // Written under mutex_, read anywhere.
   std::atomic<bool> stopping_{false};
