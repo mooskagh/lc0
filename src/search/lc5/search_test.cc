@@ -1536,9 +1536,9 @@ TEST(Lc5SearchTest, QueuedBacklogCannotComputeAgainAfterStop) {
     InsertUniformRootChildren(*engine, root, capacity);
     auto settings = TestSettings(evaluators, capacity);
     settings.eval_threads = evaluators;
-    // Jobs hold CeilDiv(17, 16) = 2 items. Each evaluator collects 8 jobs (16
-    // items) and waits in PopUntil until a non-fitting 2-item backlog job is
-    // already queued (16 + 2 > 17) before entering ComputeBlocking.
+    // Jobs hold CeilDiv(17, 16) = 2 items. Each evaluator collects 8 whole jobs
+    // plus 1 split item (exact target 17) while the remaining backlog stays
+    // queued.
     settings.minibatch_size = 17;
     settings.max_batch_delay_ms = 60'000;
     SearchSession session(engine.get(), &backend, &responder, settings,
@@ -1564,10 +1564,10 @@ TEST(Lc5SearchTest, QueuedBacklogCannotComputeAgainAfterStop) {
     for (const auto& [id, calls] : backend.calls_by_evaluator) {
       EXPECT_EQ(calls, 1u);
     }
-    EXPECT_EQ(backend.inputs.load(), 16u * evaluators);
-    EXPECT_EQ(engine->GetGraphSize(), 1u + 16u * evaluators);
+    EXPECT_EQ(backend.inputs.load(), 17u * evaluators);
+    EXPECT_EQ(engine->GetGraphSize(), 1u + 17u * evaluators);
     // Authorized batches back up their visits; the queued backlog cancels.
-    EXPECT_EQ(engine->GetNodeSummary(root.key).visits, 1u + 16u * evaluators);
+    EXPECT_EQ(engine->GetNodeSummary(root.key).visits, 1u + 17u * evaluators);
     ExpectLegalBestmove(responder, root);
     ExpectNoLeakedReservations(*engine);
   }
@@ -1647,7 +1647,8 @@ TEST(Lc5SearchTest, StopDuringAddInputKeepsOnlyImmediateResults) {
   ExpectNoLeakedReservations(*engine);
 }
 
-TEST(Lc5SearchTest, NonfittingJobStaysQueuedAndIsCancelledAfterStop) {
+TEST(Lc5SearchTest,
+     SplittingJobFillsExactBatchAndLeavesRemainderQueuedAfterStop) {
   auto engine = MakeTestEngine();
   ControlledBackend backend(ControlledBackend::Cache::kNone, true, 17);
   RecordingResponder responder;
@@ -1660,8 +1661,9 @@ TEST(Lc5SearchTest, NonfittingJobStaysQueuedAndIsCancelledAfterStop) {
                         TimeManager::MoveBudget{}, root, GoParams{.nodes = 18},
                         std::chrono::steady_clock::now(), nullptr);
   session.Start();
-  // Nine whole jobs of two inputs: after adding 16 inputs, the collector
-  // leaves the last job queued because 16 + 2 exceeds the target 17.
+  // Nine jobs of two inputs: after adding 16 inputs, the collector splits 1
+  // item from the 9th job to hit the exact target 17 and leaves the 1-item
+  // remainder queued.
   const bool computing = backend.WaitForCompute();
   session.Stop();
   const bool responding = responder.WaitForBestmove();
@@ -1670,13 +1672,11 @@ TEST(Lc5SearchTest, NonfittingJobStaysQueuedAndIsCancelledAfterStop) {
   ASSERT_TRUE(computing);
   ASSERT_TRUE(responding);
   EXPECT_EQ(CommentMetric(responder.thinking.back(), "ready_eval"), 1u);
-  EXPECT_EQ(backend.batch_sizes, (std::vector<size_t>{16}));
-  EXPECT_EQ(backend.inputs.load(), 16u);
+  EXPECT_EQ(backend.batch_sizes, (std::vector<size_t>{17}));
+  EXPECT_EQ(backend.inputs.load(), 17u);
   EXPECT_EQ(backend.computes.load(), 1u);
-  EXPECT_EQ(engine->GetGraphSize(), 17u);
-  for (size_t i = 16; i < origins.size(); ++i) {
-    EXPECT_FALSE(engine->ContainsNode(origins[i].key));
-  }
+  EXPECT_EQ(engine->GetGraphSize(), 18u);
+  EXPECT_FALSE(engine->ContainsNode(origins[16].key));
   ExpectNoLeakedReservations(*engine);
 }
 

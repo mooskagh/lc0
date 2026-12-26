@@ -186,8 +186,9 @@ class PolicyAlgorithm final : public SearchAlgorithm {
 template <typename P>
 SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(
     Visit& visit, Metrics& metrics, bool reselect_at_parent) {
-  const auto step_edge = [&](Move move) {
-    visit.path.push_back({.key = visit.tip_node_key, .move = move});
+  const auto step_edge = [&](Move move, uint16_t edge_index) {
+    visit.path.push_back(
+        {.key = visit.tip_node_key, .move = move, .edge_index = edge_index});
     visit.tip_node_history.Append(move);
     visit.tip_node_key =
         MakeNodeKey(visit.tip_node_history, history_key_length_);
@@ -201,15 +202,16 @@ SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(
     const PathStep parent = visit.path.back();
     // The leaf's owner has already backed up, so the parent edge holds its
     // value.
-    const Move reselected = graph_.ReselectAndReserveEdge(
-        parent.key, parent.move, params_,
-        remaining_playouts(visit.path.size() == 1));
-    if (reselected != parent.move) {
+    const auto [reselected_move, reselected_edge_index] =
+        graph_.ReselectAndReserveEdgeByIndex(
+            parent.key, parent.edge_index, params_,
+            remaining_playouts(visit.path.size() == 1));
+    if (reselected_move != parent.move) {
       metrics.visits_reselected.fetch_add(1);
       visit.tip_node_key = parent.key;
       visit.path.pop_back();
       visit.tip_node_history.Pop();
-      step_edge(reselected);
+      step_edge(reselected_move, reselected_edge_index);
     }
   }
   size_t selection_steps = 0;
@@ -261,7 +263,7 @@ SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(
         incoming_edge_stats = selection.edge_stats;
         break;
     }
-    step_edge(selection.move);
+    step_edge(selection.move, selection.edge_index);
   }
 }
 
@@ -278,7 +280,7 @@ void PolicyAlgorithm<P>::BackupVisit(const Visit& visit,
 template <typename P>
 void PolicyAlgorithm<P>::CancelVisit(const Visit& visit) {
   for (const PathStep& step : visit.path) {
-    graph_.ReleaseEdge(step.key, step.move);
+    graph_.ReleaseEdgeByIndex(step.key, step.edge_index);
   }
 }
 
@@ -425,7 +427,7 @@ void PolicyAlgorithm<P>::BackupPath(const Visit& visit,
   RaiseHighWater(metrics.max_depth, visit.path.size() + 1);
   metrics.backup_node_steps.fetch_add(visit.path.size() + leaf_steps);
   for (auto it = visit.path.rbegin(); it != visit.path.rend(); ++it) {
-    backup = graph_.BackupThroughEdge(it->key, it->move, backup);
+    backup = graph_.BackupThroughEdgeByIndex(it->key, it->edge_index, backup);
   }
 }
 

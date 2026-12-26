@@ -31,6 +31,8 @@
 
 #include <cassert>
 #include <chrono>
+#include <cstddef>
+#include <iterator>
 #include <utility>
 
 namespace lczero::lc5 {
@@ -104,22 +106,48 @@ std::optional<EvalWorkerPool::Batch> EvalWorkerPool::CollectBatch() {
     batch.jobs.push_back(std::move(job));
     const size_t used = batch.computation->UsedBatchSize();
     if (used >= target || IsStopping()) break;
-    // A whole job's size bounds its uncached inputs and must fit before
-    // AddInput. A job that doesn't fit stays queued and starts a later batch.
-    const auto fits = [&](const std::unique_ptr<AsyncJob>& next) {
-      return used + next->materializations.size() <= target;
+    const size_t remaining_capacity = target - used;
+    // Take the front job if it fits; otherwise split off `remaining_capacity`
+    // items from its tail so the batch fills cleanly to `target` without
+    // head-of-line fragmentation.
+    using Queue = WorkQueue<std::unique_ptr<AsyncJob>>;
+    const auto take_up_to = [&](std::unique_ptr<AsyncJob>& front,
+                                std::unique_ptr<AsyncJob>* out) {
+      if (IsStopping()) return Queue::TakeAction::kNone;
+      if (front->materializations.size() <= remaining_capacity) {
+        *out = std::move(front);
+        return Queue::TakeAction::kPopped;
+      }
+      auto split = std::make_unique<AsyncJob>(AsyncJob{
+          .worker = front->worker,
+          .queued_at = front->queued_at,
+          .materializations = {},
+          .is_store_load = false,
+      });
+      split->materializations.reserve(remaining_capacity);
+      auto& src = front->materializations;
+      const auto split_begin =
+          src.end() - static_cast<std::ptrdiff_t>(remaining_capacity);
+      split->materializations.insert(split->materializations.end(),
+                                     std::make_move_iterator(split_begin),
+                                     std::make_move_iterator(src.end()));
+      src.erase(split_begin, src.end());
+      context_.jobs_in_flight.fetch_add(1);
+      *out = std::move(split);
+      return Queue::TakeAction::kSplit;
     };
     // Consume already-ready jobs first, even past the deadline, rather than
     // fragmenting an accumulated backlog into single-job batches.
-    if (!queued_jobs_.TryPopIf(&job, fits)) {
+    if (!queued_jobs_.TryTakeFront(&job, take_up_to)) {
       // Immediate-only batches return their jobs instead of waiting on
       // producers that need those cache results. The oldest job's deadline is
       // absolute; zero disables it, but dependency starvation still flushes.
       if (used == 0 || IsStopping()) break;
       queued_jobs_.NotifyPredicateChanged();
-      if (!queued_jobs_.PopUntil(
+      if (!queued_jobs_.TakeFrontUntil(
               &job, deadline,
-              [&] { return IsStopping() || AreVisitWorkersStarved(); }, fits)) {
+              [&] { return IsStopping() || AreVisitWorkersStarved(); },
+              take_up_to)) {
         batch.collection_timed_out =
             std::chrono::steady_clock::now() >= deadline;
         break;
@@ -164,7 +192,10 @@ void EvalWorkerPool::EvaluateBatch(Batch batch) {
     }
     context_.metrics.evaluation_batches.fetch_add(1);
     context_.metrics.nn_evaluations.fetch_add(used);
+    active_eval_batches_count_.fetch_add(1, std::memory_order_acq_rel);
     batch.computation->ComputeBlocking();
+    const size_t prev_active =
+        active_eval_batches_count_.fetch_sub(1, std::memory_order_acq_rel);
     for (auto& job : batch.jobs) {
       for (auto& materialization : job->materializations) {
         if (materialization.state == Materialization::State::kQueued) {
@@ -172,6 +203,11 @@ void EvalWorkerPool::EvaluateBatch(Batch batch) {
         }
       }
     }
+    // Destroy the computation while the jobs it references are still alive.
+    batch.computation.reset();
+    for (auto& job : batch.jobs) SendJobCompletion(std::move(job));
+    if (prev_active == 1) queued_jobs_.NotifyPredicateChanged();
+    return;
   }
   // Destroy the computation while the jobs it references are still alive.
   batch.computation.reset();
@@ -180,13 +216,19 @@ void EvalWorkerPool::EvaluateBatch(Batch batch) {
 
 bool EvalWorkerPool::AreVisitWorkersStarved() const {
   // Executing eval/store jobs or returned completions can still unblock a visit
-  // worker. Only flush early when no visit worker is active and every in-flight
-  // job is sitting in batch collection; the deadline bounds any other wait.
+  // worker. Flush early when no visit worker is producing and either:
+  // (a) max_batch_delay_ms == 0,
+  // (b) every in-flight job is sitting in batch collection (hard deadlock), or
+  // (c) no backend batch and no store load are executing (prevents dual-stream
+  //     collectors from stalling on the batch timer while the GPU is idle).
   if (producing_workers_.load() != 0) return false;
-  // Zero disables the timeout, so flush as soon as all visit workers are
-  // blocked rather than risking an unbounded wait.
-  return context_.settings.max_batch_delay_ms == 0 ||
-         context_.jobs_in_flight.load() <= jobs_in_collection_.load();
+  if (context_.settings.max_batch_delay_ms == 0 ||
+      context_.jobs_in_flight.load() <= jobs_in_collection_.load()) {
+    return true;
+  }
+  return active_eval_batches_count_.load(std::memory_order_acquire) == 0 &&
+         context_.store_jobs_in_flight.load(std::memory_order_acquire) == 0 &&
+         queued_jobs_.Size() == 0;
 }
 
 void EvalWorkerPool::SendJobCompletion(std::unique_ptr<AsyncJob> job) {

@@ -112,6 +112,7 @@ void VisitWorker::AdmitNewRootVisits() {
   for (size_t i = 0; i < granted; ++i) {
     Visit* visit = context_.visit_pool.Allocate();
     assert(visit != nullptr);
+    visit->tip_node_history.Reserve(context_.root.history.GetLength() + 64);
     visit->tip_node_history = context_.root.history;
     visit->tip_node_key = context_.root.key;
     ready_visits_.push_back({.id = visit->id});
@@ -239,7 +240,7 @@ void VisitWorker::DrainLocalWakeups() {
 
 void VisitWorker::FlushNotifications() {
   const bool drained = visits_cancelled_ && active_visits_ == 0 &&
-                       jobs_in_flight_ == 0 && !HasQueuedIo() &&
+                       materializations_in_flight_ == 0 && !HasQueuedIo() &&
                        local_wakeups_.empty();
   if (drained_.exchange(drained) != drained) notify_controller_ = true;
   if (std::exchange(notify_admission_waiters_, false)) WakeAdmissionWaiters();
@@ -321,8 +322,9 @@ bool VisitWorker::SuspendVisit(const Visit& visit) {
 
   context_.metrics.materializations_started.fetch_add(1);
   MaybeRequestEviction();
-  Materialization materialization{.key = visit.tip_node_key,
-                                  .history = visit.tip_node_history};
+  Materialization materialization{
+      .key = visit.tip_node_key,
+      .history = AcquireHistory(visit.tip_node_history)};
   // A stored node may hold statistics, even if terminal: look it up first.
   if (context_.store) {
     queued_loads_.push_back(std::move(materialization));
@@ -335,6 +337,7 @@ bool VisitWorker::SuspendVisit(const Visit& visit) {
 void VisitWorker::EvaluateMaterialization(Materialization materialization) {
   if (IsStopping()) {
     CancelMaterialization(materialization.key);
+    RecycleHistory(std::move(materialization.history));
     return;
   }
   materialization.eval = DetectTerminal(
@@ -342,6 +345,7 @@ void VisitWorker::EvaluateMaterialization(Materialization materialization) {
   if (materialization.eval.terminal != TerminalKind::kNonTerminal) {
     PublishMaterialization(materialization.key,
                            std::move(materialization.eval));
+    RecycleHistory(std::move(materialization.history));
     return;
   }
   context_.metrics.eval_requests.fetch_add(1);
@@ -349,6 +353,7 @@ void VisitWorker::EvaluateMaterialization(Materialization materialization) {
     SortByPrior(materialization.eval);
     PublishMaterialization(materialization.key,
                            std::move(materialization.eval));
+    RecycleHistory(std::move(materialization.history));
     return;
   }
   materialization.eval.priors.resize(materialization.eval.moves.size());
@@ -445,8 +450,25 @@ size_t VisitWorker::MaxItemsInFlight() const {
 }
 
 bool VisitWorker::CanSendJob() const {
-  return jobs_in_flight_ < kMaxJobsInFlight &&
-         materializations_in_flight_ < MaxItemsInFlight();
+  return materializations_in_flight_ < MaxItemsInFlight();
+}
+
+PositionHistory VisitWorker::AcquireHistory(const PositionHistory& source) {
+  PositionHistory history;
+  if (!free_histories_.empty()) {
+    history = std::move(free_histories_.back());
+    free_histories_.pop_back();
+  } else {
+    history.Reserve(context_.root.history.GetLength() + 64);
+  }
+  history = source;
+  return history;
+}
+
+void VisitWorker::RecycleHistory(PositionHistory&& history) {
+  if (free_histories_.size() >= kMaxRecycledHistoriesCount) return;
+  history.Trim(0);
+  free_histories_.push_back(std::move(history));
 }
 
 void VisitWorker::ReportProducingStatus(bool producing) {
@@ -484,16 +506,16 @@ void VisitWorker::SendJobs() {
     auto job = std::make_unique<AsyncJob>(AsyncJob{
         .worker = worker_id_,
         .queued_at = std::chrono::steady_clock::now(),
-        .materializations =
-            take_front(is_load ? queued_loads_ : queued_evals_),
+        .materializations = take_front(is_load ? queued_loads_ : queued_evals_),
+        .is_store_load = is_load,
     });
 
-    ++jobs_in_flight_;
     materializations_in_flight_ += job->items();
     RaiseHighWater(context_.metrics.io_jobs_high_water,
                    context_.jobs_in_flight.fetch_add(1) + 1);
     if (is_load) {
       assert(context_.store);
+      context_.store_jobs_in_flight.fetch_add(1, std::memory_order_acq_rel);
       context_.store_jobs.Push(std::move(job));
     } else {
       context_.eval_workers.PushJob(std::move(job));
@@ -502,21 +524,22 @@ void VisitWorker::SendJobs() {
   if (!IsStopping()) return;
   // Cancel queued materializations that will not be sent.
   for (auto* materializations : {&queued_loads_, &queued_evals_}) {
-    for (const auto& materialization : *materializations) {
+    for (auto& materialization : *materializations) {
       CancelMaterialization(materialization.key);
+      RecycleHistory(std::move(materialization.history));
     }
     materializations->clear();
   }
 }
 
 void VisitWorker::FinishJob(std::unique_ptr<AsyncJob> job) {
-  assert(jobs_in_flight_ > 0);
   for (auto& materialization : job->materializations) {
     switch (materialization.state) {
       case Materialization::State::kEvaluated:
         SortByPrior(materialization.eval);
         PublishMaterialization(materialization.key,
                                std::move(materialization.eval));
+        RecycleHistory(std::move(materialization.history));
         break;
       case Materialization::State::kStoreHit:
         context_.metrics.node_store_hits.fetch_add(1);
@@ -526,6 +549,8 @@ void VisitWorker::FinishJob(std::unique_ptr<AsyncJob> job) {
           context_.metrics.restores_rejected.fetch_add(1);
           materialization.record.clear();
           EvaluateMaterialization(std::move(materialization));
+        } else {
+          RecycleHistory(std::move(materialization.history));
         }
         break;
       case Materialization::State::kStoreMiss:
@@ -535,12 +560,15 @@ void VisitWorker::FinishJob(std::unique_ptr<AsyncJob> job) {
       case Materialization::State::kPending:
       case Materialization::State::kQueued:
         CancelMaterialization(materialization.key);
+        RecycleHistory(std::move(materialization.history));
         break;
     }
   }
-  --jobs_in_flight_;
   assert(materializations_in_flight_ >= job->items());
   materializations_in_flight_ -= job->items();
+  if (job->is_store_load) {
+    context_.store_jobs_in_flight.fetch_sub(1, std::memory_order_acq_rel);
+  }
   // Decrement last: publication is part of the job.
   context_.jobs_in_flight.fetch_sub(1);
 }

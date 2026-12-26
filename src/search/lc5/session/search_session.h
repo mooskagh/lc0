@@ -123,6 +123,8 @@ class SearchSession {
   // AsyncJobs in flight, from all workers: queued, running, or returned but
   // not finished.
   std::atomic<size_t> jobs_in_flight_{0};
+  // Store load AsyncJobs currently in flight across all workers.
+  std::atomic<size_t> store_jobs_in_flight_{0};
 
   // Queues, workers and threads.
   std::vector<VisitWorkerInbox>

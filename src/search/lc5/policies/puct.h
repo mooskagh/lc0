@@ -205,12 +205,34 @@ size_t PuctPolicy<Self>::PickEdgeToVisit(const Node<Self>& node,
   // Started visits (completed plus in flight) count in the parent's totals,
   // sqrt(N) and the FPU visited policy, as well as in the edge's own U.
   // Only tried edges have been started, so the sums only need that prefix.
+  // When `remaining_playouts` is finite (root smart pruning), also track the
+  // best tried move in the same single pass to avoid a second scan.
+  const bool is_root_pruning_enabled =
+      remaining_playouts < std::numeric_limits<uint64_t>::max() &&
+      !node.tried.empty();
   uint64_t children_visits_started = 0;
   float visited_policy = 0.0f;
+  size_t best_move_index = 0;
+  auto best_move_rank = std::tuple(0, 0, uint32_t{0}, 0.0f);
+  bool has_best_move_rank = false;
   for (size_t i = 0; i < node.tried.size(); ++i) {
-    const uint32_t n = node.tried[i].VisitsStarted();
+    const auto& tried = node.tried[i];
+    const uint32_t n = tried.VisitsStarted();
     children_visits_started += n;
     if (n > 0) visited_policy += node.edges[i].prior;
+    if (is_root_pruning_enabled) {
+      const EdgeStats s = tried.stats.visits > 0 ? tried.stats : EdgeStats{};
+      const int outcome =
+          params.sticky_endgames && s.bounds.Proven() ? s.bounds.lower : 0;
+      const auto rank =
+          std::tuple(outcome, -outcome * static_cast<int>(s.bounds.plies),
+                     s.visits, s.Q());
+      if (!has_best_move_rank || best_move_rank < rank) {
+        best_move_rank = rank;
+        best_move_index = i;
+        has_best_move_rank = true;
+      }
+    }
   }
 
   const float cpuct =
@@ -254,12 +276,14 @@ size_t PuctPolicy<Self>::PickEdgeToVisit(const Node<Self>& node,
   // Per-edge root smart pruning: skip edges that cannot catch the current best
   // move within `remaining_playouts` (matching classic).
   uint64_t min_visits = 0;
-  if (remaining_playouts < std::numeric_limits<uint64_t>::max() &&
-      !node.tried.empty()) {
-    const size_t best_index = GetBestMoveIndex(node, params);
-    const uint64_t best_visits = best_index < node.tried.size()
-                                     ? node.tried[best_index].stats.visits
-                                     : 0;
+  if (is_root_pruning_enabled) {
+    // If an untried edge would beat all tried edges (e.g. every tried edge is a
+    // proven loss), best_visits is 0 so no edge is pruned.
+    const bool untried_beats_best =
+        node.tried.size() < node.edges.size() &&
+        best_move_rank < std::tuple(0, 0, uint32_t{0}, 0.0f);
+    const uint64_t best_visits =
+        untried_beats_best ? 0 : node.tried[best_move_index].stats.visits;
     if (best_visits > remaining_playouts) {
       min_visits = best_visits - remaining_playouts;
     }

@@ -57,20 +57,26 @@ class WorkQueue {
   bool Pop(T* value) {
     absl::MutexLock lock(mutex_);
     mutex_.Await(absl::Condition(this, &WorkQueue::ReadyLocked));
-    return TakeFrontLocked(value, [](const T&) { return true; });
+    if (queue_.empty()) return false;
+    *value = std::move(queue_.front());
+    queue_.pop_front();
+    size_.store(queue_.size(), std::memory_order_relaxed);
+    return true;
   }
-  template <typename Accept>
-  bool TryPopIf(T* value, Accept&& accept) {
+  enum class TakeAction : uint8_t { kNone, kPopped, kSplit };
+
+  // Takes all or part of the front item via `take_front(queue_.front(),
+  // value)`. `take_front` returns kPopped if the whole front item was moved
+  // into `*value`, kSplit if a portion was split into `*value` (leaving the
+  // remainder queued), or kNone if nothing was taken.
+  template <typename TakeFront>
+  bool TryTakeFront(T* value, TakeFront&& take_front) {
     absl::MutexLock lock(mutex_);
-    return TakeFrontLocked(value, accept);
+    return TakeFrontWithSplitLocked(value, take_front);
   }
-  // Waits for an item like Pop, but also gives up at `deadline` or once
-  // `give_up()` holds. `give_up` may run on any thread that unlocks the queue,
-  // under its mutex, and may read external state. A front item that `accept`
-  // rejects ends the wait too, and stays in the queue.
-  template <typename GiveUp, typename Accept>
-  bool PopUntil(T* value, std::chrono::steady_clock::time_point deadline,
-                GiveUp&& give_up, Accept&& accept) {
+  template <typename GiveUp, typename TakeFront>
+  bool TakeFrontUntil(T* value, std::chrono::steady_clock::time_point deadline,
+                      GiveUp&& give_up, TakeFront&& take_front) {
     absl::MutexLock lock(mutex_);
     const auto ready = [&] {
       mutex_.AssertReaderHeld();
@@ -79,7 +85,7 @@ class WorkQueue {
     mutex_.AwaitWithTimeout(
         absl::Condition(&ready),
         absl::FromChrono(deadline - std::chrono::steady_clock::now()));
-    return TakeFrontLocked(value, accept);
+    return TakeFrontWithSplitLocked(value, take_front);
   }
   // Makes PopUntil() waiters re-check `give_up` after external state changed:
   // the mutex re-evaluates waiters' conditions when it is unlocked.
@@ -94,13 +100,16 @@ class WorkQueue {
   bool ReadyLocked() const ABSL_SHARED_LOCKS_REQUIRED(mutex_) {
     return closed_ || !queue_.empty();
   }
-  template <typename Accept>
-  bool TakeFrontLocked(T* value, Accept&& accept)
+  template <typename TakeFront>
+  bool TakeFrontWithSplitLocked(T* value, TakeFront&& take_front)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
-    if (queue_.empty() || !accept(queue_.front())) return false;
-    *value = std::move(queue_.front());
-    queue_.pop_front();
-    size_.store(queue_.size(), std::memory_order_relaxed);
+    if (queue_.empty()) return false;
+    const TakeAction action = take_front(queue_.front(), value);
+    if (action == TakeAction::kNone) return false;
+    if (action == TakeAction::kPopped) {
+      queue_.pop_front();
+      size_.store(queue_.size(), std::memory_order_relaxed);
+    }
     return true;
   }
 

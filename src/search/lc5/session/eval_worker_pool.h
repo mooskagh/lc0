@@ -59,8 +59,10 @@ class EvalWorkerPool {
     Metrics& metrics;
     // Every visit worker's inbox, by worker index; jobs go back there.
     std::span<VisitWorkerInbox> visit_worker_inboxes;
-    // All workers' AsyncJobs sent and not yet finished.
-    const std::atomic<size_t>& jobs_in_flight;
+    // All workers' AsyncJobs sent and not yet finished (incremented on split).
+    std::atomic<size_t>& jobs_in_flight;
+    // Store load AsyncJobs currently in flight (awaiting store or FinishJob).
+    const std::atomic<size_t>& store_jobs_in_flight;
   };
   explicit EvalWorkerPool(const Context& context);
 
@@ -115,6 +117,8 @@ class EvalWorkerPool {
   // yet submitted to the backend). If every in-flight job is held here and no
   // visit workers are active, we must flush a partial batch to avoid deadlock.
   std::atomic<size_t> jobs_in_collection_{0};
+  // Number of evaluator threads currently inside ComputeBlocking().
+  std::atomic<size_t> active_eval_batches_count_{0};
   // Number of visit workers currently active (not blocked waiting for jobs to
   // return).
   std::atomic<size_t> producing_workers_;

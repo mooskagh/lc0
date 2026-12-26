@@ -75,6 +75,8 @@ class VisitWorker {
     WorkQueue<std::unique_ptr<AsyncJob>>& store_jobs;
     // All workers' AsyncJobs sent and not yet finished.
     std::atomic<size_t>& jobs_in_flight;
+    // Store load AsyncJobs currently in flight across all workers.
+    std::atomic<size_t>& store_jobs_in_flight;
     ControllerSignal& controller_signal;
     EvictionWorker* eviction_worker;
   };
@@ -93,9 +95,8 @@ class VisitWorker {
   // In one pass of its loop, a worker advances at most this many visits and
   // admits at most this many new ones, then checks its inbox again.
   static constexpr size_t kVisitsPerPass = 32;
-  // At most this many jobs sent and not yet finished...
-  static constexpr size_t kMaxJobsInFlight = 64;
-  // ...holding at most this many minibatches of materializations.
+  // At most this many minibatches of materializations sent and not yet
+  // finished.
   static constexpr size_t kMaxItemsInFlightBatches = 2;
   // A job holds at most 1/kJobsPerBatch of a minibatch, so an evaluator can
   // mix several jobs into one batch without large tail truncation.
@@ -158,6 +159,8 @@ class VisitWorker {
   size_t MaxItemsInFlight() const;
   void ReportProducingStatus(bool producing);
   void FinishJob(std::unique_ptr<AsyncJob> job);
+  PositionHistory AcquireHistory(const PositionHistory& source);
+  void RecycleHistory(PositionHistory&& history);
 
   // Session context and configuration, fixed for the worker's lifetime.
   const size_t worker_id_;
@@ -176,9 +179,10 @@ class VisitWorker {
   std::vector<std::vector<VisitWakeup>> outgoing_wakeups_;
 
   // Materializations and in-flight jobs.
+  static constexpr size_t kMaxRecycledHistoriesCount = 512;
   std::deque<Materialization> queued_loads_;
   std::deque<Materialization> queued_evals_;
-  size_t jobs_in_flight_ = 0;              // Sent and not yet finished.
+  std::vector<PositionHistory> free_histories_;
   size_t materializations_in_flight_ = 0;  // Materializations in those jobs.
   // Whether this worker has local work that can send more eval jobs without
   // first receiving an inbox completion. Mirrored to `context_.eval_workers`

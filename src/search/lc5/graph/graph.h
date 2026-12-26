@@ -67,6 +67,7 @@ struct SelectResult {
 
   Status status = kNodeMissing;
   Move move{};
+  uint16_t edge_index = 0;
   TerminalKind terminal = TerminalKind::kNonTerminal;
   VisitValue value{};  // The proven value, for kNodeProven.
   // Parent-frame backup when short-circuiting at a diverged DAG child.
@@ -129,6 +130,12 @@ class GameGraph {
       NodeKey key, Move move, const typename P::Params& params,
       uint64_t remaining_playouts = std::numeric_limits<uint64_t>::max());
 
+  // O(1) indexed variant of ReselectAndReserveEdge; returns `{move,
+  // edge_index}`.
+  std::pair<Move, uint16_t> ReselectAndReserveEdgeByIndex(
+      NodeKey key, uint16_t edge_index, const typename P::Params& params,
+      uint64_t remaining_playouts = std::numeric_limits<uint64_t>::max());
+
   // Updates a leaf node (no outgoing edge reservation); returns the backup
   // value for the parent, or nullopt if the node is absent.
   std::optional<BackupValue> BackupLeaf(NodeKey key, BackupValue backup);
@@ -137,8 +144,15 @@ class GameGraph {
   // returns the backup value for the parent.
   BackupValue BackupThroughEdge(NodeKey key, Move move, BackupValue backup);
 
+  // O(1) indexed variant of BackupThroughEdge.
+  BackupValue BackupThroughEdgeByIndex(NodeKey key, uint16_t edge_index,
+                                       BackupValue backup);
+
   // Releases an edge reservation (in_flight -= 1) without committing a visit.
   void ReleaseEdge(NodeKey key, Move move);
+
+  // O(1) indexed variant of ReleaseEdge.
+  void ReleaseEdgeByIndex(NodeKey key, uint16_t edge_index);
 
   // Selects up to `max` unreserved nodes (in_flight == 0, key != keep) from
   // rolling shard windows (`fraction` of each), evicting oldest epoch first and
@@ -355,6 +369,7 @@ SelectResult<P> GameGraph<P>::SelectAndReserveEdge(
   const Move move = ReserveEdgeLocked(shard, *node, index);
   return {.status = SelectResult::kEdgeSelected,
           .move = move,
+          .edge_index = static_cast<uint16_t>(index),
           .edge_stats = node->tried[index].in_flight == 1
                             ? std::optional(node->tried[index].stats)
                             : std::nullopt};
@@ -370,6 +385,19 @@ Move GameGraph<P>::ReselectAndReserveEdge(NodeKey key, Move move,
   ReleaseEdgeLocked(shard, node, GetEdgeIndex(node, move));
   return ReserveEdgeLocked(
       shard, node, P::PickEdgeToVisit(node, params, remaining_playouts));
+}
+
+template <typename P>
+std::pair<Move, uint16_t> GameGraph<P>::ReselectAndReserveEdgeByIndex(
+    NodeKey key, uint16_t edge_index, const typename P::Params& params,
+    uint64_t remaining_playouts) {
+  auto& shard = ShardFor(key);
+  absl::MutexLock lock(shard.mutex);
+  Node& node = FindOrAssert(shard.nodes, key);
+  ReleaseEdgeLocked(shard, node, edge_index);
+  const size_t new_index = P::PickEdgeToVisit(node, params, remaining_playouts);
+  const Move new_move = ReserveEdgeLocked(shard, node, new_index);
+  return {new_move, static_cast<uint16_t>(new_index)};
 }
 
 template <typename P>
@@ -395,11 +423,29 @@ typename P::BackupValue GameGraph<P>::BackupThroughEdge(NodeKey key, Move move,
 }
 
 template <typename P>
+typename P::BackupValue GameGraph<P>::BackupThroughEdgeByIndex(
+    NodeKey key, uint16_t edge_index, BackupValue backup) {
+  auto& shard = ShardFor(key);
+  absl::MutexLock lock(shard.mutex);
+  Node& node = FindOrAssert(shard.nodes, key);
+  ReleaseEdgeLocked(shard, node, edge_index);
+  return P::BackupThroughEdge(node, node.tried[edge_index], backup);
+}
+
+template <typename P>
 void GameGraph<P>::ReleaseEdge(NodeKey key, Move move) {
   auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
   Node& node = FindOrAssert(shard.nodes, key);
   ReleaseEdgeLocked(shard, node, GetEdgeIndex(node, move));
+}
+
+template <typename P>
+void GameGraph<P>::ReleaseEdgeByIndex(NodeKey key, uint16_t edge_index) {
+  auto& shard = ShardFor(key);
+  absl::MutexLock lock(shard.mutex);
+  Node& node = FindOrAssert(shard.nodes, key);
+  ReleaseEdgeLocked(shard, node, edge_index);
 }
 
 template <typename P>

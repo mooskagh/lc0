@@ -88,6 +88,7 @@ struct AsyncJob {
   // Timestamp when queued; batch deadlines are measured from the first job.
   std::chrono::steady_clock::time_point queued_at;
   std::vector<Materialization> materializations;
+  bool is_store_load = false;
   size_t items() const { return materializations.size(); }
 };
 

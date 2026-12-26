@@ -113,7 +113,8 @@ SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
                      .stopping = limiter_.stopping(),
                      .metrics = metrics_,
                      .visit_worker_inboxes = visit_worker_inboxes_,
-                     .jobs_in_flight = jobs_in_flight_}),
+                     .jobs_in_flight = jobs_in_flight_,
+                     .store_jobs_in_flight = store_jobs_in_flight_}),
       eviction_worker_({
           .algorithm = algorithm_,
           .store = store_,
@@ -135,6 +136,7 @@ SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
       .eval_workers = eval_workers_,
       .store_jobs = store_jobs_,
       .jobs_in_flight = jobs_in_flight_,
+      .store_jobs_in_flight = store_jobs_in_flight_,
       .controller_signal = controller_signal_,
       .eviction_worker = &eviction_worker_};
   for (size_t i = 0; i < visit_worker_inboxes_.size(); ++i) {

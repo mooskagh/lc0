@@ -127,19 +127,24 @@ Settings::Resolved Settings::Resolve(const BackendAttributes& backend) const {
     throw Exception("Lc5 MinibatchSize exceeds backend maximum batch size");
   }
   if (resolved.eval_threads == 0) {
-    resolved.eval_threads =
-        std::clamp(backend.suggested_num_search_threads, 1, 128);
+    int default_eval_threads = backend.suggested_num_search_threads;
+    if (!backend.runs_on_cpu && resolved.threads != 1) {
+      // Overlap H2D/D2H/softmax on a second evaluator thread on GPU backends
+      // even when single compute stream reports suggested_num_search_threads=1.
+      default_eval_threads = std::max(2, default_eval_threads);
+    }
+    resolved.eval_threads = std::clamp(default_eval_threads, 1, 128);
   }
   if (resolved.minibatch_size == 0) {
     resolved.minibatch_size =
         std::clamp(backend.recommended_batch_size, 1, backend_max);
   }
   if (resolved.threads == 0) {
-    const int hardware = std::max(1u, std::thread::hardware_concurrency());
-    resolved.threads =
-        backend.runs_on_cpu
-            ? std::max(1, backend.suggested_num_search_threads)
-            : std::min(hardware, std::max(2, 4 * resolved.eval_threads));
+    // One async gatherer thread saturates GPU evaluators without root-shard
+    // lock contention.
+    resolved.threads = backend.runs_on_cpu
+                           ? std::max(1, backend.suggested_num_search_threads)
+                           : 1;
   }
   if (resolved.max_active_visits == 0) {
     // Visits in flight dilute small searches, so keep only enough to fill

@@ -46,6 +46,7 @@ TEST(Lc5SettingsTest, DefaultsResolveAgainstBackend) {
                           .recommended_batch_size = 64,
                           .maximum_batch_size = 128};
   auto resolved = settings.Resolve(attrs);
+  EXPECT_EQ(resolved.threads, 1);
   EXPECT_EQ(resolved.eval_threads, 2);
   EXPECT_EQ(resolved.minibatch_size, 64);
   EXPECT_GE(resolved.max_active_visits, 256);
@@ -54,6 +55,15 @@ TEST(Lc5SettingsTest, DefaultsResolveAgainstBackend) {
   EXPECT_FLOAT_EQ(resolved.eviction_min_recall, 0.9999f);
   EXPECT_EQ(resolved.node_store, NodeStoreKind::kNone);
   EXPECT_EQ(settings.history_key_length(), 0);
+
+  // Single-stream GPU backend still overlaps 2 evaluator threads by default
+  // and under Threads=2, while explicit Threads=1 stays single-evaluator.
+  attrs.suggested_num_search_threads = 1;
+  EXPECT_EQ(settings.Resolve(attrs).eval_threads, 2);
+  parser.SetUciOption("Threads", "2");
+  EXPECT_EQ(Settings(parser.GetOptionsDict()).Resolve(attrs).eval_threads, 2);
+  parser.SetUciOption("Threads", "1");
+  EXPECT_EQ(Settings(parser.GetOptionsDict()).Resolve(attrs).eval_threads, 1);
 }
 
 TEST(Lc5SettingsTest, ParsesEvictionAndNodeStoreSettings) {
