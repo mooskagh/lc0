@@ -127,8 +127,11 @@ class PolicyAlgorithm final : public SearchAlgorithm {
                    Backend* backend, PositionHistory& scratch_history,
                    absl::flat_hash_set<NodeKey>& in_flight_keys,
                    GatheredBatch& batch_out, Metrics& metrics) override;
-  void BackupPath(absl::Span<const PathStep> path, const VisitValue& value,
-                  Metrics& metrics, TerminalKind terminal) override;
+  void BackupPath(
+      absl::Span<const PathStep> path, const VisitValue& value,
+      Metrics& metrics, TerminalKind terminal,
+      std::optional<size_t> first_two_fold_step_index = std::nullopt,
+      int two_fold_cycle_plies = 0) override;
   void CancelPath(absl::Span<const PathStep> path) override;
   void FillThinkingInfo(const VisitOrigin& root,
                         ThinkingInfo& info) const override;
@@ -178,12 +181,13 @@ class PolicyAlgorithm final : public SearchAlgorithm {
                      typename GameGraph<P>::EvictScanResult scan,
                      Metrics* metrics);
   void Backup(const Visit& visit, const VisitValue& value, bool exact,
-              bool update_leaf, Metrics& metrics);
+              bool update_leaf, bool is_repetition, Metrics& metrics);
   void BackupPath(const Visit& visit, typename P::BackupValue backup,
                   size_t leaf_steps, Metrics& metrics);
   void BackupIndexedPath(absl::Span<const PathStep> path,
                          typename P::BackupValue backup, size_t leaf_steps,
-                         Metrics& metrics);
+                         std::optional<size_t> first_two_fold_step_index,
+                         int two_fold_cycle_plies, Metrics& metrics);
   void AddCollisionPath(absl::Span<const PathStep> ancestor_path,
                         int multivisit);
   void CancelCollisionPath(absl::Span<const PathStep> ancestor_path,
@@ -223,6 +227,11 @@ SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(
       visit.tip_node_key = parent.key;
       visit.path.pop_back();
       visit.tip_node_history.Pop();
+      if (visit.first_two_fold_step_index &&
+          *visit.first_two_fold_step_index > visit.path.size()) {
+        visit.first_two_fold_step_index.reset();
+        visit.two_fold_cycle_plies = 0;
+      }
       step_edge(reselected);
     }
   }
@@ -235,18 +244,23 @@ SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(
   };
   std::optional<typename P::EdgeStats> incoming_edge_stats;
   for (;;) {
-    // Score an in-search two-fold repetition as a draw without touching its
-    // graph node, since repetition depends on the search path rather than the
-    // node.
+    // Record the first in-search two-fold repetition and continue descending to
+    // a real leaf so the subtree below it still deepens; BackupPath substitutes
+    // a path-local draw when stepping past this node.
     const Position& pos = visit.tip_node_history.Last();
     const int search_plies = static_cast<int>(visit.path.size());
-    if (pos.GetRepetitions() == 1 && search_plies >= 4 &&
+    if (!visit.first_two_fold_step_index && pos.GetRepetitions() == 1 &&
+        search_plies >= 4 &&
         search_plies >= pos.GetPliesSincePrevRepetition()) {
-      metrics.terminal_visits.fetch_add(1);
-      metrics.two_fold_visits.fetch_add(1);
-      Backup(visit, TerminalValue(TerminalKind::kRepetition), /*exact=*/false,
-             /*update_leaf=*/false, metrics);
-      return RunResult::kCompleted;
+      visit.first_two_fold_step_index = visit.path.size();
+      visit.two_fold_cycle_plies = pos.GetPliesSincePrevRepetition();
+    }
+    // Suppress divergence short-circuit at the first two-fold node: BackupPath
+    // substitutes a draw into its incoming edge regardless of the child's own
+    // stats, so short-circuiting here would spin without descending.
+    if (visit.first_two_fold_step_index &&
+        visit.path.size() == *visit.first_two_fold_step_index) {
+      incoming_edge_stats.reset();
     }
     ++selection_steps;
     // Keep selecting at the origin even when proven so its PV still deepens.
@@ -259,13 +273,16 @@ SearchAlgorithm::RunResult PolicyAlgorithm<P>::RunVisit(
         return RunResult::kNeedsMaterialization;
       case SelectResult::kNodeTerminal:
         metrics.terminal_visits.fetch_add(1);
-        Backup(visit, TerminalValue(selection.terminal),
-               IsExact(selection.terminal), /*update_leaf=*/true, metrics);
+        Backup(
+            visit, TerminalValue(selection.terminal),
+            IsExact(selection.terminal), /*update_leaf=*/true,
+            /*is_repetition=*/selection.terminal == TerminalKind::kRepetition,
+            metrics);
         return RunResult::kCompleted;
       case SelectResult::kNodeProven:
         metrics.proven_visits.fetch_add(1);
         Backup(visit, selection.value, /*exact=*/true, /*update_leaf=*/true,
-               metrics);
+               /*is_repetition=*/false, metrics);
         return RunResult::kCompleted;
       case SelectResult::kNodeDiverged:
         assert(!visit.path.empty());
@@ -286,7 +303,8 @@ void PolicyAlgorithm<P>::BackupVisit(const Visit& visit,
   if (terminal != TerminalKind::kNonTerminal) {
     metrics.terminal_visits.fetch_add(1);
   }
-  Backup(visit, value, IsExact(terminal), /*update_leaf=*/false, metrics);
+  Backup(visit, value, IsExact(terminal), /*update_leaf=*/false,
+         /*is_repetition=*/terminal == TerminalKind::kRepetition, metrics);
 }
 
 template <typename P>
@@ -297,14 +315,17 @@ void PolicyAlgorithm<P>::CancelVisit(const Visit& visit) {
 }
 
 template <typename P>
-void PolicyAlgorithm<P>::BackupPath(absl::Span<const PathStep> path,
-                                    const VisitValue& value, Metrics& metrics,
-                                    TerminalKind terminal) {
+void PolicyAlgorithm<P>::BackupPath(
+    absl::Span<const PathStep> path, const VisitValue& value, Metrics& metrics,
+    TerminalKind terminal, std::optional<size_t> first_two_fold_step_index,
+    int two_fold_cycle_plies) {
   if (terminal != TerminalKind::kNonTerminal) {
     metrics.terminal_visits.fetch_add(1, std::memory_order_relaxed);
   }
-  const auto leaf = P::MakeLeafBackup(value, IsExact(terminal));
-  BackupIndexedPath(path, P::MakeSkipBackup(leaf), /*leaf_steps=*/0, metrics);
+  const bool is_repetition = terminal == TerminalKind::kRepetition;
+  const auto leaf = P::MakeLeafBackup(value, IsExact(terminal), is_repetition);
+  BackupIndexedPath(path, P::MakeSkipBackup(leaf), /*leaf_steps=*/0,
+                    first_two_fold_step_index, two_fold_cycle_plies, metrics);
 }
 
 template <typename P>
@@ -423,6 +444,8 @@ void PolicyAlgorithm<P>::GatherBatch(
     bool is_stop_picking = false;
     bool is_visit_child = false;
     std::optional<typename P::EdgeStats> incoming_edge_stats{};
+    std::optional<size_t> first_two_fold_step_index{};
+    int two_fold_cycle_plies = 0;
   };
   std::vector<DfsFrame> dfs_stack;
   dfs_stack.reserve(128);
@@ -444,8 +467,10 @@ void PolicyAlgorithm<P>::GatherBatch(
 
   // Helper: materialize a missing leaf (either root or child) with 1 reserved
   // visit along `full_path`. Returns true if an OOO completion happened.
-  const auto materialize_missing_leaf = [&](NodeKey leaf_key,
-                                            bool is_root_leaf) -> bool {
+  const auto materialize_missing_leaf =
+      [&](NodeKey leaf_key, bool is_root_leaf,
+          std::optional<size_t> first_two_fold_step_index,
+          int two_fold_cycle_plies) -> bool {
     record_depth(full_path.size());
     if (is_stopping()) {
       if (!full_path.empty()) {
@@ -471,6 +496,8 @@ void PolicyAlgorithm<P>::GatherBatch(
       leaf.recent_positions_count =
           CopyRecentPositions(scratch_history, leaf.recent_positions);
       leaf.is_root = is_root_leaf;
+      leaf.first_two_fold_step_index = first_two_fold_step_index;
+      leaf.two_fold_cycle_plies = two_fold_cycle_plies;
       leaf.state = GatheredLeaf::State::kPending;
       in_flight_keys.insert(leaf_key);
       ++total_budget_used;
@@ -485,13 +512,16 @@ void PolicyAlgorithm<P>::GatherBatch(
         RaiseHighWater(metrics.graph_size_high_water, graph_.Size());
       }
       metrics.terminal_visits.fetch_add(1, std::memory_order_relaxed);
-      const auto leaf_backup =
-          P::MakeLeafBackup(eval.leaf, IsExact(eval.terminal));
+      const bool is_repetition = eval.terminal == TerminalKind::kRepetition;
+      const auto leaf_backup = P::MakeLeafBackup(
+          eval.leaf, IsExact(eval.terminal), is_repetition);
       const auto backup =
           is_accepted ? P::MakeSkipBackup(leaf_backup)
                       : graph_.BackupLeaf(leaf_key, leaf_backup)
                             .value_or(P::MakeStaleBackup(leaf_backup));
-      BackupIndexedPath(full_path, backup, is_accepted ? 0 : 1, metrics);
+      BackupIndexedPath(full_path, backup, is_accepted ? 0 : 1,
+                        first_two_fold_step_index, two_fold_cycle_plies,
+                        metrics);
       ++ooo_count;
       ++total_budget_used;
       return true;
@@ -505,6 +535,8 @@ void PolicyAlgorithm<P>::GatherBatch(
     leaf.recent_positions_count =
         CopyRecentPositions(scratch_history, leaf.recent_positions);
     leaf.is_root = is_root_leaf;
+    leaf.first_two_fold_step_index = first_two_fold_step_index;
+    leaf.two_fold_cycle_plies = two_fold_cycle_plies;
     leaf.eval = std::move(eval);
     leaf.eval.priors.resize(leaf.eval.moves.size());
 
@@ -535,12 +567,15 @@ void PolicyAlgorithm<P>::GatherBatch(
         metrics.graph_nodes_created.fetch_add(1, std::memory_order_relaxed);
         RaiseHighWater(metrics.graph_size_high_water, graph_.Size());
       }
-      const auto leaf_backup = P::MakeLeafBackup(cached_eval.leaf, false);
+      const auto leaf_backup =
+          P::MakeLeafBackup(cached_eval.leaf, /*exact=*/false);
       const auto backup =
           is_accepted ? P::MakeSkipBackup(leaf_backup)
                       : graph_.BackupLeaf(leaf_key, leaf_backup)
                             .value_or(P::MakeStaleBackup(leaf_backup));
-      BackupIndexedPath(full_path, backup, is_accepted ? 0 : 1, metrics);
+      BackupIndexedPath(full_path, backup, is_accepted ? 0 : 1,
+                        first_two_fold_step_index, two_fold_cycle_plies,
+                        metrics);
       ++ooo_count;
       ++total_budget_used;
       return true;
@@ -602,6 +637,26 @@ void PolicyAlgorithm<P>::GatherBatch(
           frame.has_step ? MakeNodeKey(scratch_history, history_key_length_)
                          : root.key;
 
+      std::optional<size_t> first_two_fold_step_index =
+          frame.first_two_fold_step_index;
+      int two_fold_cycle_plies = frame.two_fold_cycle_plies;
+      std::optional<typename P::EdgeStats> incoming_edge_stats =
+          frame.incoming_edge_stats;
+      if (frame.has_step) {
+        const Position& pos = scratch_history.Last();
+        const int search_plies = static_cast<int>(full_path.size());
+        if (!first_two_fold_step_index && pos.GetRepetitions() == 1 &&
+            search_plies >= 4 &&
+            search_plies >= pos.GetPliesSincePrevRepetition()) {
+          first_two_fold_step_index = full_path.size();
+          two_fold_cycle_plies = pos.GetPliesSincePrevRepetition();
+        }
+        if (first_two_fold_step_index &&
+            full_path.size() == *first_two_fold_step_index) {
+          incoming_edge_stats.reset();
+        }
+      }
+
       // Case 1: Stop-picking child emitted by parent's PickEdgesForBatch for an
       // unvisited edge (in_flight == 1 reserved on `full_path.back()`).
       if (frame.is_stop_picking) {
@@ -614,43 +669,34 @@ void PolicyAlgorithm<P>::GatherBatch(
                                 .max_visit = 0});
         }
 
-        const Position& pos = scratch_history.Last();
-        const int search_plies = static_cast<int>(full_path.size());
-        if (pos.GetRepetitions() == 1 && search_plies >= 4 &&
-            search_plies >= pos.GetPliesSincePrevRepetition()) {
-          record_depth(full_path.size());
-          metrics.terminal_visits.fetch_add(1, std::memory_order_relaxed);
-          metrics.two_fold_visits.fetch_add(1, std::memory_order_relaxed);
-          const auto leaf_backup = P::MakeLeafBackup(
-              TerminalValue(TerminalKind::kRepetition), /*exact=*/false);
-          BackupIndexedPath(full_path, P::MakeSkipBackup(leaf_backup),
-                            /*leaf_steps=*/0, metrics);
-          ++ooo_count;
-          ++total_budget_used;
-          continue;
-        }
-
         // Check if this unvisited edge transposes into an already-materialized
         // graph node.
         ++selection_steps_local;
         int child_max_limit = frame.max_limit;
         const auto selection = graph_.SelectEdgesForBatch(
             node_key, params_, /*is_stop_at_proven=*/true,
-            reuse_history_.current_epoch(), frame.incoming_edge_stats,
+            reuse_history_.current_epoch(), incoming_edge_stats,
             kUnlimitedPlayouts, /*visits_to_distribute=*/1, child_max_limit,
             picked_edges);
         switch (selection.status) {
           case BatchSelectResult<P>::kNodeMissing:
-            materialize_missing_leaf(node_key, /*is_root_leaf=*/false);
+            materialize_missing_leaf(node_key, /*is_root_leaf=*/false,
+                                     first_two_fold_step_index,
+                                     two_fold_cycle_plies);
             break;
           case BatchSelectResult<P>::kNodeTerminal: {
             record_depth(full_path.size());
             metrics.terminal_visits.fetch_add(1, std::memory_order_relaxed);
+            const bool is_repetition =
+                selection.terminal == TerminalKind::kRepetition;
             const auto leaf_backup = P::MakeLeafBackup(
-                TerminalValue(selection.terminal), IsExact(selection.terminal));
+                TerminalValue(selection.terminal), IsExact(selection.terminal),
+                is_repetition);
             const auto backup = graph_.BackupLeaf(node_key, leaf_backup)
                                     .value_or(P::MakeStaleBackup(leaf_backup));
-            BackupIndexedPath(full_path, backup, /*leaf_steps=*/1, metrics);
+            BackupIndexedPath(full_path, backup, /*leaf_steps=*/1,
+                              first_two_fold_step_index, two_fold_cycle_plies,
+                              metrics);
             ++ooo_count;
             ++total_budget_used;
             break;
@@ -658,11 +704,13 @@ void PolicyAlgorithm<P>::GatherBatch(
           case BatchSelectResult<P>::kNodeProven: {
             record_depth(full_path.size());
             metrics.proven_visits.fetch_add(1, std::memory_order_relaxed);
-            const auto leaf_backup =
-                P::MakeLeafBackup(selection.value, /*exact=*/true);
+            const auto leaf_backup = P::MakeLeafBackup(
+                selection.value, /*exact=*/true, /*is_repetition=*/false);
             const auto backup = graph_.BackupLeaf(node_key, leaf_backup)
                                     .value_or(P::MakeStaleBackup(leaf_backup));
-            BackupIndexedPath(full_path, backup, /*leaf_steps=*/1, metrics);
+            BackupIndexedPath(full_path, backup, /*leaf_steps=*/1,
+                              first_two_fold_step_index, two_fold_cycle_plies,
+                              metrics);
             ++ooo_count;
             ++total_budget_used;
             break;
@@ -670,14 +718,16 @@ void PolicyAlgorithm<P>::GatherBatch(
           case BatchSelectResult<P>::kNodeDiverged: {
             record_depth(full_path.size());
             BackupIndexedPath(full_path, selection.diverged_backup,
-                              /*leaf_steps=*/0, metrics);
+                              /*leaf_steps=*/0, first_two_fold_step_index,
+                              two_fold_cycle_plies, metrics);
             ++ooo_count;
             ++total_budget_used;
             break;
           }
           case BatchSelectResult<P>::kEdgesPicked: {
-            // Non-DAG policy transposed into an already-materialized
-            // non-terminal node: continue descending with this 1 visit.
+            // Non-DAG policy or suppressed two-fold transposed into an
+            // already-materialized non-terminal node: continue descending with
+            // this 1 visit.
             assert(picked_edges.size() == 1);
             const auto& pick = picked_edges[0];
             if (pick.is_stop_picking && !pick.is_visit_child) {
@@ -697,6 +747,8 @@ void PolicyAlgorithm<P>::GatherBatch(
                   .is_stop_picking = pick.is_stop_picking,
                   .is_visit_child = pick.is_visit_child,
                   .incoming_edge_stats = pick.incoming_edge_stats,
+                  .first_two_fold_step_index = first_two_fold_step_index,
+                  .two_fold_cycle_plies = two_fold_cycle_plies,
               });
             }
             break;
@@ -708,41 +760,21 @@ void PolicyAlgorithm<P>::GatherBatch(
       // Case 2: Non-stop frame (root, or already-visited edge where `full_path`
       // has `frame.visit_count` reserved on every step).
       const bool is_root_node = !frame.has_step;
-      if (!is_root_node) {
-        const Position& pos = scratch_history.Last();
-        const int search_plies = static_cast<int>(full_path.size());
-        if (pos.GetRepetitions() == 1 && search_plies >= 4 &&
-            search_plies >= pos.GetPliesSincePrevRepetition()) {
-          record_depth(full_path.size());
-          if (frame.visit_count > 1) {
-            collisions.push_back({.ancestor_path = full_path,
-                                  .multivisit = frame.visit_count - 1,
-                                  .max_visit = 0});
-          }
-          metrics.terminal_visits.fetch_add(1, std::memory_order_relaxed);
-          metrics.two_fold_visits.fetch_add(1, std::memory_order_relaxed);
-          const auto leaf_backup = P::MakeLeafBackup(
-              TerminalValue(TerminalKind::kRepetition), /*exact=*/false);
-          BackupIndexedPath(full_path, P::MakeSkipBackup(leaf_backup),
-                            /*leaf_steps=*/0, metrics);
-          ++ooo_count;
-          ++total_budget_used;
-          continue;
-        }
-      }
 
       ++selection_steps_local;
       int node_max_limit = frame.max_limit;
       const auto selection = graph_.SelectEdgesForBatch(
           node_key, params_, /*is_stop_at_proven=*/!is_root_node,
-          reuse_history_.current_epoch(), frame.incoming_edge_stats,
+          reuse_history_.current_epoch(), incoming_edge_stats,
           is_root_node ? root_remaining_playouts : kUnlimitedPlayouts,
           frame.visit_count, node_max_limit, picked_edges);
 
       switch (selection.status) {
         case BatchSelectResult<P>::kNodeMissing: {
           if (is_root_node) {
-            materialize_missing_leaf(node_key, /*is_root_leaf=*/true);
+            materialize_missing_leaf(node_key, /*is_root_leaf=*/true,
+                                     first_two_fold_step_index,
+                                     two_fold_cycle_plies);
             if (frame.visit_count > 1) {
               collisions.push_back({.ancestor_path = {},
                                     .multivisit = frame.visit_count - 1,
@@ -764,7 +796,9 @@ void PolicyAlgorithm<P>::GatherBatch(
                                     .multivisit = frame.visit_count - 1,
                                     .max_visit = 0});
             }
-            materialize_missing_leaf(node_key, /*is_root_leaf=*/false);
+            materialize_missing_leaf(node_key, /*is_root_leaf=*/false,
+                                     first_two_fold_step_index,
+                                     two_fold_cycle_plies);
           }
           break;
         }
@@ -776,11 +810,16 @@ void PolicyAlgorithm<P>::GatherBatch(
                                   .max_visit = 0});
           }
           metrics.terminal_visits.fetch_add(1, std::memory_order_relaxed);
+          const bool is_repetition =
+              selection.terminal == TerminalKind::kRepetition;
           const auto leaf_backup = P::MakeLeafBackup(
-              TerminalValue(selection.terminal), IsExact(selection.terminal));
+              TerminalValue(selection.terminal), IsExact(selection.terminal),
+              is_repetition);
           const auto backup = graph_.BackupLeaf(node_key, leaf_backup)
                                   .value_or(P::MakeStaleBackup(leaf_backup));
-          BackupIndexedPath(full_path, backup, /*leaf_steps=*/1, metrics);
+          BackupIndexedPath(full_path, backup, /*leaf_steps=*/1,
+                            first_two_fold_step_index, two_fold_cycle_plies,
+                            metrics);
           ++ooo_count;
           ++total_budget_used;
           break;
@@ -793,11 +832,13 @@ void PolicyAlgorithm<P>::GatherBatch(
                                   .max_visit = 0});
           }
           metrics.proven_visits.fetch_add(1, std::memory_order_relaxed);
-          const auto leaf_backup =
-              P::MakeLeafBackup(selection.value, /*exact=*/true);
+          const auto leaf_backup = P::MakeLeafBackup(
+              selection.value, /*exact=*/true, /*is_repetition=*/false);
           const auto backup = graph_.BackupLeaf(node_key, leaf_backup)
                                   .value_or(P::MakeStaleBackup(leaf_backup));
-          BackupIndexedPath(full_path, backup, /*leaf_steps=*/1, metrics);
+          BackupIndexedPath(full_path, backup, /*leaf_steps=*/1,
+                            first_two_fold_step_index, two_fold_cycle_plies,
+                            metrics);
           ++ooo_count;
           ++total_budget_used;
           break;
@@ -811,7 +852,8 @@ void PolicyAlgorithm<P>::GatherBatch(
                                   .max_visit = 0});
           }
           BackupIndexedPath(full_path, selection.diverged_backup,
-                            /*leaf_steps=*/0, metrics);
+                            /*leaf_steps=*/0, first_two_fold_step_index,
+                            two_fold_cycle_plies, metrics);
           ++ooo_count;
           ++total_budget_used;
           break;
@@ -847,6 +889,8 @@ void PolicyAlgorithm<P>::GatherBatch(
                   .is_stop_picking = pick.is_stop_picking,
                   .is_visit_child = pick.is_visit_child,
                   .incoming_edge_stats = pick.incoming_edge_stats,
+                  .first_two_fold_step_index = first_two_fold_step_index,
+                  .two_fold_cycle_plies = two_fold_cycle_plies,
               });
             }
           }
@@ -1017,8 +1061,8 @@ size_t PolicyAlgorithm<P>::FinishEvict(
 template <typename P>
 void PolicyAlgorithm<P>::Backup(const Visit& visit, const VisitValue& value,
                                 bool exact, bool update_leaf,
-                                Metrics& metrics) {
-  const auto leaf = P::MakeLeafBackup(value, exact);
+                                bool is_repetition, Metrics& metrics) {
+  const auto leaf = P::MakeLeafBackup(value, exact, is_repetition);
   const auto backup = update_leaf ? graph_.BackupLeaf(visit.tip_node_key, leaf)
                                         .value_or(P::MakeStaleBackup(leaf))
                                   : P::MakeSkipBackup(leaf);
@@ -1031,21 +1075,37 @@ void PolicyAlgorithm<P>::BackupPath(const Visit& visit,
                                     size_t leaf_steps, Metrics& metrics) {
   RaiseHighWater(metrics.max_depth, visit.path.size() + 1);
   metrics.backup_node_steps.fetch_add(visit.path.size() + leaf_steps);
-  for (auto it = visit.path.rbegin(); it != visit.path.rend(); ++it) {
-    backup = graph_.BackupThroughEdge(it->key, it->move, backup);
+  for (size_t step_index = visit.path.size(); step_index-- > 0;) {
+    if (visit.first_two_fold_step_index &&
+        step_index + 1 == *visit.first_two_fold_step_index &&
+        !(params_.sticky_endgames && backup.bounds.Proven())) {
+      metrics.two_fold_visits.fetch_add(1);
+      backup = P::MakeRepetitionBackup(
+          static_cast<float>(visit.two_fold_cycle_plies) + 1.0f);
+    }
+    const PathStep& step = visit.path[step_index];
+    backup = graph_.BackupThroughEdge(step.key, step.move, backup);
   }
 }
 
 template <typename P>
-void PolicyAlgorithm<P>::BackupIndexedPath(absl::Span<const PathStep> path,
-                                           typename P::BackupValue backup,
-                                           size_t leaf_steps,
-                                           Metrics& metrics) {
+void PolicyAlgorithm<P>::BackupIndexedPath(
+    absl::Span<const PathStep> path, typename P::BackupValue backup,
+    size_t leaf_steps, std::optional<size_t> first_two_fold_step_index,
+    int two_fold_cycle_plies, Metrics& metrics) {
   RaiseHighWater(metrics.max_depth, path.size() + 1);
   metrics.backup_node_steps.fetch_add(path.size() + leaf_steps,
                                       std::memory_order_relaxed);
-  for (auto it = path.rbegin(); it != path.rend(); ++it) {
-    backup = graph_.BackupThroughEdgeByIndex(it->key, it->edge_index, backup);
+  for (size_t step_index = path.size(); step_index-- > 0;) {
+    if (first_two_fold_step_index &&
+        step_index + 1 == *first_two_fold_step_index &&
+        !(params_.sticky_endgames && backup.bounds.Proven())) {
+      metrics.two_fold_visits.fetch_add(1, std::memory_order_relaxed);
+      backup = P::MakeRepetitionBackup(
+          static_cast<float>(two_fold_cycle_plies) + 1.0f);
+    }
+    const PathStep& step = path[step_index];
+    backup = graph_.BackupThroughEdgeByIndex(step.key, step.edge_index, backup);
   }
 }
 

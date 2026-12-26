@@ -37,6 +37,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <tuple>
 #include <utility>
@@ -120,6 +121,10 @@ struct GatheredLeaf {
   std::array<Position, kMaxRecentPositions> recent_positions{};
   uint8_t recent_positions_count = 0;
   bool is_root = false;
+  // Path depth (`path.size()`) of the first in-search two-fold repetition
+  // encountered along `path`, matching Visit's two-fold descent semantics.
+  std::optional<size_t> first_two_fold_step_index{};
+  int two_fold_cycle_plies = 0;
   NodeEval eval{};
   std::vector<uint8_t> record{};
   State state = State::kPending;

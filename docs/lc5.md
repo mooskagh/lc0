@@ -69,8 +69,11 @@ Code: `session/search_session.cc`, `session/eval_worker_pool.cc`,
      bounds (`PuctDag::GetDivergentChildBackup`): the parent edge is refreshed
      immediately out-of-order without an NN evaluation.
    - The position is an in-search **two-fold repetition** (at least 4 plies from
-     the root): backed up as a draw out-of-order without marking the graph node
-     terminal.
+     the root): descent records `first_two_fold_step_index` and **continues
+     descending** to a real leaf so the subtree below it still deepens (with
+     divergence short-circuiting suppressed at the two-fold ply); during backup,
+     real values propagate below that ply and a path-local draw is substituted
+     above it without marking the graph node terminal.
    - The node **doesn't exist yet**: if a `NodeStore` is active, queued for
      store lookup; otherwise checked for terminals, added directly to the
      batch's `BackendComputation` (using an inline 8-position slice), and either
@@ -276,7 +279,10 @@ generic `PickEdgeToVisit` fallback loop while keeping unvisited `in_flight <= 1`
   sees what the child learned through other parents too, from its next visit
   through that edge. When an incoming edge's cached stats or bounds have
   diverged from a higher-visit transposed child, `GetDivergentChildBackup`
-  refreshes the parent edge out-of-order without an NN evaluation.
+  refreshes the parent edge out-of-order without an NN evaluation. Because
+  repetition draws are path-dependent, `BackupThroughEdge` blends repetition
+  backups (`is_repetition`) as a single weight-1 incremental visit instead of
+  retroactively overwriting prior non-repeating visits on a shared edge.
 
 With a short `HistoryKeyLength` more positions share a node, which matters most
 for `puct-dag`. The key still includes the fifty-move counter, so the graph has
