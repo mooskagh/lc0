@@ -365,6 +365,15 @@ void ExpectFinalOutput(const RecordingResponder& responder,
   EXPECT_LE(final.nodes, max_nodes);
   EXPECT_NE(final.comment.find(" active="), std::string::npos);
   EXPECT_NE(final.comment.find(" ready_eval="), std::string::npos);
+  EXPECT_EQ(final.comment.find(" suspended="), std::string::npos);
+  EXPECT_EQ(final.comment.find(" reselected="), std::string::npos);
+  EXPECT_EQ(final.comment.find(" inbox="), std::string::npos);
+  EXPECT_NE(final.comment.find(" partial="), std::string::npos);
+  EXPECT_NE(final.comment.find(" ooo="), std::string::npos);
+  EXPECT_NE(final.comment.find(" terminal="), std::string::npos);
+  EXPECT_NE(final.comment.find(" created="), std::string::npos);
+  EXPECT_NE(final.comment.find(" sel_steps="), std::string::npos);
+  EXPECT_NE(final.comment.find(" bak_steps="), std::string::npos);
   EXPECT_EQ(CommentMetric(final, "rejected"), 0u);
   EXPECT_TRUE(final.comment.ends_with(" final"));
 }
@@ -798,8 +807,10 @@ TEST(Lc5SearchTest, TwoFoldDrawBacksUpToRoot) {
   const auto& leaf = leaf_sink.leaves[0];
   ASSERT_EQ(leaf.path.size(), kNodes);
   EXPECT_EQ(leaf.key, cur.key);
-  engine->BackupPath(leaf.path, draw, metrics, TerminalKind::kNonTerminal,
-                     leaf.first_two_fold_step_index, leaf.two_fold_cycle_plies);
+  LocalMetrics backup_metrics(metrics);
+  engine->BackupPath(leaf.path, draw, backup_metrics,
+                     TerminalKind::kNonTerminal, leaf.first_two_fold_step_index,
+                     leaf.two_fold_cycle_plies);
 
   for (size_t i = 0; i < kNodes; ++i) {
     SCOPED_TRACE(i);
@@ -979,7 +990,11 @@ TEST(Lc5SearchTest, ImmediateAndMixedResultsKeepJobStorageAlive) {
     EXPECT_EQ(backend.computes.load(), all ? 0u : 1u);
     const auto& final = responder.thinking.back();
     EXPECT_EQ(CommentMetric(final, "cache"), all ? 4u : 2u);
+    EXPECT_EQ(CommentMetric(final, "ooo"), all ? 4u : 2u);
     EXPECT_EQ(CommentMetric(final, "eps_evals"), all ? 0u : 2u);
+    EXPECT_EQ(CommentMetric(final, "created"), 4u);
+    EXPECT_EQ(CommentMetric(final, "bak_steps"), 4u);
+    EXPECT_GT(CommentMetric(final, "sel_steps"), 0u);
     for (const auto& origin : origins) {
       const NodeSummary stats = engine->GetNodeSummary(origin.key);
       ASSERT_TRUE(stats.materialized);
@@ -1352,7 +1367,7 @@ TEST(Lc5SearchTest, AbortDuringRespondBestMoveDoesNotMutateTimeManager) {
                                  metrics);
     }
     void BackupPath(absl::Span<const PathStep> path, const VisitValue& value,
-                    Metrics& metrics, TerminalKind terminal,
+                    LocalMetrics& metrics, TerminalKind terminal,
                     std::optional<size_t> first_two_fold_step_index,
                     int two_fold_cycle_plies) override {
       inner_->BackupPath(path, value, metrics, terminal,
@@ -1861,6 +1876,8 @@ TEST(Lc5SearchTest, WaiterLimitFlushesForcedLineAndFillsBroadBatch) {
     session.Start();
     session.Wait();
     ExpectIdleFinalOutput(responder, 33);
+    EXPECT_EQ(CommentMetric(responder.thinking.back(), "partial"), 0u);
+    EXPECT_EQ(CommentMetric(responder.thinking.back(), "created"), 32u);
     ASSERT_FALSE(backend.batch_sizes.empty());
     EXPECT_EQ(backend.batch_sizes.front(), 32u);
     ExpectNoLeakedReservations(*engine);
@@ -1886,6 +1903,7 @@ TEST(Lc5SearchTest, WaiterLimitFlushesForcedLineAndFillsBroadBatch) {
     session.Start();
     session.Wait();
     ExpectIdleFinalOutput(responder, 10);
+    EXPECT_GT(CommentMetric(responder.thinking.back(), "partial"), 0u);
     ASSERT_FALSE(backend.batch_sizes.empty());
     EXPECT_EQ(backend.batch_sizes.front(), 1u);
     ExpectNoLeakedReservations(*engine);

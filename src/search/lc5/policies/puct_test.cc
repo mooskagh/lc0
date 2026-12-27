@@ -206,7 +206,8 @@ RecordedBatch GatherOne(
 void BackupLeaf(SearchAlgorithm& engine, const RecordedLeaf& leaf,
                 const VisitValue& value, Metrics& metrics,
                 TerminalKind terminal = TerminalKind::kNonTerminal) {
-  engine.BackupPath(leaf.path, value, metrics, terminal,
+  LocalMetrics batch_metrics(metrics);
+  engine.BackupPath(leaf.path, value, batch_metrics, terminal,
                     leaf.first_two_fold_step_index, leaf.two_fold_cycle_plies);
 }
 
@@ -1607,10 +1608,13 @@ TEST(Lc5PuctTest,
                                      .moves = {escape},
                                      .priors = {1.0f}}));
   in_flight_keys.erase(leaf1.key);
-  engine->BackupPath(leaf1.path, {.q = 0.8f, .d = 0.0f, .m = 10.0f}, metrics,
-                     TerminalKind::kNonTerminal,
-                     leaf1.first_two_fold_step_index,
-                     leaf1.two_fold_cycle_plies);
+  {
+    LocalMetrics batch_metrics(metrics);
+    engine->BackupPath(leaf1.path, {.q = 0.8f, .d = 0.0f, .m = 10.0f},
+                       batch_metrics, TerminalKind::kNonTerminal,
+                       leaf1.first_two_fold_step_index,
+                       leaf1.two_fold_cycle_plies);
+  }
   EXPECT_EQ(metrics.two_fold_visits.load(), 1u);
 
   RecordingLeafSink sink2(&in_flight_keys);
@@ -1627,10 +1631,13 @@ TEST(Lc5PuctTest,
   EXPECT_EQ(stats2.out_of_order_completed_count, 0u);
 
   in_flight_keys.erase(leaf2.key);
-  engine->BackupPath(leaf2.path, {.q = -0.9f, .d = 0.0f, .m = 4.0f}, metrics,
-                     TerminalKind::kNonTerminal,
-                     leaf2.first_two_fold_step_index,
-                     leaf2.two_fold_cycle_plies);
+  {
+    LocalMetrics batch_metrics(metrics);
+    engine->BackupPath(leaf2.path, {.q = -0.9f, .d = 0.0f, .m = 4.0f},
+                       batch_metrics, TerminalKind::kNonTerminal,
+                       leaf2.first_two_fold_step_index,
+                       leaf2.two_fold_cycle_plies);
+  }
   EXPECT_EQ(metrics.two_fold_visits.load(), 2u);
   EXPECT_EQ(engine->GetNodeSummary(leaf1.key).visits, 2u);
   EXPECT_EQ(engine->GetNodeSummary(leaf1.key).best_edge_visits, 1u);

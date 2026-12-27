@@ -103,11 +103,11 @@ class PolicyAlgorithm final : public SearchAlgorithm {
 
   void BackupPath(
       absl::Span<const PathStep> path, const VisitValue& value,
-      Metrics& metrics, TerminalKind terminal,
+      LocalMetrics& metrics, TerminalKind terminal,
       std::optional<size_t> first_two_fold_step_index = std::nullopt,
       int two_fold_cycle_plies = 0) override {
     if (terminal != TerminalKind::kNonTerminal) {
-      metrics.terminal_visits.fetch_add(1, std::memory_order_relaxed);
+      ++metrics.terminal_visits_count;
     }
     const bool is_repetition = terminal == TerminalKind::kRepetition;
     const auto leaf = P::MakeLeafBackup(value, IsExact(terminal), is_repetition);
@@ -196,17 +196,16 @@ class PolicyAlgorithm final : public SearchAlgorithm {
 
   void BackupPathSteps(absl::Span<const PathStep> path,
                        typename P::BackupValue backup, size_t leaf_steps_count,
-                       TwoFoldContext two_fold, Metrics& metrics) {
-    RaiseHighWater(metrics.max_depth, path.size() + 1);
-    metrics.backup_node_steps.fetch_add(path.size() + leaf_steps_count,
-                                        std::memory_order_relaxed);
+                       TwoFoldContext two_fold, LocalMetrics& metrics) {
+    metrics.RecordDepth(path.size() + 1);
+    metrics.backup_node_steps_count += path.size() + leaf_steps_count;
     for (size_t step_index = path.size(); step_index-- > 0;) {
       if (two_fold.first_step_index &&
           step_index + 1 == *two_fold.first_step_index &&
           P::ApplyTwoFoldRepetition(
               backup, static_cast<float>(two_fold.cycle_plies) + 1.0f,
               params_)) {
-        metrics.two_fold_visits.fetch_add(1, std::memory_order_relaxed);
+        ++metrics.two_fold_visits_count;
       }
       const PathStep& step = path[step_index];
       backup =
@@ -259,9 +258,7 @@ class PolicyAlgorithm<P>::BatchGatherer {
         config_(config),
         scratch_history_(scratch_history),
         leaf_sink_(leaf_sink),
-        metrics_(metrics),
-        max_selected_depth_(static_cast<size_t>(
-            metrics.max_selected_depth.load(std::memory_order_relaxed))) {
+        local_metrics_(metrics) {
     dfs_stack_.reserve(128);
     full_path_.reserve(128);
     picked_edges_.reserve(32);
@@ -275,14 +272,11 @@ class PolicyAlgorithm<P>::BatchGatherer {
                                      static_cast<uint32_t>(col.visit_count));
     }
     scratch_history_.Trim(root_.history.GetLength());
-    const auto add_metric = [](std::atomic<uint64_t>& metric, size_t delta) {
-      if (delta > 0) metric.fetch_add(delta, std::memory_order_relaxed);
-    };
-    add_metric(metrics_.selection_node_steps, selection_steps_count_);
-    add_metric(metrics_.out_of_order_visits,
-               stats_.out_of_order_completed_count);
-    add_metric(metrics_.collision_events, stats_.collision_events_count);
-    add_metric(metrics_.collision_visits, stats_.collision_visits_count);
+    local_metrics_.out_of_order_visits_count =
+        stats_.out_of_order_completed_count;
+    local_metrics_.collision_events_count = stats_.collision_events_count;
+    local_metrics_.collision_visits_count = stats_.collision_visits_count;
+    local_metrics_.Flush();
   }
 
   BatchGatherStats Run() {
@@ -379,11 +373,7 @@ class PolicyAlgorithm<P>::BatchGatherer {
   }
 
   void RecordDepth(size_t path_length) {
-    const size_t depth = path_length + 1;
-    if (depth > max_selected_depth_) {
-      max_selected_depth_ = depth;
-      RaiseHighWater(metrics_.max_selected_depth, depth);
-    }
+    local_metrics_.RecordSelectedDepth(path_length + 1);
   }
 
   absl::Span<const PathStep> CollisionPath(const CollisionRecord& col) const {
@@ -424,7 +414,7 @@ class PolicyAlgorithm<P>::BatchGatherer {
       RecordCollision(full_path_, visit_count - 1);
     }
     algorithm_.BackupPathSteps(full_path_, backup, leaf_steps_count, two_fold,
-                               metrics_);
+                               local_metrics_);
     ++stats_.out_of_order_completed_count;
     ++budget_used_count_;
   }
@@ -461,7 +451,7 @@ class PolicyAlgorithm<P>::BatchGatherer {
       }
     }
 
-    ++selection_steps_count_;
+    ++local_metrics_.selection_node_steps_count;
     int node_max_limit = frame.max_limit;
     const auto selection = algorithm_.graph_.SelectEdgesForBatch(
         node_key, algorithm_.params_, /*is_stop_at_proven=*/!is_root,
@@ -474,7 +464,7 @@ class PolicyAlgorithm<P>::BatchGatherer {
         HandleMissingNode(node_key, is_root, frame, round_limit, two_fold);
         return;
       case BatchSelectResult<P>::kNodeTerminal: {
-        metrics_.terminal_visits.fetch_add(1, std::memory_order_relaxed);
+        ++local_metrics_.terminal_visits_count;
         const auto leaf = P::MakeLeafBackup(
             TerminalValue(selection.terminal), IsExact(selection.terminal),
             selection.terminal == TerminalKind::kRepetition);
@@ -485,7 +475,7 @@ class PolicyAlgorithm<P>::BatchGatherer {
         return;
       }
       case BatchSelectResult<P>::kNodeProven: {
-        metrics_.proven_visits.fetch_add(1, std::memory_order_relaxed);
+        ++local_metrics_.proven_visits_count;
         const auto leaf = P::MakeLeafBackup(selection.value, /*exact=*/true);
         CompleteOutOfOrder(frame.visit_count,
                            algorithm_.graph_.BackupLeaf(node_key, leaf)
@@ -552,7 +542,7 @@ class PolicyAlgorithm<P>::BatchGatherer {
             algorithm_, node_key, eval,
             MakeReachabilityFingerprint(scratch_history_.Last().GetBoard()),
             full_path_, two_fold.first_step_index, two_fold.cycle_plies,
-            metrics_)) {
+            local_metrics_)) {
       ++stats_.out_of_order_completed_count;
       ++budget_used_count_;
     } else {
@@ -608,7 +598,7 @@ class PolicyAlgorithm<P>::BatchGatherer {
   const BatchGatherConfig& config_;
   PositionHistory& scratch_history_;
   LeafSink& leaf_sink_;
-  Metrics& metrics_;
+  LocalMetrics local_metrics_;
 
   std::vector<DfsFrame> dfs_stack_;
   std::vector<PathStep> full_path_;
@@ -620,8 +610,6 @@ class PolicyAlgorithm<P>::BatchGatherer {
   size_t queued_leaves_count_ = 0;
   uint64_t budget_used_count_ = 0;
   size_t round_rejections_count_ = 0;
-  size_t selection_steps_count_ = 0;
-  size_t max_selected_depth_ = 0;
   bool is_root_queued_ = false;
   bool is_stopped_ = false;
 };

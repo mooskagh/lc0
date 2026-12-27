@@ -181,8 +181,10 @@ Reading the `info` line:
 - `score mate N`: with `StickyEndgames`, a root proven won (`N > 0`, moves to
   mate) or lost (`N < 0`). Then `bestmove` is the shortest proven win, and a
   proven losing move is played only if all moves lose (the longest one).
-- `string lc5 ...`: debug counters (`cache`, `ooo`, `col`, `proven`, `twofold`,
-  `batches`, `avg_batch`, `graph`, etc.).
+- `string lc5 ...`: debug counters (`eps_evals`, `batches`, `partial`, `cache`,
+  `ooo`, `terminal`, `proven`, `twofold`, `active`, `ready_eval`, `graph`,
+  `created`, `io_high`, `rejected`, `col_events`, `col_visits`, `sel_steps`,
+  `bak_steps`).
 
 ## Code map
 

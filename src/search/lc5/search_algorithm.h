@@ -168,7 +168,7 @@ class SearchAlgorithm {
   // StickyEndgames).
   virtual void BackupPath(
       absl::Span<const PathStep> path, const VisitValue& value,
-      Metrics& metrics, TerminalKind terminal,
+      LocalMetrics& metrics, TerminalKind terminal,
       std::optional<size_t> first_two_fold_step_index = std::nullopt,
       int two_fold_cycle_plies = 0) = 0;
   // Releases all edge reservations on `path` (O(1) per ply via edge_index)
@@ -203,14 +203,13 @@ inline bool PublishEvaluatedLeaf(
     SearchAlgorithm& algorithm, NodeKey key, const NodeEval& eval,
     uint64_t reachability_fp, absl::Span<const PathStep> path,
     std::optional<size_t> first_two_fold_step_index, int two_fold_cycle_plies,
-    Metrics& metrics) {
+    LocalMetrics& metrics) {
   if (!algorithm.InsertNode(key, eval, reachability_fp)) {
-    metrics.publications_rejected.fetch_add(1, std::memory_order_relaxed);
+    ++metrics.publications_rejected_count;
     algorithm.CancelPath(path);
     return false;
   }
-  metrics.graph_nodes_created.fetch_add(1, std::memory_order_relaxed);
-  RaiseHighWater(metrics.graph_size_high_water, algorithm.GetGraphSize());
+  ++metrics.graph_nodes_created_count;
   algorithm.BackupPath(path, eval.leaf, metrics, eval.terminal,
                        first_two_fold_step_index, two_fold_cycle_plies);
   return true;

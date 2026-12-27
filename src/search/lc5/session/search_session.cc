@@ -84,6 +84,13 @@ class SessionLeafSink final : public LeafSink {
     batch_.leaves.reserve(max_leaves_count);
   }
 
+  ~SessionLeafSink() override {
+    if (cache_hits_count_ > 0) {
+      metrics_.cache_hits.fetch_add(cache_hits_count_,
+                                    std::memory_order_relaxed);
+    }
+  }
+
   bool ShouldStopGathering() const override {
     if (is_stopping_.load(std::memory_order_relaxed)) return true;
     return active_eval_batches_count_ != nullptr && !batch_.leaves.empty() &&
@@ -99,7 +106,6 @@ class SessionLeafSink final : public LeafSink {
     if (is_stopping_.load(std::memory_order_relaxed)) {
       return LeafSubmitResult::kStopped;
     }
-    metrics_.eval_requests.fetch_add(1, std::memory_order_relaxed);
 
     assert(batch_.leaves.size() < batch_.leaves.capacity());
     auto& leaf = batch_.leaves.emplace_back();
@@ -115,7 +121,7 @@ class SessionLeafSink final : public LeafSink {
         eval.leaf = {.q = cached->q, .d = cached->d, .m = cached->m};
         eval.priors = std::move(cached->p);
         batch_.leaves.pop_back();
-        metrics_.cache_hits.fetch_add(1, std::memory_order_relaxed);
+        ++cache_hits_count_;
         return LeafSubmitResult::kCacheHit;
       }
       batch_.computation = backend_->CreateComputation();
@@ -133,7 +139,7 @@ class SessionLeafSink final : public LeafSink {
     if (add_result == BackendComputation::FETCHED_IMMEDIATELY) {
       eval = std::move(leaf.eval);
       batch_.leaves.pop_back();
-      metrics_.cache_hits.fetch_add(1, std::memory_order_relaxed);
+      ++cache_hits_count_;
       return LeafSubmitResult::kCacheHit;
     }
 
@@ -153,6 +159,7 @@ class SessionLeafSink final : public LeafSink {
   const std::atomic<bool>& is_stopping_;
   const std::atomic<size_t>* const active_eval_batches_count_;
   Metrics& metrics_;
+  uint64_t cache_hits_count_ = 0;
 };
 
 }  // namespace
@@ -467,12 +474,9 @@ void SearchSession::RunGathererLoopBlocking() {
     }
 
     ++batches_in_flight_count_;
-    const size_t new_in_flight =
-        leaves_in_flight_count_.fetch_add(batch->leaves.size(),
-                                          std::memory_order_relaxed) +
-        batch->leaves.size();
+    leaves_in_flight_count_.fetch_add(batch->leaves.size(),
+                                      std::memory_order_relaxed);
     RaiseHighWater(metrics_.io_jobs_high_water, batches_in_flight_count_);
-    RaiseHighWater(metrics_.active_visits_high_water, new_in_flight);
     eval_workers_.PushBatch(std::move(batch));
   }
 
@@ -509,17 +513,19 @@ void SearchSession::FinishCompletedBatch(std::unique_ptr<GatheredBatch> batch) {
 
   uint64_t completed_count = 0;
   bool is_root_materialized = false;
+  LocalMetrics batch_metrics(metrics_);
   for (auto& leaf : batch->leaves) {
     in_flight_keys_.erase(leaf.key);
     const uint64_t reachability_fp = MakeReachabilityFingerprint(
         leaf.recent_position_span().back().GetBoard());
     if (PublishEvaluatedLeaf(*algorithm_, leaf.key, leaf.eval, reachability_fp,
                              leaf.path, leaf.first_two_fold_step_index,
-                             leaf.two_fold_cycle_plies, metrics_)) {
+                             leaf.two_fold_cycle_plies, batch_metrics)) {
       if (leaf.is_root) is_root_materialized = true;
       ++completed_count;
     }
   }
+  batch_metrics.Flush();
 
   if (is_root_materialized) controller_signal_.Notify();
   if (completed_count > 0) {

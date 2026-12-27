@@ -49,8 +49,6 @@ void EvalWorkerPool::Join() {
 void EvalWorkerPool::PushBatch(std::unique_ptr<GatheredBatch> batch) {
   pending_or_active_eval_batches_count_.fetch_add(1, std::memory_order_relaxed);
   queued_batches_.Push(std::move(batch));
-  RaiseHighWater(context_.metrics.ready_eval_high_water,
-                 queued_batches_.Size());
 }
 
 void EvalWorkerPool::RunBlocking() {

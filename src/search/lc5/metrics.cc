@@ -34,19 +34,24 @@ namespace lczero::lc5 {
 std::string Metrics::Format(size_t graph_size, size_t active,
                             size_t ready_eval) const {
   std::ostringstream out;
-  out << "lc5 eps_evals=" << nn_evaluations.load()
-      << " batches=" << evaluation_batches.load()
-      << " cache=" << cache_hits.load()
-      << " suspended=" << visits_suspended.load()
-      << " reselected=" << visits_reselected.load()
-      << " proven=" << proven_visits.load()
-      << " twofold=" << two_fold_visits.load() << " active=" << active
-      << " ready_eval=" << ready_eval << " graph=" << graph_size
-      << " inbox=" << inbox_notifications.load()
-      << " io_high=" << io_jobs_high_water.load()
-      << " rejected=" << publications_rejected.load()
-      << " col_events=" << collision_events.load()
-      << " col_visits=" << collision_visits.load();
+  out << "lc5 eps_evals=" << nn_evaluations.load(std::memory_order_relaxed)
+      << " batches=" << evaluation_batches.load(std::memory_order_relaxed)
+      << " partial="
+      << partial_starvation_flushes.load(std::memory_order_relaxed)
+      << " cache=" << cache_hits.load(std::memory_order_relaxed)
+      << " ooo=" << out_of_order_visits.load(std::memory_order_relaxed)
+      << " terminal=" << terminal_visits.load(std::memory_order_relaxed)
+      << " proven=" << proven_visits.load(std::memory_order_relaxed)
+      << " twofold=" << two_fold_visits.load(std::memory_order_relaxed)
+      << " active=" << active << " ready_eval=" << ready_eval
+      << " graph=" << graph_size
+      << " created=" << graph_nodes_created.load(std::memory_order_relaxed)
+      << " io_high=" << io_jobs_high_water.load(std::memory_order_relaxed)
+      << " rejected=" << publications_rejected.load(std::memory_order_relaxed)
+      << " col_events=" << collision_events.load(std::memory_order_relaxed)
+      << " col_visits=" << collision_visits.load(std::memory_order_relaxed)
+      << " sel_steps=" << selection_node_steps.load(std::memory_order_relaxed)
+      << " bak_steps=" << backup_node_steps.load(std::memory_order_relaxed);
   return out.str();
 }
 

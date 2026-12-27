@@ -37,20 +37,7 @@ namespace lczero::lc5 {
 // quantity ever reached during the run (see RaiseHighWater), not a current
 // value or a sum.
 struct Metrics {
-  // Visits started, i.e. given a slot in the visit pool. Every admitted visit
-  // ends up either completed (backed up) or cancelled.
-  std::atomic<uint64_t> visits_admitted{0};
   std::atomic<uint64_t> visits_completed{0};
-  std::atomic<uint64_t> visits_cancelled{0};
-  // The longest a worker's queue of runnable visits got after admission.
-  std::atomic<uint64_t> visits_ready_high_water{0};
-  // Visits parked waiting for a node to be materialized, either as the
-  // materialization owner or as a waiter on it.
-  std::atomic<uint64_t> visits_suspended{0};
-  // Suspended visits that continued selecting below the now-materialized node.
-  std::atomic<uint64_t> visits_resumed{0};
-  // Waiters that switched edges at their node's parent.
-  std::atomic<uint64_t> visits_reselected{0};
   std::atomic<uint64_t> terminal_visits{0};
   // Visits that backed up a proven node's value (StickyEndgames).
   std::atomic<uint64_t> proven_visits{0};
@@ -58,35 +45,20 @@ struct Metrics {
   std::atomic<uint64_t> two_fold_visits{0};
   std::atomic<uint64_t> selection_node_steps{0};
   std::atomic<uint64_t> backup_node_steps{0};
-  std::atomic<uint64_t> materializations_started{0};
-  // Visits that hit a node already being materialized by another visit and
-  // waited on its materialization instead of starting one.
-  std::atomic<uint64_t> materialization_waiters{0};
-  std::atomic<uint64_t> maximum_waiters_per_materialization{0};
   std::atomic<uint64_t> graph_nodes_created{0};
-  std::atomic<uint64_t> graph_size_high_water{0};
-  std::atomic<uint64_t> eval_requests{0};
   std::atomic<uint64_t> cache_hits{0};
   std::atomic<uint64_t> nn_evaluations{0};
   std::atomic<uint64_t> evaluation_batches{0};
-  // NN batches run below the minibatch size, because no more requests were
-  // coming (starvation) or because the wait for them timed out.
+  // NN batches run below the minibatch size (e.g. idle-eval early exit,
+  // collision/OOO budget exhaustion, or search start/end).
   std::atomic<uint64_t> partial_starvation_flushes{0};
-  std::atomic<uint64_t> partial_timeout_flushes{0};
   // Longest path of a completed visit (UCI depth) and of any selection (UCI
   // seldepth).
   std::atomic<uint64_t> max_depth{0};
   std::atomic<uint64_t> max_selected_depth{0};
-  // Eval jobs queued for the evaluator, not yet taken.
-  std::atomic<uint64_t> ready_eval_high_water{0};
-  std::atomic<uint64_t> active_visits_high_water{0};
-  // Posts to a worker's inbox from another thread (wakeups or
-  // finished jobs).
-  std::atomic<uint64_t> inbox_notifications{0};
   // Eval batches in flight across all workers.
   std::atomic<uint64_t> io_jobs_high_water{0};
-  // Materialization results that were not installed because the node was no
-  // longer materializing under that materialization_id.
+  // Leaf insertions skipped because the node was already materialized.
   std::atomic<uint64_t> publications_rejected{0};
   // Bundled batch-gatherer collision and out-of-order statistics.
   std::atomic<uint64_t> collision_events{0};
@@ -107,5 +79,72 @@ bool RaiseHighWater(std::atomic<T>& target, U value) {
   }
   return false;
 }
+
+// Non-atomic per-batch accumulator flushed once per batch to `Metrics` to
+// avoid per-visit atomic RMW instructions on the hot path. Depth high-waters
+// (`max_depth`, `max_selected_depth`) are cached locally and published to the
+// target immediately only when a new record is reached so live UCI info updates
+// promptly during long batches.
+class LocalMetrics {
+ public:
+  explicit LocalMetrics(Metrics& target)
+      : target_(target),
+        max_depth_(target.max_depth.load(std::memory_order_relaxed)),
+        max_selected_depth_(
+            target.max_selected_depth.load(std::memory_order_relaxed)) {}
+  ~LocalMetrics() { Flush(); }
+
+  LocalMetrics(const LocalMetrics&) = delete;
+  LocalMetrics& operator=(const LocalMetrics&) = delete;
+
+  void RecordDepth(size_t depth) {
+    if (depth > max_depth_) {
+      max_depth_ = depth;
+      RaiseHighWater(target_.max_depth, depth);
+    }
+  }
+
+  void RecordSelectedDepth(size_t depth) {
+    if (depth > max_selected_depth_) {
+      max_selected_depth_ = depth;
+      RaiseHighWater(target_.max_selected_depth, depth);
+    }
+  }
+
+  void Flush() {
+    const auto flush = [](std::atomic<uint64_t>& dst, uint64_t& delta) {
+      if (delta > 0) {
+        dst.fetch_add(delta, std::memory_order_relaxed);
+        delta = 0;
+      }
+    };
+    flush(target_.terminal_visits, terminal_visits_count);
+    flush(target_.proven_visits, proven_visits_count);
+    flush(target_.two_fold_visits, two_fold_visits_count);
+    flush(target_.selection_node_steps, selection_node_steps_count);
+    flush(target_.backup_node_steps, backup_node_steps_count);
+    flush(target_.graph_nodes_created, graph_nodes_created_count);
+    flush(target_.publications_rejected, publications_rejected_count);
+    flush(target_.collision_events, collision_events_count);
+    flush(target_.collision_visits, collision_visits_count);
+    flush(target_.out_of_order_visits, out_of_order_visits_count);
+  }
+
+  uint64_t terminal_visits_count = 0;
+  uint64_t proven_visits_count = 0;
+  uint64_t two_fold_visits_count = 0;
+  uint64_t selection_node_steps_count = 0;
+  uint64_t backup_node_steps_count = 0;
+  uint64_t graph_nodes_created_count = 0;
+  uint64_t publications_rejected_count = 0;
+  uint64_t collision_events_count = 0;
+  uint64_t collision_visits_count = 0;
+  uint64_t out_of_order_visits_count = 0;
+
+ private:
+  Metrics& target_;
+  uint64_t max_depth_ = 0;
+  uint64_t max_selected_depth_ = 0;
+};
 
 }  // namespace lczero::lc5
