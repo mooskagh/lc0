@@ -281,9 +281,7 @@ void PolicyAlgorithm<P>::GatherBatch(
     }
     if (in_flight_keys.contains(leaf_key)) {
       collisions.push_back(
-          {.ancestor_path = full_path,
-           .multivisit = 1,
-           .max_visit = is_root_leaf ? std::numeric_limits<int>::max() : 0});
+          {.ancestor_path = full_path, .multivisit = 1, .max_visit = 0});
       return false;
     }
 
@@ -375,7 +373,7 @@ void PolicyAlgorithm<P>::GatherBatch(
 
   while (batch_out.leaves.size() < max_leaves && ooo_count < max_ooo &&
          total_budget_used < config.visit_budget_remaining &&
-         collisions_left > 0) {
+         collisions_left > 0 && !in_flight_keys.contains(root.key)) {
     if (is_stopping()) break;
 
     const size_t nn_leaves = batch_out.leaves.size();

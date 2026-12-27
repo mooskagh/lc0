@@ -1702,6 +1702,41 @@ TEST(Lc5PuctTest, GatherBatchAccountsAllCollisionsWhenRoundExhaustsBudget) {
   EXPECT_EQ(batch.collision_visits_count, 3u);
 }
 
+TEST(Lc5PuctTest,
+     GatherBatchStopsAfterQueueingUnmaterializedRootWithoutInflatingCollisions) {
+  OptionsParser parser;
+  Settings::Populate(&parser);
+  PopulatePolicyOptions(&parser);
+  parser.SetUciOption("HistoryKeyLength", "0");
+  auto engine = MakeSearchAlgorithm("puct");
+  engine->Configure(parser.GetOptionsDict(), kMlh);
+
+  PositionHistory root_history;
+  root_history.Reset(Position::FromFen(ChessBoard::kStartposFen));
+  const VisitOrigin root{.key = MakeNodeKey(root_history, 0),
+                         .history = root_history};
+
+  PositionHistory scratch = root_history;
+  absl::flat_hash_set<NodeKey> in_flight_keys;
+  GatheredBatch batch;
+  Metrics metrics;
+  const BatchGatherConfig config{
+      .target_batch_size = 8,
+      .max_out_of_order_count = 8,
+      .visit_budget_remaining = 100,
+      .remaining_playouts = 100,
+      .max_collision_visits = 80'000,
+      .max_collision_visits_scaling_end = 0,
+      .is_early_exit_on_idle_eval = false,
+  };
+
+  engine->GatherBatch(root, config, /*backend=*/nullptr, scratch,
+                      in_flight_keys, batch, metrics);
+  ASSERT_EQ(batch.leaves.size(), 1u);
+  EXPECT_TRUE(batch.leaves[0].is_root);
+  EXPECT_LT(batch.collision_visits_count, config.target_batch_size);
+}
+
 }  // namespace
 }  // namespace lczero::lc5
 
