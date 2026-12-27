@@ -47,6 +47,14 @@ const OptionId kHistoryKeyLength{
 const OptionId kMaxCollisionVisits{
     "max-collision-visits", "MaxCollisionVisits",
     "Total allowed node collision visits per gathered batch."};
+const OptionId kMaxCollisionEvents{
+    "max-collision-events", "MaxCollisionEvents",
+    "Maximum collision events allowed per gathered batch. Set to 0 to disable "
+    "the event cap."};
+const OptionId kMaxCollisionUpsizePerEvent{
+    "max-collision-upsize-per-event", "MaxCollisionUpsizePerEvent",
+    "Maximum total visits a single-path collision event may upsize to before "
+    "stopping batch gathering. Set to 0 to disable the per-event cap."};
 const OptionId kMaxCollisionVisitsScalingStart{
     "max-collision-visits-scaling-start", "MaxCollisionVisitsScalingStart",
     "Tree size where max collision visits starts scaling up from 1."};
@@ -93,7 +101,9 @@ void Settings::Populate(OptionsParser* options) {
   // Backend maximum is only known when a run starts; Resolve validates it.
   options->Add<IntOption>(kMinibatchSize, 0, 1000000) = 0;
   options->Add<IntOption>(kHistoryKeyLength, 0, 7) = 0;
-  options->Add<IntOption>(kMaxCollisionVisits, 1, 100'000'000) = 80'000;
+  options->Add<IntOption>(kMaxCollisionVisits, 1, 100'000'000) = 4'000;
+  options->Add<IntOption>(kMaxCollisionEvents, 0, 1'000'000) = 0;
+  options->Add<IntOption>(kMaxCollisionUpsizePerEvent, 0, 100'000'000) = 256;
   options->Add<IntOption>(kMaxCollisionVisitsScalingStart, 1, 100'000) = 28;
   options->Add<IntOption>(kMaxCollisionVisitsScalingEnd, 0, 100'000'000) =
       145'000;
@@ -115,6 +125,9 @@ Settings::Settings(const OptionsDict& options)
                .scaling_end = options.Get<int>(kMaxCollisionVisitsScalingEnd),
                .scaling_power =
                    options.Get<float>(kMaxCollisionVisitsScalingPower)},
+          .max_collision_events_count = options.Get<int>(kMaxCollisionEvents),
+          .max_collision_upsize_visits_count =
+              options.Get<int>(kMaxCollisionUpsizePerEvent),
           .max_out_of_order_evals_factor =
               options.Get<float>(kMaxOutOfOrderEvalsFactor)},
       history_key_length_(options.Get<int>(kHistoryKeyLength)),

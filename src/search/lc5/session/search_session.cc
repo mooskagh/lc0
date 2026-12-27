@@ -277,13 +277,13 @@ void SearchSession::RunControllerWorkerBlocking() {
     const uint64_t batches_completed_count =
         metrics_.batches_completed.load(std::memory_order_relaxed);
     const NodeSummary root = algorithm_->GetNodeSummary(root_.key);
-    const TimeManager::BudgetUpdate budget_update = time_budget_.Update(
-        {.reused_root_visits_count = root_visits_at_start_,
-         .visits_completed_count = visits_completed_count,
-         .batches_completed_count = batches_completed_count,
-         .root_edges_count = root.edges,
-         .tried_edges = root.tried_edges},
-        now);
+    const TimeManager::BudgetUpdate budget_update =
+        time_budget_.Update({.reused_root_visits_count = root_visits_at_start_,
+                             .visits_completed_count = visits_completed_count,
+                             .batches_completed_count = batches_completed_count,
+                             .root_edges_count = root.edges,
+                             .tried_edges = root.tried_edges},
+                            now);
     if (is_stop_requested_.load(std::memory_order_acquire) ||
         budget_update.is_time_up) {
       CapNodeLimit(1);
@@ -366,8 +366,7 @@ void SearchSession::RespondBestMove() {
                     pv.size() > 1 ? pv[1] : Move{});
   if (!is_aborted_.load(std::memory_order_acquire)) {
     time_budget_.Finish(
-        finish_time,
-        metrics_.visits_completed.load(std::memory_order_acquire));
+        finish_time, metrics_.visits_completed.load(std::memory_order_acquire));
     responder_->OutputThinkingInfo(&infos);
     responder_->OutputBestMove(&best);
   }
@@ -453,6 +452,9 @@ void SearchSession::RunGathererLoopBlocking() {
         .remaining_playouts = remaining_playouts,
         .max_collision_visits_count =
             settings_.collision_scaling.MaxVisitsFor(effective_nodes),
+        .max_collision_events_count = settings_.max_collision_events_count,
+        .max_collision_upsize_visits_count =
+            settings_.max_collision_upsize_visits_count,
     };
 
     const size_t max_leaves_count = static_cast<size_t>(std::min<uint64_t>(

@@ -293,12 +293,17 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
         std::min<uint64_t>(std::max<size_t>(1, config.max_out_of_order_count),
                            config.visit_budget_remaining));
     int collisions_left_count = std::max(1, config.max_collision_visits_count);
+    const bool is_event_cap_enabled = config.max_collision_events_count > 0;
+    int collision_events_left_count = config.max_collision_events_count;
+    const int max_upsize_visits_count =
+        config.max_collision_upsize_visits_count;
 
     while (state.queued_leaves_count < max_leaves_count &&
            state.stats.out_of_order_completed_count < max_out_of_order_count &&
            state.budget_used_count < config.visit_budget_remaining &&
-           collisions_left_count > 0 && !state.is_root_queued &&
-           !leaf_sink.IsInFlight(root_key_) &&
+           collisions_left_count > 0 &&
+           (!is_event_cap_enabled || collision_events_left_count > 0) &&
+           !state.is_root_queued && !leaf_sink.IsInFlight(root_key_) &&
            !leaf_sink.ShouldStopGathering()) {
       state.round_limit = static_cast<int>(std::min<uint64_t>({
           static_cast<uint64_t>(collisions_left_count),
@@ -355,23 +360,44 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
           collisions_.resize(collisions_before_count);
         }
       } else {
+        bool is_batch_collision_stopped = false;
         for (CollisionRecord& collision :
              absl::MakeSpan(collisions_).subspan(collisions_before_count)) {
-          const int extra_visits_count =
-              std::min(collision.max_visit_count, collisions_left_count) -
-              collision.visit_count;
-          if (extra_visits_count > 0) {
-            collision.visit_count += extra_visits_count;
-            algorithm_.AddPathInFlight(
-                CollisionPath(collision),
-                static_cast<uint32_t>(extra_visits_count));
+          if (collision.max_visit_count > collision.visit_count) {
+            const bool is_over_upsize_cap =
+                max_upsize_visits_count > 0 &&
+                collision.max_visit_count > max_upsize_visits_count;
+            const bool is_last_event =
+                is_event_cap_enabled && collision_events_left_count <= 1;
+            if (is_batch_collision_stopped || is_over_upsize_cap ||
+                is_last_event ||
+                collision.max_visit_count >= collisions_left_count) {
+              // Diverting off this hot path would exceed the per-event upsize
+              // cap or exhaust the batch collision budget. Stop gathering
+              // without adding extra phantom in_flight visits that would
+              // immediately be released on batch exit.
+              is_batch_collision_stopped = true;
+            } else {
+              const int extra_visits_count =
+                  collision.max_visit_count - collision.visit_count;
+              collision.visit_count += extra_visits_count;
+              algorithm_.AddPathInFlight(
+                  CollisionPath(collision),
+                  static_cast<uint32_t>(extra_visits_count));
+            }
           }
           ++state.local_metrics.collision_events_count;
           state.local_metrics.collision_visits_count +=
               static_cast<uint64_t>(collision.visit_count);
           collisions_left_count -= collision.visit_count;
+          if (is_event_cap_enabled) --collision_events_left_count;
         }
-        collisions_left_count -= static_cast<int>(state.round_rejections_count);
+        if (is_batch_collision_stopped) {
+          collisions_left_count = 0;
+        } else {
+          collisions_left_count -=
+              static_cast<int>(state.round_rejections_count);
+        }
       }
     }
     return state.stats;

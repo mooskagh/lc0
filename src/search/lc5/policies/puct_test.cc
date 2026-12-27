@@ -121,15 +121,15 @@ std::unique_ptr<SearchAlgorithm> MakeConfiguredEngine(
     std::string_view name, bool sticky_endgames = false,
     int history_key_length = 7) {
   const std::string history_len_str = std::to_string(history_key_length);
-  OptionsParser parser = MakeOptionsParser(
-      {{"CPuct", "1"},
-       {"CPuctBase", "100"},
-       {"CPuctFactor", "0"},
-       {"FpuStrategy", "absolute"},
-       {"FpuValue", "0"},
-       {"MovesLeft", "false"},
-       {"StickyEndgames", sticky_endgames ? "true" : "false"},
-       {"HistoryKeyLength", history_len_str}});
+  OptionsParser parser =
+      MakeOptionsParser({{"CPuct", "1"},
+                         {"CPuctBase", "100"},
+                         {"CPuctFactor", "0"},
+                         {"FpuStrategy", "absolute"},
+                         {"FpuValue", "0"},
+                         {"MovesLeft", "false"},
+                         {"StickyEndgames", sticky_endgames ? "true" : "false"},
+                         {"HistoryKeyLength", history_len_str}});
   auto engine = MakeSearchAlgorithm(name);
   engine->Configure(parser.GetOptionsDict(), kMlh);
   return engine;
@@ -312,11 +312,10 @@ TEST(Lc5PuctTest, MovesLeftPrefersShorterWinsAndLongerLosses) {
     // Equal priors and visits, so without moves-left the tie goes to edge A.
     // The node has M 20; edge A's child has M 30 (10 plies longer) and edge
     // B's child M 10 (10 plies shorter).
-    const Node node = MakeNode(
-        {.visits = 3, .q = node_q, .m = 20.0f},
-        {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.5f)},
-        {{.visits = 1, .q = edge_q, .m = 31.0f},
-         {.visits = 1, .q = edge_q, .m = 11.0f}});
+    const Node node = MakeNode({.visits = 3, .q = node_q, .m = 20.0f},
+                               {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.5f)},
+                               {{.visits = 1, .q = edge_q, .m = 31.0f},
+                                {.visits = 1, .q = edge_q, .m = 11.0f}});
     return PickOneEdge(node, params);
   };
   // Edge |Q| 0.9 is (0.9 - 0.8) / 0.2 = 0.5 above the threshold, so the
@@ -518,8 +517,8 @@ TEST(Lc5PuctTest, StickyGetBestMovePrefersShortWinsAndLongLosses) {
 
   node = MakeBoundedNode(2, {GameResultBounds{.lower = -1, .upper = 0},
                              GameResultBounds{.lower = 0, .upper = 1}});
-  node.tried()[0].stats.q = 0.5f;   // Clamps to 0.0.
-  node.tried()[1].stats.q = 0.1f;   // Stays 0.1.
+  node.tried()[0].stats.q = 0.5f;  // Clamps to 0.0.
+  node.tried()[1].stats.q = 0.1f;  // Stays 0.1.
   EXPECT_EQ(TestPolicy::GetBestMove(node, params), node.edges()[1].move);
   EXPECT_EQ(TestPolicy::GetBestMove(node, TestParams()), node.edges()[0].move);
 }
@@ -1295,18 +1294,18 @@ TEST(Lc5PuctTest, PuctDagBackupThroughEdgePreservesMeanWithoutDrift) {
                                      /*history_key_length=*/0);
   constexpr float kQ = 0.7f;
   constexpr float kD = 0.3f;
-  ASSERT_TRUE(engine->InsertNode(
-      top.key, {.leaf = {.q = kQ, .d = kD, .m = 22.0f},
-                .moves = {m1},
-                .priors = {1.0f}}));
-  ASSERT_TRUE(engine->InsertNode(
-      root_key, {.leaf = {.q = -kQ, .d = kD, .m = 21.0f},
-                 .moves = {m2},
-                 .priors = {1.0f}}));
-  ASSERT_TRUE(engine->InsertNode(
-      mid_key, {.leaf = {.q = kQ, .d = kD, .m = 20.0f},
-                .moves = {m3},
-                .priors = {1.0f}}));
+  ASSERT_TRUE(
+      engine->InsertNode(top.key, {.leaf = {.q = kQ, .d = kD, .m = 22.0f},
+                                   .moves = {m1},
+                                   .priors = {1.0f}}));
+  ASSERT_TRUE(
+      engine->InsertNode(root_key, {.leaf = {.q = -kQ, .d = kD, .m = 21.0f},
+                                    .moves = {m2},
+                                    .priors = {1.0f}}));
+  ASSERT_TRUE(
+      engine->InsertNode(mid_key, {.leaf = {.q = kQ, .d = kD, .m = 20.0f},
+                                   .moves = {m3},
+                                   .priors = {1.0f}}));
 
   Metrics metrics;
   auto gatherer = engine->CreateBatchGatherer(top);
@@ -1319,8 +1318,7 @@ TEST(Lc5PuctTest, PuctDagBackupThroughEdgePreservesMeanWithoutDrift) {
   // Sync top -> root and root -> mid first via DAG TT short-circuit.
   for (int i = 0; i < 2; ++i) {
     RecordingLeafSink sink;
-    const BatchGatherStats stats =
-        gatherer->GatherBatch(config, sink, metrics);
+    const BatchGatherStats stats = gatherer->GatherBatch(config, sink, metrics);
     ASSERT_TRUE(sink.leaves.empty());
     ASSERT_EQ(stats.out_of_order_completed_count, 1u);
   }
@@ -1573,6 +1571,242 @@ TEST(Lc5PuctTest, GatherBatchUpsizesAncestorCollisionsAndCancelsBeforeReturn) {
     engine->CancelPath(leaf.path);
   }
   EXPECT_EQ(engine->GetGraphSize(), 2u);
+  engine->Clear();
+}
+
+TEST(Lc5PuctTest, GatherBatchStopsWhenSingleEventExceedsUpsizeCap) {
+  const VisitOrigin root = StartOrigin();
+  const auto root_legal = root.history.Last().GetBoard().GenerateLegalMoves();
+  const Move move_a = root_legal[0];
+  const Move move_b = root_legal[1];
+
+  VisitOrigin child_a = root;
+  child_a.history.Append(move_a);
+  child_a.key = MakeNodeKey(child_a.history, 7);
+  auto child_a_legal = child_a.history.Last().GetBoard().GenerateLegalMoves();
+  absl::c_sort(child_a_legal,
+               [](Move a, Move b) { return a.raw_data() < b.raw_data(); });
+  const Move reply_0 = child_a_legal[0];
+  const Move reply_1 = child_a_legal[1];
+
+  auto engine = MakeConfiguredEngine("puct-dag");
+  Metrics setup_metrics;
+  // With CPuct=1, FPU=0, priors={0.98, 0.02}, and 40 visits on move_a at
+  // root Q=+0.1 (child Q=-0.1), diverting from move_a to move_b requires ~200
+  // ancestor virtual-loss visits (> 10, < 500).
+  ASSERT_TRUE(engine->InsertNode(
+      root.key, {.moves = {move_a, move_b}, .priors = {0.98f, 0.02f}}));
+  for (int i = 0; i < 40; ++i) {
+    const auto b = GatherOne(*engine, root, setup_metrics);
+    ASSERT_EQ(b.leaves.size(), 1u);
+    ASSERT_EQ(b.leaves[0].path[0].move, move_a);
+    BackupLeaf(*engine, b.leaves[0], {.q = -0.1f}, setup_metrics);
+  }
+  ASSERT_TRUE(engine->InsertNode(child_a.key, {.leaf = {.q = -0.1f},
+                                               .moves = {reply_0, reply_1},
+                                               .priors = {0.95f, 0.05f}}));
+
+  // Tight per-event upsize cap below the visits needed to divert from move_a
+  // to move_b: stops gathering after leaf 0 instead of dumping phantom visits.
+  {
+    absl::flat_hash_set<NodeKey> in_flight_keys;
+    RecordingLeafSink sink(&in_flight_keys);
+    const BatchGatherConfig config{
+        .target_batch_size = 2,
+        .max_out_of_order_count = 10,
+        .visit_budget_remaining = 100,
+        .remaining_playouts = 1000,
+        .max_collision_visits_count = 1000,
+        .max_collision_upsize_visits_count = 10,
+    };
+    Metrics gather_metrics;
+    engine->CreateBatchGatherer(root)->GatherBatch(config, sink,
+                                                   gather_metrics);
+    ASSERT_EQ(sink.leaves.size(), 1u);
+    EXPECT_EQ(sink.leaves[0].path.size(), 2u);
+    EXPECT_EQ(sink.leaves[0].path[0].move, move_a);
+    EXPECT_EQ(sink.leaves[0].path[1].move, reply_0);
+    // Round 1 queues reply_0 and peels 1 extra visit onto move_a; Round 2 hits
+    // the upsize cap (> 10) and stops without dumping ~200 phantom visits.
+    EXPECT_EQ(gather_metrics.collision_events.load(), 2u);
+    EXPECT_EQ(gather_metrics.collision_visits.load(), 2u);
+    for (const auto& leaf : sink.leaves) {
+      engine->CancelPath(leaf.path);
+    }
+  }
+
+  // Generous per-event upsize cap allows diverting to move_b in one step.
+  {
+    absl::flat_hash_set<NodeKey> in_flight_keys;
+    RecordingLeafSink sink(&in_flight_keys);
+    const BatchGatherConfig config{
+        .target_batch_size = 2,
+        .max_out_of_order_count = 10,
+        .visit_budget_remaining = 100,
+        .remaining_playouts = 1000,
+        .max_collision_visits_count = 1000,
+        .max_collision_upsize_visits_count = 500,
+    };
+    Metrics gather_metrics;
+    engine->CreateBatchGatherer(root)->GatherBatch(config, sink,
+                                                   gather_metrics);
+    ASSERT_EQ(sink.leaves.size(), 2u);
+    EXPECT_EQ(sink.leaves[0].path[0].move, move_a);
+    EXPECT_EQ(sink.leaves[1].path[0].move, move_b);
+    EXPECT_GT(gather_metrics.collision_events.load(), 0u);
+    EXPECT_GT(gather_metrics.collision_visits.load(), 10u);
+    for (const auto& leaf : sink.leaves) {
+      engine->CancelPath(leaf.path);
+    }
+  }
+
+  engine->Clear();
+}
+
+TEST(Lc5PuctTest, GatherBatchRespectsMaxCollisionEventsCap) {
+  const VisitOrigin root = StartOrigin();
+  const auto root_legal = root.history.Last().GetBoard().GenerateLegalMoves();
+  const Move move_a = root_legal[0];
+  const Move move_b = root_legal[1];
+  const Move move_c = root_legal[2];
+
+  const auto child_key = [&](Move move) {
+    VisitOrigin child = root;
+    child.history.Append(move);
+    return MakeNodeKey(child.history, 7);
+  };
+  const NodeKey key_a = child_key(move_a);
+  const NodeKey key_b = child_key(move_b);
+
+  auto engine = MakeConfiguredEngine("puct-dag");
+  Metrics setup_metrics;
+  ASSERT_TRUE(engine->InsertNode(root.key, {.moves = {move_a, move_b, move_c},
+                                            .priors = {0.70f, 0.20f, 0.10f}}));
+  // Visit move_a and move_b (keeping their children unmaterialized so both
+  // edges are `kDescend` and hit `IsInFlight` cleanly) while move_c stays
+  // untried with score(move_c) > Q(move_a), so finite upsizing can reach it.
+  int visits_a_count = 0;
+  int visits_b_count = 0;
+  for (int i = 0; i < 6; ++i) {
+    const auto b = GatherOne(*engine, root, setup_metrics);
+    ASSERT_EQ(b.leaves.size(), 1u);
+    const Move picked = b.leaves[0].path[0].move;
+    ASSERT_NE(picked, move_c);
+    if (picked == move_a) ++visits_a_count;
+    if (picked == move_b) ++visits_b_count;
+    BackupLeaf(*engine, b.leaves[0], {.q = -0.1f}, setup_metrics);
+  }
+  ASSERT_GT(visits_a_count, 0);
+  ASSERT_GT(visits_b_count, 0);
+
+  // Both child_a and child_b are already in flight, so round 1 collides on
+  // move_a and round 2 (after upsizing move_a) collides on move_b before
+  // selection can reach move_c.
+  const absl::flat_hash_set<NodeKey> base_in_flight{key_a, key_b};
+
+  // Event cap = 1: stops on the first collision event without upsizing.
+  {
+    absl::flat_hash_set<NodeKey> in_flight_keys = base_in_flight;
+    RecordingLeafSink sink(&in_flight_keys);
+    Metrics gather_metrics;
+    const BatchGatherConfig config{
+        .target_batch_size = 1,
+        .max_out_of_order_count = 10,
+        .visit_budget_remaining = 100,
+        .remaining_playouts = 1000,
+        .max_collision_visits_count = 1000,
+        .max_collision_events_count = 1,
+    };
+    engine->CreateBatchGatherer(root)->GatherBatch(config, sink,
+                                                   gather_metrics);
+    EXPECT_TRUE(sink.leaves.empty());
+    EXPECT_EQ(gather_metrics.collision_events.load(), 1u);
+    EXPECT_EQ(gather_metrics.collision_visits.load(), 1u);
+  }
+
+  // Event cap = 2: upsizes past move_a, then stops on move_b without reaching
+  // move_c.
+  {
+    absl::flat_hash_set<NodeKey> in_flight_keys = base_in_flight;
+    RecordingLeafSink sink(&in_flight_keys);
+    Metrics gather_metrics;
+    const BatchGatherConfig config{
+        .target_batch_size = 1,
+        .max_out_of_order_count = 10,
+        .visit_budget_remaining = 100,
+        .remaining_playouts = 1000,
+        .max_collision_visits_count = 1000,
+        .max_collision_events_count = 2,
+    };
+    engine->CreateBatchGatherer(root)->GatherBatch(config, sink,
+                                                   gather_metrics);
+    EXPECT_TRUE(sink.leaves.empty());
+    EXPECT_EQ(gather_metrics.collision_events.load(), 2u);
+  }
+
+  // Event cap = 0 (disabled): upsizes past both colliding paths and queues
+  // move_c.
+  {
+    absl::flat_hash_set<NodeKey> in_flight_keys = base_in_flight;
+    RecordingLeafSink sink(&in_flight_keys);
+    Metrics gather_metrics;
+    const BatchGatherConfig config{
+        .target_batch_size = 1,
+        .max_out_of_order_count = 10,
+        .visit_budget_remaining = 100,
+        .remaining_playouts = 1000,
+        .max_collision_visits_count = 1000,
+        .max_collision_events_count = 0,
+    };
+    engine->CreateBatchGatherer(root)->GatherBatch(config, sink,
+                                                   gather_metrics);
+    ASSERT_EQ(sink.leaves.size(), 1u);
+    EXPECT_EQ(sink.leaves[0].path[0].move, move_c);
+    for (const auto& leaf : sink.leaves) {
+      engine->CancelPath(leaf.path);
+    }
+  }
+
+  engine->Clear();
+}
+
+TEST(Lc5PuctTest, GatherBatchDoesNotInflateForcedCollisionWhenBudgetExhausted) {
+  const VisitOrigin root = StartOrigin();
+  const Move only_move = root.history.Last().GetBoard().GenerateLegalMoves()[0];
+  VisitOrigin child = root;
+  child.history.Append(only_move);
+  child.key = MakeNodeKey(child.history, 7);
+
+  auto engine = MakeConfiguredEngine("puct-dag");
+  Metrics setup_metrics;
+  ASSERT_TRUE(
+      engine->InsertNode(root.key, {.moves = {only_move}, .priors = {1.0f}}));
+  // Mark `only_move` as visited (`kDescend`) while leaving `child`
+  // unmaterialized so all `round_limit` visits descend to `child` and hit
+  // `IsInFlight` with `max_visit_count == INT_MAX`.
+  const auto init = GatherOne(*engine, root, setup_metrics);
+  ASSERT_EQ(init.leaves.size(), 1u);
+  BackupLeaf(*engine, init.leaves[0], {.q = 0.0f}, setup_metrics);
+
+  absl::flat_hash_set<NodeKey> in_flight_keys{child.key};
+  RecordingLeafSink sink(&in_flight_keys);
+  Metrics gather_metrics;
+  const BatchGatherConfig config{
+      .target_batch_size = 4,
+      .max_out_of_order_count = 10,
+      .visit_budget_remaining = 100,
+      .remaining_playouts = 1000,
+      .max_collision_visits_count = 500,
+      .max_collision_events_count = 0,
+      .max_collision_upsize_visits_count = 0,
+  };
+  engine->CreateBatchGatherer(root)->GatherBatch(config, sink, gather_metrics);
+
+  // Forced single-move path has max_visit_count == INT_MAX >= 500: stops in 1
+  // round without adding 496 useless phantom visits onto ancestors.
+  EXPECT_TRUE(sink.leaves.empty());
+  EXPECT_EQ(gather_metrics.collision_events.load(), 1u);
+  EXPECT_EQ(gather_metrics.collision_visits.load(), 4u);
   engine->Clear();
 }
 
@@ -1977,10 +2211,10 @@ TEST(Lc5PuctTest, GetNodeSummaryIgnoresProvenLostEdgeUnderStickyEndgames) {
   const Move m2 = Move::White({kFileC, kRank2}, {kFileC, kRank4});
   const Move reply = Move::White({kFileE, kRank2}, {kFileE, kRank4});
 
-  ASSERT_TRUE(engine->InsertNode(root.key,
-                                 {.leaf = {.q = 0.0f, .d = 0.5f, .m = 20.0f},
-                                  .moves = {m0, m1, m2},
-                                  .priors = {0.9f, 0.06f, 0.04f}}));
+  ASSERT_TRUE(
+      engine->InsertNode(root.key, {.leaf = {.q = 0.0f, .d = 0.5f, .m = 20.0f},
+                                    .moves = {m0, m1, m2},
+                                    .priors = {0.9f, 0.06f, 0.04f}}));
 
   // Child under m0 has one reply; give m0 4 high-Q visits and then prove reply
   // checkmates root (proving m0 lost for root with 5 total visits).
@@ -2067,10 +2301,10 @@ TEST(Lc5PuctTest, GatherBatchAccountsAllCollisionsWhenRoundExhaustsBudget) {
   const Move m1 = Move::White({kFileD, kRank2}, {kFileD, kRank4});
   const Move m2 = Move::White({kFileC, kRank2}, {kFileC, kRank4});
 
-  ASSERT_TRUE(engine->InsertNode(root.key,
-                                 {.leaf = {.q = 0.0f, .d = 0.5f, .m = 20.0f},
-                                  .moves = {m0, m1, m2},
-                                  .priors = {0.4f, 0.35f, 0.25f}}));
+  ASSERT_TRUE(
+      engine->InsertNode(root.key, {.leaf = {.q = 0.0f, .d = 0.5f, .m = 20.0f},
+                                    .moves = {m0, m1, m2},
+                                    .priors = {0.4f, 0.35f, 0.25f}}));
 
   absl::flat_hash_set<NodeKey> in_flight_keys;
   for (const Move move : {m0, m1, m2}) {
@@ -2095,8 +2329,9 @@ TEST(Lc5PuctTest, GatherBatchAccountsAllCollisionsWhenRoundExhaustsBudget) {
   EXPECT_EQ(metrics.collision_visits.load(), 3u);
 }
 
-TEST(Lc5PuctTest,
-     GatherBatchStopsAfterQueueingUnmaterializedRootWithoutInflatingCollisions) {
+TEST(
+    Lc5PuctTest,
+    GatherBatchStopsAfterQueueingUnmaterializedRootWithoutInflatingCollisions) {
   auto engine = MakeConfiguredEngine("puct", /*sticky_endgames=*/false,
                                      /*history_key_length=*/0);
 
@@ -2201,10 +2436,9 @@ TEST(Lc5PuctTest, GatherBatchInlineInsertRejectionCancelsPathWithoutSpinning) {
     LeafSubmitResult SubmitLeaf(const PendingLeaf& leaf,
                                 NodeEval& eval) override {
       // Simulate another writer inserting the node before PublishEvaluatedLeaf.
-      EXPECT_TRUE(engine_.InsertNode(
-          leaf.key, {.leaf = {.q = 0.5f},
-                     .moves = {eval.moves.front()},
-                     .priors = {1.0f}}));
+      EXPECT_TRUE(engine_.InsertNode(leaf.key, {.leaf = {.q = 0.5f},
+                                                .moves = {eval.moves.front()},
+                                                .priors = {1.0f}}));
       eval.leaf = {.q = -0.9f};
       eval.priors.assign(eval.moves.size(), 1.0f / eval.moves.size());
       return LeafSubmitResult::kCacheHit;
@@ -2246,9 +2480,9 @@ TEST(Lc5PuctTest, GatherBatchMidRoundStopReleasesRemainingStackFrames) {
                          .history = root_history};
   const Move m0 = Move::White({kFileE, kRank2}, {kFileE, kRank4});
   const Move m1 = Move::White({kFileD, kRank2}, {kFileD, kRank4});
-  ASSERT_TRUE(engine->InsertNode(root.key, {.leaf = {.q = 0.0f},
-                                            .moves = {m0, m1},
-                                            .priors = {0.5f, 0.5f}}));
+  ASSERT_TRUE(engine->InsertNode(
+      root.key,
+      {.leaf = {.q = 0.0f}, .moves = {m0, m1}, .priors = {0.5f, 0.5f}}));
 
   // Give both root moves 1 visit and materialize their children so a multivisit
   // round pushes BOTH sibling frames onto dfs_stack_.
@@ -2256,11 +2490,10 @@ TEST(Lc5PuctTest, GatherBatchMidRoundStopReleasesRemainingStackFrames) {
   for (int i = 0; i < 2; ++i) {
     const auto b = GatherOne(*engine, root, metrics);
     ASSERT_EQ(b.leaves.size(), 1u);
-    ASSERT_TRUE(engine->InsertNode(
-        b.leaves[0].key,
-        {.leaf = {.q = 0.0f},
-         .moves = {b.leaves[0].eval.moves.front()},
-         .priors = {1.0f}}));
+    ASSERT_TRUE(engine->InsertNode(b.leaves[0].key,
+                                   {.leaf = {.q = 0.0f},
+                                    .moves = {b.leaves[0].eval.moves.front()},
+                                    .priors = {1.0f}}));
     BackupLeaf(*engine, b.leaves[0], {.q = 0.0f}, metrics);
   }
 
@@ -2296,13 +2529,13 @@ TEST(Lc5PuctTest, GatherBatchMidRoundStopReleasesRemainingStackFrames) {
   // next batch with no stale DFS frames, collisions, or history state.
   RecordingLeafSink follow_up_sink;
   Metrics follow_up_metrics;
-  const BatchGatherStats follow_up_stats = gatherer->GatherBatch(
-      {.target_batch_size = 2,
-       .max_out_of_order_count = 2,
-       .visit_budget_remaining = 2,
-       .remaining_playouts = 100,
-       .max_collision_visits_count = 10},
-      follow_up_sink, follow_up_metrics);
+  const BatchGatherStats follow_up_stats =
+      gatherer->GatherBatch({.target_batch_size = 2,
+                             .max_out_of_order_count = 2,
+                             .visit_budget_remaining = 2,
+                             .remaining_playouts = 100,
+                             .max_collision_visits_count = 10},
+                            follow_up_sink, follow_up_metrics);
   EXPECT_EQ(follow_up_stats.out_of_order_completed_count, 0u);
   ASSERT_EQ(follow_up_sink.leaves.size(), 2u);
   for (const auto& leaf : follow_up_sink.leaves) {
@@ -2354,8 +2587,8 @@ TEST(Lc5PuctTest,
   const NodeKey gg_key = MakeNodeKey(gg_history, 0);
 
   Metrics metrics;
-  ASSERT_TRUE(engine->InsertNode(root.key, {.moves = {move_a, move_b},
-                                            .priors = {0.8f, 0.2f}}));
+  ASSERT_TRUE(engine->InsertNode(
+      root.key, {.moves = {move_a, move_b}, .priors = {0.8f, 0.2f}}));
   // Build root -> move_a to 25 visits so root's estimated_visits_to_change_best
   // is well above 1.
   for (int i = 0; i < 25; ++i) {
@@ -2370,9 +2603,9 @@ TEST(Lc5PuctTest,
                                                .moves = {reply_0, reply_1},
                                                .priors = {0.8f, 0.2f}}));
   // Materialize grandchild with a heavily visited g0 (high max_limit).
-  ASSERT_TRUE(engine->InsertNode(grandchild.key, {.leaf = {.q = 0.0f},
-                                                  .moves = {g0, g1},
-                                                  .priors = {0.9f, 0.1f}}));
+  ASSERT_TRUE(engine->InsertNode(
+      grandchild.key,
+      {.leaf = {.q = 0.0f}, .moves = {g0, g1}, .priors = {0.9f, 0.1f}}));
   for (int i = 0; i < 20; ++i) {
     const auto b = GatherOne(*engine, grandchild, metrics);
     ASSERT_EQ(b.leaves.size(), 1u);
@@ -2463,12 +2696,11 @@ TEST(Lc5PuctTest, GatherBatchReleasesAllReservationsWhenLeafSinkThrows) {
   // both unvisited edges are gathered cleanly with zero collisions.
   RecordingLeafSink sink;
   Metrics metrics;
-  gatherer->GatherBatch(
-      {.target_batch_size = 2,
-       .max_out_of_order_count = 2,
-       .visit_budget_remaining = 2,
-       .max_collision_visits_count = 2},
-      sink, metrics);
+  gatherer->GatherBatch({.target_batch_size = 2,
+                         .max_out_of_order_count = 2,
+                         .visit_budget_remaining = 2,
+                         .max_collision_visits_count = 2},
+                        sink, metrics);
   ASSERT_EQ(sink.leaves.size(), 2u);
   EXPECT_EQ(metrics.collision_events.load(), 0u);
   EXPECT_EQ(metrics.collision_visits.load(), 0u);
@@ -2502,13 +2734,12 @@ TEST(Lc5PuctTest, GatherBatchHandlesConcurrentRootBecomingInFlightCleanly) {
 
   RacingRootSink sink;
   Metrics metrics;
-  const BatchGatherStats stats =
-      engine->CreateBatchGatherer(root)->GatherBatch(
-          {.target_batch_size = 4,
-           .max_out_of_order_count = 4,
-           .visit_budget_remaining = 4,
-           .max_collision_visits_count = 4},
-          sink, metrics);
+  const BatchGatherStats stats = engine->CreateBatchGatherer(root)->GatherBatch(
+      {.target_batch_size = 4,
+       .max_out_of_order_count = 4,
+       .visit_budget_remaining = 4,
+       .max_collision_visits_count = 4},
+      sink, metrics);
   EXPECT_EQ(stats.out_of_order_completed_count, 0u);
   EXPECT_EQ(metrics.collision_events.load(), 0u);
   EXPECT_EQ(metrics.collision_visits.load(), 0u);

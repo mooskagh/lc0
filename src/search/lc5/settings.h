@@ -42,7 +42,7 @@ class Settings {
   // below `scaling_start`, ramping smoothly to `max_visits` at `scaling_end`
   // (`scaling_end <= 0` disables scaling).
   struct CollisionScaling {
-    int max_visits = 80'000;
+    int max_visits = 4'000;
     int scaling_start = 28;
     int scaling_end = 145'000;
     float scaling_power = 1.25f;
@@ -54,6 +54,11 @@ class Settings {
     int eval_threads;    // Concurrent evaluators.
     int minibatch_size;  // Target NN batch size.
     CollisionScaling collision_scaling;
+    // Maximum collision events per gathered batch (0 disables the event cap).
+    int max_collision_events_count = 0;
+    // Maximum total visits a single-path collision may upsize to before
+    // stopping batch gathering (0 disables the per-event upsize cap).
+    int max_collision_upsize_visits_count = 256;
     float max_out_of_order_evals_factor;
   };
 

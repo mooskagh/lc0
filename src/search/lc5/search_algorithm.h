@@ -92,6 +92,11 @@ struct BatchGatherConfig {
   // Maximum collision visits allowed for this batch (resolved by caller from
   // Settings::CollisionScaling; clamped to >= 1).
   int max_collision_visits_count = 1;
+  // Maximum collision events allowed for this batch (0 disables the event cap).
+  int max_collision_events_count = 0;
+  // Maximum total visits a single-path collision event may upsize to before
+  // stopping batch gathering (0 disables the per-event upsize cap).
+  int max_collision_upsize_visits_count = 0;
 };
 
 // Summary counter returned by BatchGatherer::GatherBatch.

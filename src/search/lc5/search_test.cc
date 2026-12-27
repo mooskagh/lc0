@@ -1386,9 +1386,9 @@ TEST(Lc5SearchTest, AbortDuringRespondBestMoveDoesNotMutateTimeManager) {
 
   TimeManager time_manager;
   TimeManager baseline_manager;
-  auto budget = time_manager.StartMove(
-      tm_config, clock_params, /*is_black_to_move=*/false, /*game_ply=*/0,
-      start_time);
+  auto budget = time_manager.StartMove(tm_config, clock_params,
+                                       /*is_black_to_move=*/false,
+                                       /*game_ply=*/0, start_time);
 
   SearchSession session(&algorithm, &backend, &responder, TestSettings(),
                         std::move(budget), root, clock_params, start_time);
@@ -1404,19 +1404,19 @@ TEST(Lc5SearchTest, AbortDuringRespondBestMoveDoesNotMutateTimeManager) {
   // Because the search aborted before committing bestmove, TimeManager must
   // not have mutated its cross-move state (first-move flag, log-pace, EMA NPS).
   const auto probe_time = start_time + std::chrono::milliseconds(100);
-  auto next_budget = time_manager.StartMove(
-      tm_config, clock_params, /*is_black_to_move=*/false, /*game_ply=*/2,
-      probe_time);
-  auto baseline_budget = baseline_manager.StartMove(
-      tm_config, clock_params, /*is_black_to_move=*/false, /*game_ply=*/2,
-      probe_time);
+  auto next_budget = time_manager.StartMove(tm_config, clock_params,
+                                            /*is_black_to_move=*/false,
+                                            /*game_ply=*/2, probe_time);
+  auto baseline_budget = baseline_manager.StartMove(tm_config, clock_params,
+                                                    /*is_black_to_move=*/false,
+                                                    /*game_ply=*/2, probe_time);
   const auto next_deadline = next_budget.Update({}, probe_time).next_deadline;
   const auto baseline_deadline =
       baseline_budget.Update({}, probe_time).next_deadline;
   ASSERT_TRUE(baseline_deadline.has_value());
   EXPECT_EQ(next_deadline, baseline_deadline);
-  EXPECT_FALSE(next_budget.ShouldStop(*baseline_deadline -
-                                      std::chrono::nanoseconds(1)));
+  EXPECT_FALSE(
+      next_budget.ShouldStop(*baseline_deadline - std::chrono::nanoseconds(1)));
   EXPECT_TRUE(next_budget.ShouldStop(*baseline_deadline));
 }
 
@@ -2019,10 +2019,9 @@ TEST(Lc5SearchTest, ReusedForcedRootStopsImmediatelyWithoutEvaluating) {
   ControlledBackend backend;
   RecordingResponder responder;
   const auto root = Origin();
-  const Move only_move =
-      root.history.Last().GetBoard().GenerateLegalMoves()[0];
-  ASSERT_TRUE(engine->InsertNode(root.key,
-                                 {.moves = {only_move}, .priors = {1.0f}}));
+  const Move only_move = root.history.Last().GetBoard().GenerateLegalMoves()[0];
+  ASSERT_TRUE(
+      engine->InsertNode(root.key, {.moves = {only_move}, .priors = {1.0f}}));
   SearchSession session(engine.get(), &backend, &responder, TestSettings(),
                         TimeManager::MoveBudget{}, root, GoParams{.nodes = 10},
                         std::chrono::steady_clock::now());
@@ -2240,6 +2239,82 @@ TEST(Lc5SearchTest, DeepPathLeavesUseFlatPathStorageCleanly) {
   EXPECT_GE(CommentMetric(responder.thinking.back(), "bak_steps"), kChainDepth);
   EXPECT_EQ(CommentMetric(responder.thinking.back(), "created"), 4u);
   ExpectNoLeakedReservations(*engine);
+}
+
+TEST(Lc5SearchTest, TightCollisionCapsCompleteForcedLinesAndMatesCleanly) {
+  // 1. Single-legal-move root chain with tight collision visit/event/upsize
+  //    caps across both single- and double-buffered evaluators.
+  for (const int eval_threads : {1, 2}) {
+    SCOPED_TRACE(eval_threads);
+    auto engine = MakeTestEngine("puct-dag");
+    ControlledBackend backend(ControlledBackend::Cache::kNone,
+                              /*blocked=*/false, /*maximum_batch_size=*/16);
+    RecordingResponder responder;
+    const auto root = Origin();
+    const Move only_move =
+        root.history.Last().GetBoard().GenerateLegalMoves()[0];
+    ASSERT_TRUE(
+        engine->InsertNode(root.key, {.moves = {only_move}, .priors = {1.0f}}));
+    auto settings = TestSettings();
+    settings.eval_threads = eval_threads;
+    settings.minibatch_size = 16;
+    settings.collision_scaling = {.max_visits = 16,
+                                  .scaling_start = 1,
+                                  .scaling_end = 0,
+                                  .scaling_power = 1.0f};
+    settings.max_collision_events_count = 2;
+    settings.max_collision_upsize_visits_count = 4;
+
+    SearchSession session(engine.get(), &backend, &responder, settings,
+                          TimeManager::MoveBudget{}, root,
+                          GoParams{.nodes = 20, .infinite = true},
+                          std::chrono::steady_clock::now());
+    session.Start();
+    session.Wait();
+
+    ExpectIdleFinalOutput(responder, 21);
+    EXPECT_EQ(responder.bestmoves[0].bestmove, only_move);
+    ExpectNoLeakedReservations(*engine);
+  }
+
+  // 2. Mate-in-1 position with StickyEndgames off and on under tight caps.
+  const auto mate_root = Origin("6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1");
+  const Move mate_move =
+      Move::White(Square(kFileD, kRank1), Square(kFileD, kRank8));
+  for (const bool sticky : {false, true}) {
+    SCOPED_TRACE(sticky);
+    auto engine = MakeTestEngine("puct-dag", sticky);
+    ControlledBackend backend(ControlledBackend::Cache::kNone,
+                              /*blocked=*/false, /*maximum_batch_size=*/16);
+    RecordingResponder responder;
+    auto settings = TestSettings();
+    settings.eval_threads = 2;
+    settings.minibatch_size = 16;
+    settings.collision_scaling = {.max_visits = 32,
+                                  .scaling_start = 1,
+                                  .scaling_end = 0,
+                                  .scaling_power = 1.0f};
+    settings.max_collision_events_count = 4;
+    settings.max_collision_upsize_visits_count = 8;
+
+    const int nodes = sticky ? 1'000'000 : 128;
+    SearchSession session(
+        engine.get(), &backend, &responder, settings, TimeManager::MoveBudget{},
+        mate_root, GoParams{.nodes = nodes}, std::chrono::steady_clock::now());
+    session.Start();
+    session.Wait();
+
+    ExpectFinalOutput(responder, nodes);
+    if (sticky) {
+      EXPECT_EQ(responder.bestmoves[0].bestmove, mate_move);
+      EXPECT_EQ(responder.thinking.back().mate, 1);
+      EXPECT_LT(responder.thinking.back().nodes, static_cast<uint64_t>(nodes));
+    } else {
+      EXPECT_EQ(responder.thinking.back().nodes, static_cast<uint64_t>(nodes));
+      ExpectLegalBestmove(responder, mate_root);
+    }
+    ExpectNoLeakedReservations(*engine);
+  }
 }
 
 }  // namespace
