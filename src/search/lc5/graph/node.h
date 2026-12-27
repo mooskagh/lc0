@@ -102,7 +102,7 @@ struct Node {
     assert(eval.moves.size() <= kMaxEdges);
     if (!eval.moves.empty()) {
       edges_count_ = static_cast<uint8_t>(eval.moves.size());
-      edges_data_ = std::make_unique<LegalEdge[]>(edges_count_);
+      edges_data_ = std::make_unique_for_overwrite<LegalEdge[]>(edges_count_);
       std::span<LegalEdge> edges(edges_data_.get(), edges_count_);
       for (size_t i = 0; i < edges.size(); ++i) {
         edges[i] = {.move = eval.moves[i], .prior = eval.priors[i]};
@@ -145,8 +145,9 @@ struct Node {
     return {tried_data_.get(), tried_count_};
   }
 
-  // Monotonically grows `tried_` to at least `min_count` (<= edges().size()),
-  // zero-initializing newly exposed slots.
+  // Monotonically grows `tried_` to at least `min_count` (<= edges().size()).
+  // Spare slots `[tried_count_, tried_capacity_)` remain value-initialized from
+  // allocation, so exposing them requires no extra fill.
   void GrowTried(size_t min_count) {
     assert(min_count <= edges_count_);
     if (min_count <= tried_count_) return;
@@ -157,13 +158,12 @@ struct Node {
                                                 : size_t{tried_capacity_} * 2));
       auto next = std::make_unique<TriedEdge<P>[]>(new_capacity);
       if (tried_count_ > 0) {
-        std::copy_n(tried_data_.get(), tried_count_, next.get());
+        std::move(tried_data_.get(), tried_data_.get() + tried_count_,
+                  next.get());
       }
       tried_data_ = std::move(next);
       tried_capacity_ = static_cast<uint8_t>(new_capacity);
     }
-    std::fill_n(tried_data_.get() + tried_count_, min_count - tried_count_,
-                TriedEdge<P>{});
     tried_count_ = static_cast<uint8_t>(min_count);
   }
 
