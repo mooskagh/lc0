@@ -480,6 +480,105 @@ TEST(Lc5PuctTest, StickyGetBestMovePrefersShortWinsAndLongLosses) {
   node = MakeBoundedNode(2, {WithPlies(kLoss, 1), WithPlies(kLoss, 3)});
   node.tried()[0].stats.visits = 10;
   EXPECT_EQ(TestPolicy::GetBestMove(node, params), node.edges()[1].move);
+
+  // Equal visits: proven draw clamps noisy positive Q to 0 so an unproven
+  // positive edge wins; partially bounded {0, 1} beats {-1, 0} after clamping.
+  node = MakeBoundedNode(2, {kDraw, GameResultBounds{}});
+  node.tried()[0].stats.q = 0.5f;
+  node.tried()[1].stats.q = 0.2f;
+  EXPECT_EQ(TestPolicy::GetBestMove(node, params), node.edges()[1].move);
+  EXPECT_EQ(TestPolicy::GetBestMove(node, TestParams()), node.edges()[0].move);
+
+  node = MakeBoundedNode(2, {GameResultBounds{.lower = -1, .upper = 0},
+                             GameResultBounds{.lower = 0, .upper = 1}});
+  node.tried()[0].stats.q = 0.5f;   // Clamps to 0.0.
+  node.tried()[1].stats.q = 0.1f;   // Stays 0.1.
+  EXPECT_EQ(TestPolicy::GetBestMove(node, params), node.edges()[1].move);
+  EXPECT_EQ(TestPolicy::GetBestMove(node, TestParams()), node.edges()[0].move);
+}
+
+TEST(Lc5PuctTest, StickyFillThinkingInfoClampsPartiallyBoundedQ) {
+  const auto expect_wdl = [](const std::optional<ThinkingInfo::WDL>& actual,
+                             float q, float d) {
+    ASSERT_TRUE(actual.has_value());
+    const ThinkingInfo::WDL expected = WdlFromValue(q, d);
+    EXPECT_EQ(actual->w, expected.w);
+    EXPECT_EQ(actual->d, expected.d);
+    EXPECT_EQ(actual->l, expected.l);
+  };
+
+  auto params = TestParams();
+  params.sticky_endgames = true;
+
+  // At least a draw {0, 1} with negative raw Q clamps Q to 0 while keeping D.
+  Node node = MakeBoundedNode(2, {kDraw, GameResultBounds{}});
+  node.stats.bounds = {.lower = 0, .upper = 1};
+  node.stats.q = -0.3f;
+  node.stats.d = 0.2f;
+  ThinkingInfo info;
+  TestPolicy::FillThinkingInfo(node, params, info);
+  EXPECT_EQ(info.mate, std::nullopt);
+  EXPECT_EQ(info.score, CentipawnsFromQ(0.0f));
+  expect_wdl(info.wdl, 0.0f, 0.2f);
+
+  // Unclamped when StickyEndgames is off.
+  TestPolicy::FillThinkingInfo(node, TestParams(), info);
+  EXPECT_EQ(info.score, CentipawnsFromQ(-0.3f));
+  expect_wdl(info.wdl, -0.3f, 0.2f);
+
+  // Positive Q inside {0, 1} is preserved.
+  node.stats.q = 0.4f;
+  TestPolicy::FillThinkingInfo(node, params, info);
+  EXPECT_EQ(info.score, CentipawnsFromQ(0.4f));
+  expect_wdl(info.wdl, 0.4f, 0.2f);
+
+  // At most a draw {-1, 0} with positive raw Q clamps Q to 0.
+  node.stats.bounds = {.lower = -1, .upper = 0};
+  node.stats.q = 0.3f;
+  TestPolicy::FillThinkingInfo(node, params, info);
+  EXPECT_EQ(info.mate, std::nullopt);
+  EXPECT_EQ(info.score, CentipawnsFromQ(0.0f));
+  expect_wdl(info.wdl, 0.0f, 0.2f);
+}
+
+TEST(Lc5PuctTest, StickySelectionSkipsProvenLostEdgesWhileNonLostExists) {
+  auto params = TestParams();
+  params.cpuct = 2.0f;
+  params.sticky_endgames = true;
+
+  // High-prior proven-lost edge A would outscore unproven edge B under raw
+  // PUCT (-1.0 + U_A > -0.95 + U_B), yet must be skipped when a non-lost edge
+  // exists (both for unlimited playouts and under root smart pruning).
+  Node node = MakeBoundedNode(2, {kLoss, GameResultBounds{}}, {0.95f, 0.05f});
+  node.stats.visits = 7;
+  node.tried()[0].stats.visits = 1;
+  node.tried()[0].stats.q = -1.0f;
+  node.tried()[1].stats.visits = 5;
+  node.tried()[1].stats.q = -0.95f;
+  EXPECT_EQ(PickOneEdge(node, params), 1u);
+  {
+    auto no_sticky = params;
+    no_sticky.sticky_endgames = false;
+    EXPECT_EQ(PickOneEdge(node, no_sticky), 0u);
+  }
+
+  // Root smart pruning: heavily visited proven-lost edge B meets
+  // min_visits_required (15) and has higher prior, yet is skipped in favor of
+  // non-lost best edge A.
+  Node root = MakeBoundedNode(
+      3, {GameResultBounds{}, kLoss, GameResultBounds{}}, {0.1f, 0.8f, 0.1f});
+  root.stats.visits = 41;
+  root.tried()[0].stats.visits = 20;
+  root.tried()[0].stats.q = -0.95f;
+  root.tried()[1].stats.visits = 18;
+  root.tried()[1].stats.q = -1.0f;
+  root.tried()[2].stats.visits = 2;
+  root.tried()[2].stats.q = -0.95f;
+  EXPECT_EQ(PickOneEdge(root, params, /*remaining_playouts=*/5), 0u);
+
+  // Fallback when all edges are proven lost: still selects an edge.
+  Node all_lost = MakeBoundedNode(2, {kLoss, kLoss}, {0.7f, 0.3f});
+  EXPECT_EQ(PickOneEdge(all_lost, params), 0u);
 }
 
 TEST(Lc5PuctTest, GetProvenNodeValueNeedsStickyEndgames) {
