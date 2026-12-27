@@ -60,6 +60,7 @@ inline constexpr uint64_t kWildcardReachabilityFp = ~uint64_t{0};
 
 // 64-bit monotone chess reachability fingerprint (zero false negatives on all
 // legal chess/Chess960 moves, sound on general/cyclic graphs):
+// clang-format off
 //   [0..5]   w_inv_prog (6b): 48 - (6*(8 - p_W) + sum(adv_W))
 //   [6..11]  b_inv_prog (6b): 48 - (6*(8 - p_B) + sum(adv_B))
 //   [12..15] w_pieces   (4b): N_W - 1
@@ -69,11 +70,11 @@ inline constexpr uint64_t kWildcardReachabilityFp = ~uint64_t{0};
 //   [28..31] w_majors   (4b): q_W + r_W + p_W
 //   [32..35] b_majors   (4b): q_B + r_B + p_B
 //   [36..39] castling   (4b): canonical W_OO, W_OOO, B_OO, B_OOO (1->0 mask)
-//   [40..47] w_r2_or_pl (8b): W pawns on rank 2, or unary
-//   [Q:2,R:2,N:2,BL:1,BD:1] [48..55] b_r7_or_pl (8b): B pawns on rank 7, or
-//   unary [Q:2,R:2,N:2,BL:1,BD:1] [56..59] h_w        (4b): Zobrist tie-breaker
-//   for (W pawns, W material) [60..63] h_b        (4b): Zobrist tie-breaker for
-//   (B pawns, B material)
+//   [40..47] w_r2_or_pl (8b): W rank-2 pawns, or unary [Q:2,R:2,N:2,BL:1,BD:1]
+//   [48..55] b_r7_or_pl (8b): B rank-7 pawns, or unary [Q:2,R:2,N:2,BL:1,BD:1]
+//   [56..59] h_w        (4b): Zobrist tie-breaker for (W pawns, W material)
+//   [60..63] h_b        (4b): Zobrist tie-breaker for (B pawns, B material)
+// clang-format on
 inline uint64_t MakeReachabilityFingerprint(const ChessBoard& board) {
   ChessBoard b = board;
   if (b.flipped()) b.Mirror();

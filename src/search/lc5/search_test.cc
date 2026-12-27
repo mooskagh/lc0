@@ -142,7 +142,7 @@ uint64_t CommentMetric(const ThinkingInfo& info, std::string_view key) {
 }
 
 // Runs session.Wait() on a helper thread so tests can verify that Wait() has
-// not yet returned while backend or store operations remain in flight.
+// not yet returned while backend operations remain in flight.
 class SessionWaiter {
  public:
   explicit SessionWaiter(SearchSession& session)
@@ -536,7 +536,7 @@ TEST(Lc5SearchTest, PonderIgnoresZeroNodeAndTimeLimits) {
   ExpectNoLeakedReservations(*engine);
 }
 
-TEST(Lc5SearchTest, ExactNodeBudgetWithMoreWorkersThanCapacity) {
+TEST(Lc5SearchTest, ExactNodeBudgetOnFreshRoot) {
   for (const int64_t nodes : {0, 1, 7}) {
     SCOPED_TRACE(nodes);
     auto engine = MakeTestEngine();
@@ -603,20 +603,20 @@ TEST(Lc5SearchTest, ReportsCentipawnsAndWdlFromRootSideToMove) {
   }
 }
 
-TEST(Lc5SearchTest, OwnerBacksUpLeafWhileWaitersResumeSelection) {
+TEST(Lc5SearchTest, FreshRootMaterializesThenFansOutToChildren) {
   auto engine = MakeTestEngine();
   ControlledBackend backend;
   RecordingResponder responder;
   auto root = Origin();
-  // With 1 worker and capacity 4, pass 1 admits all four root visits and
-  // pass 2 suspends one owner and three waiters on the root before sending the
-  // root evaluation job.
+  // Batch 1 materializes the unmaterialized root (1 leaf) immediately; batch 2
+  // fans the remaining 3 visits out across 3 distinct children.
   SearchSession session(engine.get(), &backend, &responder, TestSettings(),
                         TimeManager::MoveBudget{}, root, GoParams{.nodes = 4},
                         std::chrono::steady_clock::now());
   session.Start();
   session.Wait();
   ExpectIdleFinalOutput(responder, 4);
+  EXPECT_EQ(backend.batch_sizes, (std::vector<size_t>{1, 3}));
   const NodeSummary stats = engine->GetNodeSummary(root.key);
   ASSERT_TRUE(stats.materialized);
   EXPECT_EQ(stats.visits, 4u);
@@ -626,26 +626,31 @@ TEST(Lc5SearchTest, OwnerBacksUpLeafWhileWaitersResumeSelection) {
   ExpectNoLeakedReservations(*engine);
 }
 
-TEST(Lc5SearchTest, WaitersDrainAndCountOnce) {
-  auto engine = MakeTestEngine();
-  ControlledBackend backend;
-  RecordingResponder responder;
-  auto root = Origin();
-  constexpr int64_t kNodes = 64;
-  SearchSession session(engine.get(), &backend, &responder, TestSettings(),
-                        TimeManager::MoveBudget{}, root,
-                        GoParams{.nodes = kNodes},
-                        std::chrono::steady_clock::now());
-  session.Start();
-  session.Wait();
-  ExpectIdleFinalOutput(responder, kNodes);
-  const NodeSummary stats = engine->GetNodeSummary(root.key);
-  ASSERT_TRUE(stats.materialized);
-  EXPECT_EQ(stats.visits, static_cast<uint64_t>(kNodes));
-  ExpectNoLeakedReservations(*engine);
+TEST(Lc5SearchTest, MultiBatchSearchDrainsExactNodeBudget) {
+  for (const int eval_threads : {1, 2}) {
+    SCOPED_TRACE(eval_threads);
+    auto engine = MakeTestEngine();
+    ControlledBackend backend;
+    RecordingResponder responder;
+    auto root = Origin();
+    auto settings = TestSettings();
+    settings.eval_threads = eval_threads;
+    constexpr int64_t kNodes = 64;
+    SearchSession session(engine.get(), &backend, &responder, settings,
+                          TimeManager::MoveBudget{}, root,
+                          GoParams{.nodes = kNodes},
+                          std::chrono::steady_clock::now());
+    session.Start();
+    session.Wait();
+    ExpectIdleFinalOutput(responder, kNodes);
+    const NodeSummary stats = engine->GetNodeSummary(root.key);
+    ASSERT_TRUE(stats.materialized);
+    EXPECT_EQ(stats.visits, static_cast<uint64_t>(kNodes));
+    ExpectNoLeakedReservations(*engine);
+  }
 }
 
-TEST(Lc5SearchTest, WaiterReselectsAfterOwnerBackup) {
+TEST(Lc5SearchTest, NextBatchReselectsChildAfterBackup) {
   const auto root = Origin();
   const auto moves = root.history.Last().GetBoard().GenerateLegalMoves();
   for (const bool child_bad_for_root : {true, false}) {
@@ -849,7 +854,7 @@ TEST(Lc5SearchTest, TwoFoldDrawsFromRealCyclesDrain) {
   ExpectNoLeakedReservations(*engine);
 }
 
-TEST(Lc5SearchTest, TerminalOwnerAndWaitersNeverEvaluate) {
+TEST(Lc5SearchTest, TerminalRootNeverCallsBackend) {
   struct Case {
     const char* fen;
     TerminalKind kind;
@@ -1020,8 +1025,8 @@ TEST(Lc5SearchTest, BlockedBackendStopAndAbortDrainReservations) {
     RecordingResponder responder;
     const auto root = Origin();
     const auto moves = root.history.Last().GetBoard().GenerateLegalMoves();
-    // All four visits on the single worker reserve the same root edge and share
-    // the child materialization before the eval job is sent.
+    // A 1-move root sends 1 leaf for its child while further visits in the
+    // round collide and cancel before the batch is dispatched.
     engine->InsertNode(root.key, {.moves = {moves[0]}, .priors = {1.0f}});
     SearchSession session(engine.get(), &backend, &responder, TestSettings(),
                           TimeManager::MoveBudget{}, root,
@@ -1049,7 +1054,7 @@ TEST(Lc5SearchTest, BlockedBackendStopAndAbortDrainReservations) {
     EXPECT_EQ(responder.bestmove_count.load(), abort ? 0u : 1u);
     backend.Release();
     waiter.Join();
-    // The setup install plus the owner's late backup.
+    // The setup install plus the in-flight batch's late backup.
     const NodeSummary root_stats = engine->GetNodeSummary(root.key);
     EXPECT_EQ(root_stats.visits, 2u);
     EXPECT_EQ(root_stats.best_edge_visits, 1u);
@@ -1066,35 +1071,6 @@ TEST(Lc5SearchTest, BlockedBackendStopAndAbortDrainReservations) {
     EXPECT_EQ(engine->GetGraphSize(), 2u);
     ExpectNoLeakedReservations(*engine);
   }
-}
-
-TEST(Lc5SearchTest, RootBootstrapFlushesDependencyWithoutWaitingForTimer) {
-  auto engine = MakeTestEngine();
-  ControlledBackend backend(ControlledBackend::Cache::kNone, true);
-  RecordingResponder responder;
-  const auto root = Origin();
-  auto settings = TestSettings();
-  SearchSession session(engine.get(), &backend, &responder, settings,
-                        TimeManager::MoveBudget{}, root, GoParams{.nodes = 1},
-                        std::chrono::steady_clock::now());
-  session.Start();
-  SessionWaiter waiter(session);
-  const bool entered = backend.WaitForCompute();
-  if (entered) {
-    // Assert before stop: stop/drain must not be what unblocks collection.
-    EXPECT_FALSE(waiter.IsDone());
-    EXPECT_EQ(responder.bestmove_count.load(), 0u);
-  } else {
-    session.Abort();
-  }
-  // Unblock before fatal assertions, including the failure path.
-  backend.Release();
-  waiter.Join();
-  ASSERT_TRUE(entered) << "Root bootstrap depended on the collection timer";
-  ExpectIdleFinalOutput(responder, 1);
-  EXPECT_EQ(CommentMetric(responder.thinking.back(), "eps_evals"), 1u);
-  EXPECT_EQ(backend.batch_sizes, (std::vector<size_t>{1}));
-  ExpectNoLeakedReservations(*engine);
 }
 
 TEST(Lc5SearchTest, DoubleBufferedEvaluatorsOverlapWholeBatchesWithMixedCache) {
@@ -1184,8 +1160,8 @@ TEST(Lc5SearchTest, WholeBatchPackingFillsExactTargetAndStopsCleanly) {
     InsertUniformRootChildren(*engine, root, nodes);
     auto settings = TestSettings();
     settings.eval_threads = evaluators;
-    // Odd minibatch_size = 17 packs all 17 inputs into each whole batch with
-    // zero job-chunk fragmentation.
+    // Odd minibatch_size = 17 packs all 17 inputs into a single batch per
+    // evaluator.
     settings.minibatch_size = 17;
     settings.collision_scaling.scaling_end = 0;
     SearchSession session(
@@ -1229,8 +1205,8 @@ TEST(Lc5SearchTest, AuthorizedEvaluationsBackUpToRootAfterStop) {
                         std::chrono::steady_clock::now());
   session.Start();
   SessionWaiter waiter(session);
-  // One authorized batch of four children is computing; the other visits are
-  // queued or still running, and must cancel.
+  // One batch of four children is computing; no further batches start after
+  // stop.
   const bool computing = backend.WaitForCompute();
   session.Stop();
   const bool responding = responder.WaitForBestmove();
@@ -1241,7 +1217,7 @@ TEST(Lc5SearchTest, AuthorizedEvaluationsBackUpToRootAfterStop) {
   ASSERT_TRUE(responding);
   EXPECT_EQ(backend.computes.load(), 1u);
   EXPECT_EQ(backend.inputs.load(), 4u);
-  // Each computed materialization's owner backs up through the root after stop.
+  // All four evaluated leaves back up through the root after stop.
   const NodeSummary stats = engine->GetNodeSummary(root.key);
   ASSERT_TRUE(stats.materialized);
   EXPECT_EQ(stats.visits, 5u);
@@ -1264,8 +1240,8 @@ TEST(Lc5SearchTest, StopDuringAddInputKeepsOnlyImmediateResults) {
                         std::chrono::steady_clock::now());
   session.Start();
   SessionWaiter waiter(session);
-  // The first job has an immediate hit and an AddInput that will enqueue only
-  // after release. The second job must not even reach AddInput after stop.
+  // Input 1 is an immediate cache hit and input 2 blocks inside AddInput.
+  // After Stop() and release, the blocked batch cancels without computing.
   const bool adding = backend.input.WaitForArrival();
   session.Stop();
   const bool responding = responder.WaitForBestmove();
@@ -1740,7 +1716,7 @@ TEST(Lc5SearchTest, MultiMoveUnreachableEviction) {
   }
 }
 
-TEST(Lc5SearchTest, SingleActiveVisitWithCachedEvaluationsDoesNotHang) {
+TEST(Lc5SearchTest, AllCachedBackendCompletesWithoutCreatingComputation) {
   class AllCachedBackend final : public Backend {
    public:
     BackendAttributes GetAttributes() const override {
@@ -1857,7 +1833,7 @@ TEST(Lc5SearchTest, AbortMidGatherCancelsLeavesWithoutLeakingReservations) {
   ExpectNoLeakedReservations(*engine);
 }
 
-TEST(Lc5SearchTest, WaiterLimitFlushesForcedLineAndFillsBroadBatch) {
+TEST(Lc5SearchTest, CollisionBudgetFlushesForcedLineAndFillsBroadBatch) {
   constexpr std::string_view kWideFen =
       "kr6/pp6/3Q4/1Q2Q2Q/8/2Q2Q2/1Q4Q1/3RK3 w - - 0 1";
   // 1. Broad root at tree = 1: 0 collisions, so non-colliding leaves fill the
@@ -1883,9 +1859,9 @@ TEST(Lc5SearchTest, WaiterLimitFlushesForcedLineAndFillsBroadBatch) {
     ExpectNoLeakedReservations(*engine);
   }
 
-  // 2. Forced 1-move root at tree = 1: 1st visit opens child, 2nd visit parks
-  //    as the 1 allowed waiter -> admission pauses and flushes the 1-item batch
-  //    immediately on starvation.
+  // 2. Forced 1-move root at tree = 1: collision scaling caps collisions at 1,
+  //    so round 1 reserves the single unvisited child and round 2 hits the
+  //    collision budget, flushing a 1-item partial batch.
   {
     auto engine = MakeTestEngine();
     ControlledBackend backend(ControlledBackend::Cache::kNone, false, 32);

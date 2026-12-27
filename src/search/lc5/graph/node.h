@@ -70,9 +70,9 @@ struct TriedEdge {
 
  private:
   friend struct Node<P>;
-  // Virtual loss (real in-flight leaves plus temporary gather-time collision
-  // visits, which can reach MaxCollisionVisits). Fits in existing 4-byte
-  // padding of TriedEdge<PuctDag> (sizeof remains 24).
+  // Active reservations (in-flight leaves plus temporary gather-time collision
+  // visits). Widened to uint32_t so large multivisit collision budgets cannot
+  // overflow.
   uint32_t in_flight_ = 0;
 };
 

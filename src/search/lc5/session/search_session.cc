@@ -381,7 +381,7 @@ ThinkingInfo SearchSession::BuildThinkingInfo(bool is_final) const {
 }
 
 //////////////////////////////////////////////////////////////////////////////
-// Bundled BatchGatherer loop (double-buffered across EvalWorkerPool streams).
+// Gatherer loop (double-buffered across EvalWorkerPool streams).
 //////////////////////////////////////////////////////////////////////////////
 
 void SearchSession::RunGathererLoopBlocking() {

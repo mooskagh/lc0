@@ -51,9 +51,9 @@
 
 namespace lczero::lc5 {
 
-// One `go` command's search: runs a bundled BatchGatherer thread feeding
-// whole GatheredBatches into EvalWorkerPool, while a controller thread tracks
-// limits, time management, and UCI output.
+// One `go` command's search: runs a gatherer thread feeding whole
+// GatheredBatches into EvalWorkerPool, while a controller thread tracks limits,
+// time management, and UCI output.
 class SearchSession {
  public:
   SearchSession(SearchAlgorithm* algorithm, Backend* backend,

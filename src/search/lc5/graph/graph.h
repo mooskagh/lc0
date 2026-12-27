@@ -180,6 +180,8 @@ class GameGraph {
     }
   }
 
+  // Drops the whole graph; called while idle (no concurrent mutations or active
+  // reservations).
   void Clear();
 
   // Inserts a new node initialized from `eval` (packing and sorting edges by
@@ -202,7 +204,7 @@ class GameGraph {
       uint64_t remaining_playouts, int visits_to_distribute, int& max_limit_io,
       std::vector<BatchEdgePick<P>>& picks_out);
 
-  // O(1) indexed in-flight and backup operations for BatchGatherer paths.
+  // O(1) indexed in-flight and backup operations along a gathered path.
   void AddEdgeInFlight(NodeKey key, uint16_t edge_index, uint32_t delta);
   void ReleaseEdgeInFlight(NodeKey key, uint16_t edge_index, uint32_t delta);
   BackupValue BackupThroughEdgeByIndex(NodeKey key, uint16_t edge_index,
@@ -284,8 +286,6 @@ void GameGraph<P>::Clear() {
     assert(absl::c_all_of(shard.nodes, [](const auto& entry) {
       return entry.second.in_flight() == 0;
     }));
-    // Subtract per shard to preserve concurrent insertions into shards that
-    // have already been cleared.
     size_.fetch_sub(shard.nodes.size(), std::memory_order_relaxed);
     shard.nodes.clear();
   }
