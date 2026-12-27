@@ -37,19 +37,19 @@ namespace lczero::lc5 {
 // quantity ever reached during the run (see RaiseHighWater), not a current
 // value or a sum.
 struct Metrics {
-  std::atomic<uint64_t> visits_completed{0};
-  std::atomic<uint64_t> batches_completed{0};
-  std::atomic<uint64_t> terminal_visits{0};
+  std::atomic<uint64_t> visits_completed_count{0};
+  std::atomic<uint64_t> batches_completed_count{0};
+  std::atomic<uint64_t> terminal_visits_count{0};
   // Visits that backed up a proven node's value (StickyEndgames).
-  std::atomic<uint64_t> proven_visits{0};
+  std::atomic<uint64_t> proven_visits_count{0};
   // Visits that ended at a two-fold repetition inside the search.
-  std::atomic<uint64_t> two_fold_visits{0};
-  std::atomic<uint64_t> selection_node_steps{0};
-  std::atomic<uint64_t> backup_node_steps{0};
-  std::atomic<uint64_t> graph_nodes_created{0};
-  std::atomic<uint64_t> cache_hits{0};
-  std::atomic<uint64_t> nn_evaluations{0};
-  std::atomic<uint64_t> evaluation_batches{0};
+  std::atomic<uint64_t> two_fold_visits_count{0};
+  std::atomic<uint64_t> selection_node_steps_count{0};
+  std::atomic<uint64_t> backup_node_steps_count{0};
+  std::atomic<uint64_t> graph_nodes_created_count{0};
+  std::atomic<uint64_t> cache_hits_count{0};
+  std::atomic<uint64_t> nn_evaluations_count{0};
+  std::atomic<uint64_t> evaluation_batches_count{0};
   // NN batches run below the minibatch size (e.g. idle-eval early exit,
   // collision/OOO budget exhaustion, or search start/end).
   std::atomic<uint64_t> partial_batches_count{0};
@@ -60,11 +60,11 @@ struct Metrics {
   // Eval batches in flight across all workers.
   std::atomic<uint64_t> batches_in_flight_high_water{0};
   // Leaf insertions skipped because the node was already materialized.
-  std::atomic<uint64_t> publications_rejected{0};
+  std::atomic<uint64_t> publications_rejected_count{0};
   // Bundled batch-gatherer collision and out-of-order statistics.
-  std::atomic<uint64_t> collision_events{0};
-  std::atomic<uint64_t> collision_visits{0};
-  std::atomic<uint64_t> out_of_order_visits{0};
+  std::atomic<uint64_t> collision_events_count{0};
+  std::atomic<uint64_t> collision_visits_count{0};
+  std::atomic<uint64_t> out_of_order_visits_count{0};
 
   std::string Format(size_t graph_nodes_count, size_t active_leaves_count,
                      size_t queued_batches_count) const;
@@ -119,16 +119,16 @@ class LocalMetrics {
         delta = 0;
       }
     };
-    flush(target_.terminal_visits, terminal_visits_count);
-    flush(target_.proven_visits, proven_visits_count);
-    flush(target_.two_fold_visits, two_fold_visits_count);
-    flush(target_.selection_node_steps, selection_node_steps_count);
-    flush(target_.backup_node_steps, backup_node_steps_count);
-    flush(target_.graph_nodes_created, graph_nodes_created_count);
-    flush(target_.publications_rejected, publications_rejected_count);
-    flush(target_.collision_events, collision_events_count);
-    flush(target_.collision_visits, collision_visits_count);
-    flush(target_.out_of_order_visits, out_of_order_visits_count);
+    flush(target_.terminal_visits_count, terminal_visits_count);
+    flush(target_.proven_visits_count, proven_visits_count);
+    flush(target_.two_fold_visits_count, two_fold_visits_count);
+    flush(target_.selection_node_steps_count, selection_node_steps_count);
+    flush(target_.backup_node_steps_count, backup_node_steps_count);
+    flush(target_.graph_nodes_created_count, graph_nodes_created_count);
+    flush(target_.publications_rejected_count, publications_rejected_count);
+    flush(target_.collision_events_count, collision_events_count);
+    flush(target_.collision_visits_count, collision_visits_count);
+    flush(target_.out_of_order_visits_count, out_of_order_visits_count);
   }
 
   uint64_t terminal_visits_count = 0;

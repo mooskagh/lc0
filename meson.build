@@ -260,19 +260,22 @@ if get_option('lc5')
     fallback: ['abseil-cpp', 'absl_synchronization_dep'],
     default_options : ['warning_level=0', 'cpp_std=c++20'])
   deps += absl_synchronization_dep
-  files += [
-    'src/search/lc5/engine.cc',
-    'src/search/lc5/eviction_worker.cc',
-    'src/search/lc5/metrics.cc',
+  lc5_policy_files = [
     'src/search/lc5/policies/puct.cc',
     'src/search/lc5/policies/puct_averaging.cc',
     'src/search/lc5/policies/puct_dag.cc',
     'src/search/lc5/policies/registry.cc',
+  ]
+  lc5_files = [
+    'src/search/lc5/engine.cc',
+    'src/search/lc5/eviction_worker.cc',
+    'src/search/lc5/metrics.cc',
     'src/search/lc5/session/eval_worker_pool.cc',
     'src/search/lc5/session/search_session.cc',
     'src/search/lc5/settings.cc',
     'src/search/lc5/time_manager.cc',
-  ]
+  ] + lc5_policy_files
+  files += lc5_files
 endif
 #############################################################################
 ## Platform specific files
@@ -1274,17 +1277,7 @@ if get_option('gtest')
     test('Lc5Search',
       executable('lc5_search_test',
         'src/search/lc5/search_test.cc',
-        'src/search/lc5/session/eval_worker_pool.cc',
-        'src/search/lc5/session/search_session.cc',
-        'src/search/lc5/engine.cc',
-        'src/search/lc5/eviction_worker.cc',
-        'src/search/lc5/metrics.cc',
-        'src/search/lc5/policies/registry.cc',
-        'src/search/lc5/policies/puct.cc',
-        'src/search/lc5/policies/puct_averaging.cc',
-        'src/search/lc5/policies/puct_dag.cc',
-        'src/search/lc5/settings.cc',
-        'src/search/lc5/time_manager.cc',
+        lc5_files,
         'src/search/register.cc',
         pb_files,
         include_directories: includes, link_with: lc0_lib,
@@ -1311,10 +1304,7 @@ if get_option('gtest')
     test('Lc5Puct',
       executable('lc5_puct_test',
         'src/search/lc5/policies/puct_test.cc',
-        'src/search/lc5/policies/puct.cc',
-        'src/search/lc5/policies/puct_averaging.cc',
-        'src/search/lc5/policies/puct_dag.cc',
-        'src/search/lc5/policies/registry.cc',
+        lc5_policy_files,
         'src/search/lc5/settings.cc',
         pb_files,
         include_directories: includes, link_with: lc0_lib,

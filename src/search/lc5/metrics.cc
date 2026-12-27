@@ -35,26 +35,32 @@ std::string Metrics::Format(size_t graph_nodes_count,
                             size_t active_leaves_count,
                             size_t queued_batches_count) const {
   std::ostringstream out;
-  out << "lc5 eps_evals=" << nn_evaluations.load(std::memory_order_relaxed)
-      << " batches=" << evaluation_batches.load(std::memory_order_relaxed)
-      << " partial="
-      << partial_batches_count.load(std::memory_order_relaxed)
-      << " cache=" << cache_hits.load(std::memory_order_relaxed)
-      << " ooo=" << out_of_order_visits.load(std::memory_order_relaxed)
-      << " terminal=" << terminal_visits.load(std::memory_order_relaxed)
-      << " proven=" << proven_visits.load(std::memory_order_relaxed)
-      << " twofold=" << two_fold_visits.load(std::memory_order_relaxed)
+  out << "lc5 eps_evals="
+      << nn_evaluations_count.load(std::memory_order_relaxed)
+      << " batches=" << evaluation_batches_count.load(std::memory_order_relaxed)
+      << " completed_batches="
+      << batches_completed_count.load(std::memory_order_relaxed)
+      << " partial=" << partial_batches_count.load(std::memory_order_relaxed)
+      << " cache=" << cache_hits_count.load(std::memory_order_relaxed)
+      << " ooo=" << out_of_order_visits_count.load(std::memory_order_relaxed)
+      << " terminal=" << terminal_visits_count.load(std::memory_order_relaxed)
+      << " proven=" << proven_visits_count.load(std::memory_order_relaxed)
+      << " twofold=" << two_fold_visits_count.load(std::memory_order_relaxed)
       << " active_leaves=" << active_leaves_count
       << " queued_batches=" << queued_batches_count
-      << " graph=" << graph_nodes_count
-      << " created=" << graph_nodes_created.load(std::memory_order_relaxed)
+      << " graph=" << graph_nodes_count << " created="
+      << graph_nodes_created_count.load(std::memory_order_relaxed)
       << " batches_high="
       << batches_in_flight_high_water.load(std::memory_order_relaxed)
-      << " rejected=" << publications_rejected.load(std::memory_order_relaxed)
-      << " col_events=" << collision_events.load(std::memory_order_relaxed)
-      << " col_visits=" << collision_visits.load(std::memory_order_relaxed)
-      << " sel_steps=" << selection_node_steps.load(std::memory_order_relaxed)
-      << " bak_steps=" << backup_node_steps.load(std::memory_order_relaxed);
+      << " rejected="
+      << publications_rejected_count.load(std::memory_order_relaxed)
+      << " col_events="
+      << collision_events_count.load(std::memory_order_relaxed)
+      << " col_visits="
+      << collision_visits_count.load(std::memory_order_relaxed) << " sel_steps="
+      << selection_node_steps_count.load(std::memory_order_relaxed)
+      << " bak_steps="
+      << backup_node_steps_count.load(std::memory_order_relaxed);
   return out.str();
 }
 

@@ -371,6 +371,7 @@ void ExpectFinalOutput(const RecordingResponder& responder,
   EXPECT_LE(final.nodes, max_nodes);
   EXPECT_NE(final.comment.find(" active_leaves="), std::string::npos);
   EXPECT_NE(final.comment.find(" queued_batches="), std::string::npos);
+  EXPECT_NE(final.comment.find(" completed_batches="), std::string::npos);
   EXPECT_NE(final.comment.find(" partial="), std::string::npos);
   EXPECT_NE(final.comment.find(" ooo="), std::string::npos);
   EXPECT_NE(final.comment.find(" terminal="), std::string::npos);
@@ -1241,6 +1242,7 @@ TEST(Lc5SearchTest, AuthorizedEvaluationsBackUpToRootAfterStop) {
   const auto& final = responder.thinking.back();
   EXPECT_EQ(CommentMetric(final, "eps_evals"), 0u);
   EXPECT_EQ(CommentMetric(final, "batches"), 0u);
+  EXPECT_EQ(CommentMetric(final, "completed_batches"), 0u);
   EXPECT_EQ(CommentMetric(final, "partial"), 0u);
   ExpectNoLeakedReservations(*engine);
 }
@@ -1988,6 +1990,8 @@ TEST(Lc5SearchTest, CollisionBudgetFlushesForcedLineAndFillsBroadBatch) {
     session.Start();
     session.Wait();
     ExpectIdleFinalOutput(responder, 33);
+    EXPECT_EQ(CommentMetric(responder.thinking.back(), "completed_batches"),
+              1u);
     EXPECT_EQ(CommentMetric(responder.thinking.back(), "partial"), 0u);
     EXPECT_EQ(CommentMetric(responder.thinking.back(), "created"), 32u);
     ASSERT_FALSE(backend.batch_sizes.empty());

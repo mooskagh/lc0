@@ -93,8 +93,8 @@ class SessionLeafSink final : public LeafSink {
 
   ~SessionLeafSink() override {
     if (cache_hits_count_ > 0) {
-      metrics_.cache_hits.fetch_add(cache_hits_count_,
-                                    std::memory_order_relaxed);
+      metrics_.cache_hits_count.fetch_add(cache_hits_count_,
+                                          std::memory_order_relaxed);
     }
   }
 
@@ -241,7 +241,8 @@ void SearchSession::CapNodeLimit(uint64_t cap) {
 
 void SearchSession::Stop() {
   is_stop_requested_.store(true, std::memory_order_release);
-  if ((root_visits_at_start_ > 0 || metrics_.visits_completed.load() > 0) &&
+  if ((root_visits_at_start_ > 0 ||
+       metrics_.visits_completed_count.load() > 0) &&
       algorithm_->GetNodeSummary(root_.key).materialized) {
     RequestStop();
   } else {
@@ -273,9 +274,9 @@ void SearchSession::RunControllerWorkerBlocking() {
 
     const auto now = steady_clock::now();
     const uint64_t visits_completed_count =
-        metrics_.visits_completed.load(std::memory_order_acquire);
+        metrics_.visits_completed_count.load(std::memory_order_acquire);
     const uint64_t batches_completed_count =
-        metrics_.batches_completed.load(std::memory_order_relaxed);
+        metrics_.batches_completed_count.load(std::memory_order_relaxed);
     const NodeSummary root = algorithm_->GetNodeSummary(root_.key);
     root_edges.clear();
     root_edges.reserve(root.tried_edges.size());
@@ -370,9 +371,8 @@ void SearchSession::RespondBestMove() {
   BestMoveInfo best(pv.empty() ? kInvalidMove : pv.front(),
                     pv.size() > 1 ? pv[1] : Move{});
   if (!is_aborted_.load(std::memory_order_acquire)) {
-    time_budget_.Finish(
-        finish_time,
-        metrics_.visits_completed.load(std::memory_order_acquire));
+    time_budget_.Finish(finish_time, metrics_.visits_completed_count.load(
+                                         std::memory_order_acquire));
     responder_->OutputThinkingInfo(&infos);
     responder_->OutputBestMove(&best);
   }
@@ -382,8 +382,8 @@ ThinkingInfo SearchSession::BuildThinkingInfo(bool is_final) const {
   const int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                          steady_clock::now() - start_time_)
                          .count();
-  const uint64_t nodes = metrics_.visits_completed.load();
-  const uint64_t evals = metrics_.nn_evaluations.load();
+  const uint64_t nodes = metrics_.visits_completed_count.load();
+  const uint64_t evals = metrics_.nn_evaluations_count.load();
   ThinkingInfo info;
   info.time = ms;
   info.nodes = root_visits_at_start_ + nodes;
@@ -465,9 +465,9 @@ void SearchSession::RunGathererLoopBlocking() {
     if (!staging_batch) staging_batch = AcquireBatch();
     BatchGatherStats gather_stats;
     {
-      // Scope `leaf_sink` tightly around GatherBatch so `metrics_.cache_hits`
-      // is flushed before RecordCompletedVisits() / RequestStop() can wake the
-      // controller thread.
+      // Scope `leaf_sink` tightly around GatherBatch so
+      // `metrics_.cache_hits_count` is flushed before RecordCompletedVisits() /
+      // RequestStop() can wake the controller thread.
       SessionLeafSink leaf_sink(backend_, *staging_batch, in_flight_keys_,
                                 is_stopping_,
                                 settings_.eval_threads > 1
@@ -592,9 +592,9 @@ void SearchSession::RecordCompletedVisits(uint64_t delta_count,
   const uint64_t prev = visits_completed_local_;
   visits_completed_local_ += delta_count;
   if (is_batch_complete) {
-    metrics_.batches_completed.fetch_add(1, std::memory_order_relaxed);
+    metrics_.batches_completed_count.fetch_add(1, std::memory_order_relaxed);
   }
-  const uint64_t total = metrics_.visits_completed.fetch_add(
+  const uint64_t total = metrics_.visits_completed_count.fetch_add(
                              delta_count, std::memory_order_acq_rel) +
                          delta_count;
   if (total >= node_limit_.load(std::memory_order_acquire)) {

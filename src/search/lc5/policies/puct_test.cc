@@ -1681,8 +1681,8 @@ TEST(Lc5PuctTest, GatherBatchUpsizesAncestorCollisionsAndCancelsBeforeReturn) {
   EXPECT_EQ(sink.leaves[0].path[1].move, reply_0);
   EXPECT_EQ(sink.leaves[1].path.size(), 1u);
   EXPECT_EQ(sink.leaves[1].path[0].move, move_b);
-  EXPECT_GT(gather_metrics.collision_events.load(), 0u);
-  EXPECT_GT(gather_metrics.collision_visits.load(), 0u);
+  EXPECT_GT(gather_metrics.collision_events_count.load(), 0u);
+  EXPECT_GT(gather_metrics.collision_visits_count.load(), 0u);
 
   // Gather-time collisions were already released before GatherBatch returned,
   // so cancelling only the 2 real leaves must leave zero leaked in_flight
@@ -1788,7 +1788,7 @@ TEST(Lc5PuctTest, TwoFoldDescendsBuildsSubtreeAndDoesNotPingPong) {
   EXPECT_EQ(leaf1.two_fold.cycle_plies, 4);
 
   ASSERT_TRUE(PublishLeafValue(*engine, leaf1, {.q = -0.8f}, metrics));
-  EXPECT_EQ(metrics.two_fold_visits.load(), 1u);
+  EXPECT_EQ(metrics.two_fold_visits_count.load(), 1u);
   EXPECT_EQ(engine->GetNodeSummary(n4).visits, 2u);
   ThinkingInfo n4_info;
   engine->FillThinkingInfo(n4_origin, n4_info);
@@ -1813,7 +1813,7 @@ TEST(Lc5PuctTest, TwoFoldDescendsBuildsSubtreeAndDoesNotPingPong) {
   ASSERT_TRUE(PublishLeafValue(
       *engine, b2.leaves[0],
       ValueForLeafDepth({.q = -0.8f}, b2.leaves[0].path.size() - 5), metrics));
-  EXPECT_EQ(metrics.two_fold_visits.load(), 2u);
+  EXPECT_EQ(metrics.two_fold_visits_count.load(), 2u);
   EXPECT_EQ(engine->GetNodeSummary(n4).visits, 13u);
 }
 
@@ -1913,7 +1913,7 @@ TEST(Lc5PuctTest, PuctDagRepetitionBackupDoesNotOverwriteSharedEdge) {
     ASSERT_EQ(rep2.leaves[0].path.size(), 5u);
     ASSERT_TRUE(
         PublishLeafValue(*engine, rep2.leaves[0], {.q = 0.8f}, metrics));
-    EXPECT_EQ(metrics.two_fold_visits.load(), 1u);
+    EXPECT_EQ(metrics.two_fold_visits_count.load(), 1u);
     engine->FillThinkingInfo(p2_origin, info);
     EXPECT_EQ(info.score, CentipawnsFromQ(8.0f / 12.0f));
   }
@@ -2092,7 +2092,7 @@ TEST(Lc5PuctTest,
   ASSERT_TRUE(leaf1.two_fold.first_step_index.has_value());
   EXPECT_EQ(*leaf1.two_fold.first_step_index, 4u);
   EXPECT_EQ(leaf1.two_fold.cycle_plies, 4);
-  EXPECT_EQ(metrics.two_fold_visits.load(), 0u);
+  EXPECT_EQ(metrics.two_fold_visits_count.load(), 0u);
 
   in_flight_keys.erase(leaf1.key);
   ASSERT_TRUE(PublishLeaf(*engine, leaf1,
@@ -2100,7 +2100,7 @@ TEST(Lc5PuctTest,
                            .moves = {escape},
                            .priors = {1.0f}},
                           metrics));
-  EXPECT_EQ(metrics.two_fold_visits.load(), 1u);
+  EXPECT_EQ(metrics.two_fold_visits_count.load(), 1u);
 
   RecordingLeafSink sink2(&in_flight_keys);
   const BatchGatherStats stats2 = gatherer->GatherBatch(config, sink2, metrics);
@@ -2117,7 +2117,7 @@ TEST(Lc5PuctTest,
   in_flight_keys.erase(leaf2.key);
   ASSERT_TRUE(PublishLeafValue(*engine, leaf2,
                                {.q = -0.9f, .d = 0.0f, .m = 4.0f}, metrics));
-  EXPECT_EQ(metrics.two_fold_visits.load(), 2u);
+  EXPECT_EQ(metrics.two_fold_visits_count.load(), 2u);
   EXPECT_EQ(engine->GetNodeSummary(leaf1.key).visits, 2u);
   EXPECT_EQ(engine->GetNodeSummary(leaf1.key).best_edge_visits, 1u);
   EXPECT_EQ(engine->GetGraphSize(), 6u);
@@ -2253,8 +2253,8 @@ TEST(Lc5PuctTest, GatherBatchAccountsAllCollisionsWhenRoundExhaustsBudget) {
 
   engine->CreateBatchGatherer(root)->GatherBatch(config, sink, metrics);
   EXPECT_TRUE(sink.leaves.empty());
-  EXPECT_EQ(metrics.collision_events.load(), 3u);
-  EXPECT_EQ(metrics.collision_visits.load(), 3u);
+  EXPECT_EQ(metrics.collision_events_count.load(), 3u);
+  EXPECT_EQ(metrics.collision_visits_count.load(), 3u);
 }
 
 TEST(Lc5PuctTest,
@@ -2280,8 +2280,8 @@ TEST(Lc5PuctTest,
   engine->CreateBatchGatherer(root)->GatherBatch(config, sink, metrics);
   ASSERT_EQ(sink.leaves.size(), 1u);
   EXPECT_TRUE(sink.leaves[0].is_root);
-  EXPECT_EQ(metrics.collision_events.load(), 0u);
-  EXPECT_EQ(metrics.collision_visits.load(), 0u);
+  EXPECT_EQ(metrics.collision_events_count.load(), 0u);
+  EXPECT_EQ(metrics.collision_visits_count.load(), 0u);
 }
 
 TEST(Lc5PuctTest, GatherBatchInlineCacheHitSortsPriorsAndBacksUpOutOfOrder) {
@@ -2330,8 +2330,8 @@ TEST(Lc5PuctTest, GatherBatchInlineCacheHitSortsPriorsAndBacksUpOutOfOrder) {
 
   EXPECT_EQ(sink.submit_calls_count, 1u);
   EXPECT_EQ(stats.out_of_order_completed_count, 1u);
-  EXPECT_EQ(metrics.out_of_order_visits.load(), 1u);
-  EXPECT_EQ(metrics.graph_nodes_created.load(), 1u);
+  EXPECT_EQ(metrics.out_of_order_visits_count.load(), 1u);
+  EXPECT_EQ(metrics.graph_nodes_created_count.load(), 1u);
   const NodeSummary child = engine->GetNodeSummary(child_key);
   EXPECT_TRUE(child.materialized);
   EXPECT_EQ(child.visits, 1u);
@@ -2391,9 +2391,9 @@ TEST(Lc5PuctTest, GatherBatchInlineInsertRejectionCancelsPathWithoutSpinning) {
       engine->CreateBatchGatherer(root)->GatherBatch(config, sink, metrics);
 
   EXPECT_EQ(stats.out_of_order_completed_count, 0u);
-  EXPECT_EQ(metrics.collision_events.load(), 0u);
-  EXPECT_EQ(metrics.collision_visits.load(), 0u);
-  EXPECT_EQ(metrics.publications_rejected.load(), 1u);
+  EXPECT_EQ(metrics.collision_events_count.load(), 0u);
+  EXPECT_EQ(metrics.collision_visits_count.load(), 0u);
+  EXPECT_EQ(metrics.publications_rejected_count.load(), 1u);
   EXPECT_EQ(engine->GetNodeSummary(root.key).visits, 1u);
   EXPECT_EQ(engine->GetNodeSummary(child_key).visits, 1u);
   // CancelPath released the reservation cleanly on both root and child.
@@ -2452,8 +2452,8 @@ TEST(Lc5PuctTest, GatherBatchMidRoundStopReleasesRemainingStackFrames) {
 
   EXPECT_EQ(sink.submit_calls_count, 1u);
   EXPECT_EQ(stats.out_of_order_completed_count, 0u);
-  EXPECT_EQ(gather_metrics.collision_events.load(), 0u);
-  EXPECT_EQ(gather_metrics.collision_visits.load(), 0u);
+  EXPECT_EQ(gather_metrics.collision_events_count.load(), 0u);
+  EXPECT_EQ(gather_metrics.collision_visits_count.load(), 0u);
 
   // Reusing the same gatherer after a mid-round stop must cleanly gather the
   // next batch with no stale DFS frames, collisions, or history state.
@@ -2654,8 +2654,8 @@ TEST(Lc5PuctTest, GatherBatchReleasesAllReservationsWhenLeafSinkThrows) {
        .max_collision_visits_count = 2},
       sink, metrics);
   ASSERT_EQ(sink.leaves.size(), 2u);
-  EXPECT_EQ(metrics.collision_events.load(), 0u);
-  EXPECT_EQ(metrics.collision_visits.load(), 0u);
+  EXPECT_EQ(metrics.collision_events_count.load(), 0u);
+  EXPECT_EQ(metrics.collision_visits_count.load(), 0u);
   for (const auto& leaf : sink.leaves) {
     engine->CancelPath(leaf.path);
   }
@@ -2694,8 +2694,8 @@ TEST(Lc5PuctTest, GatherBatchHandlesConcurrentRootBecomingInFlightCleanly) {
            .max_collision_visits_count = 4},
           sink, metrics);
   EXPECT_EQ(stats.out_of_order_completed_count, 0u);
-  EXPECT_EQ(metrics.collision_events.load(), 0u);
-  EXPECT_EQ(metrics.collision_visits.load(), 0u);
+  EXPECT_EQ(metrics.collision_events_count.load(), 0u);
+  EXPECT_EQ(metrics.collision_visits_count.load(), 0u);
 }
 
 }  // namespace

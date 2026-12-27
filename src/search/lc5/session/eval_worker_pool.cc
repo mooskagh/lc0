@@ -67,10 +67,10 @@ void EvalWorkerPool::EvaluateBatch(std::unique_ptr<GatheredBatch> batch) {
         context_.metrics.partial_batches_count.fetch_add(
             1, std::memory_order_relaxed);
       }
-      context_.metrics.evaluation_batches.fetch_add(1,
-                                                    std::memory_order_relaxed);
-      context_.metrics.nn_evaluations.fetch_add(used,
-                                                std::memory_order_relaxed);
+      context_.metrics.evaluation_batches_count.fetch_add(
+          1, std::memory_order_relaxed);
+      context_.metrics.nn_evaluations_count.fetch_add(
+          used, std::memory_order_relaxed);
       batch->is_evaluated = true;
     }
   }
