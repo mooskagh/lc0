@@ -56,6 +56,7 @@ TEST(Lc5SettingsTest, DefaultsResolveAgainstBackend) {
   EXPECT_FLOAT_EQ(resolved.collision_scaling.scaling_power, 1.25f);
   EXPECT_FLOAT_EQ(resolved.max_out_of_order_evals_factor, 2.4f);
   EXPECT_EQ(settings.history_key_length(), 0);
+  EXPECT_EQ(settings.rule50_key_threshold(), 60);
 }
 
 TEST(Lc5SettingsTest, CollisionScalingMatchesDagClassicCurve) {
@@ -161,6 +162,17 @@ TEST(Lc5SettingsTest, ExtractsCustomTimingConfiguration) {
 
   EXPECT_EQ(settings.time_management().move_overhead_ms, 100);
   EXPECT_FLOAT_EQ(settings.time_management().smart_pruning_factor, 2.0f);
+}
+
+TEST(Lc5SettingsTest, ExtractsCustomRule50KeyThreshold) {
+  for (const int threshold : {0, 48, 100}) {
+    SCOPED_TRACE(threshold);
+    OptionsParser parser;
+    Settings::Populate(&parser);
+    parser.SetUciOption("Rule50KeyThreshold", std::to_string(threshold));
+    Settings settings(parser.GetOptionsDict());
+    EXPECT_EQ(settings.rule50_key_threshold(), threshold);
+  }
 }
 
 }  // namespace

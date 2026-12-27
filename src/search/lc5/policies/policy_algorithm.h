@@ -66,6 +66,7 @@ concept SearchPolicy =
       {
         P::ApplyTwoFoldRepetition(backup, parent_moves_left, params)
       } -> std::same_as<bool>;
+      { P::ApplyRule50ThresholdCrossing(backup) } -> std::same_as<void>;
       { P::GetBestMove(node, params) } -> std::same_as<Move>;
       { P::FillThinkingInfo(node, params, info) } -> std::same_as<void>;
       { P::MakeNodeSummary(node, params) } -> std::same_as<NodeSummary>;
@@ -79,9 +80,16 @@ class PolicyAlgorithm final : public SearchAlgorithm {
   void Configure(const OptionsDict& options,
                  const BackendAttributes& backend) override {
     params_ = P::Params::FromOptions(options, backend);
-    const int new_history_key_length = Settings(options).history_key_length();
-    if (std::exchange(history_key_length_, new_history_key_length) !=
-            new_history_key_length &&
+    const Settings settings(options);
+    const int new_history_key_length = settings.history_key_length();
+    const int new_rule50_key_threshold = settings.rule50_key_threshold();
+    const bool is_history_key_length_changed =
+        std::exchange(history_key_length_, new_history_key_length) !=
+        new_history_key_length;
+    const bool is_rule50_key_threshold_changed =
+        std::exchange(rule50_key_threshold_, new_rule50_key_threshold) !=
+        new_rule50_key_threshold;
+    if ((is_history_key_length_changed || is_rule50_key_threshold_changed) &&
         graph_.Size() > 0) {
       Clear();
     }
@@ -141,7 +149,8 @@ class PolicyAlgorithm final : public SearchAlgorithm {
       info.pv.push_back(uci_move);
       if (info.pv.size() >= kMaxPvLength) break;
       history.Append(*next_move);
-      const NodeKey key = MakeNodeKey(history, history_key_length_);
+      const NodeKey key =
+          MakeNodeKey(history, history_key_length_, rule50_key_threshold_);
       if (!seen.insert(key).second) break;
       next_move =
           graph_.ReadNode(key, best_move_if_expandable).value_or(std::nullopt);
@@ -189,6 +198,10 @@ class PolicyAlgorithm final : public SearchAlgorithm {
     metrics.RecordDepth(path.size() + 1);
     metrics.backup_node_steps_count += path.size() + leaf_steps_count;
     for (size_t step_index = path.size(); step_index-- > 0;) {
+      const PathStep& step = path[step_index];
+      if (step.is_rule50_threshold_crossing) {
+        P::ApplyRule50ThresholdCrossing(backup);
+      }
       if (two_fold.first_step_index &&
           step_index + 1 == *two_fold.first_step_index &&
           P::ApplyTwoFoldRepetition(
@@ -196,7 +209,6 @@ class PolicyAlgorithm final : public SearchAlgorithm {
               params_)) {
         ++metrics.two_fold_visits_count;
       }
-      const PathStep& step = path[step_index];
       backup =
           graph_.BackupThroughEdgeByIndex(step.key, step.edge_index, backup);
     }
@@ -220,6 +232,7 @@ class PolicyAlgorithm final : public SearchAlgorithm {
   GameGraph<P> graph_;
   typename P::Params params_{};
   int history_key_length_ = 0;  // Preceding positions hashed into a NodeKey.
+  int rule50_key_threshold_ = 0;  // Rule50 plies below this hash as 0.
 };
 
 // Reusable per-root multivisit DFS batch gatherer.
@@ -329,8 +342,15 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
         }
         dfs_stack_.pop_back();
         if (frame.incoming_step) {
-          full_path_.push_back(*frame.incoming_step);
-          scratch_history_.Append(frame.incoming_step->move);
+          PathStep step = *frame.incoming_step;
+          const int parent_rule50_ply = scratch_history_.Last().GetRule50Ply();
+          scratch_history_.Append(step.move);
+          const int child_rule50_ply = scratch_history_.Last().GetRule50Ply();
+          step.is_rule50_threshold_crossing =
+              algorithm_.rule50_key_threshold_ > 0 &&
+              parent_rule50_ply < algorithm_.rule50_key_threshold_ &&
+              child_rule50_ply >= algorithm_.rule50_key_threshold_;
+          full_path_.push_back(step);
         }
         state.active_visits_count = frame.visit_count;
         StepFrame(frame, state);
@@ -474,7 +494,8 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
     const bool is_root = !frame.incoming_step.has_value();
     const NodeKey node_key =
         is_root ? root_key_
-                : MakeNodeKey(scratch_history_, algorithm_.history_key_length_);
+                : MakeNodeKey(scratch_history_, algorithm_.history_key_length_,
+                              algorithm_.rule50_key_threshold_);
 
     TwoFoldContext two_fold = frame.two_fold;
     std::optional<typename P::EdgeStats> incoming_edge_stats =
@@ -488,8 +509,9 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
         two_fold.first_step_index = full_path_.size();
         two_fold.cycle_plies = pos.GetPliesSincePrevRepetition();
       }
-      if (two_fold.first_step_index &&
-          full_path_.size() == *two_fold.first_step_index) {
+      if ((two_fold.first_step_index &&
+           full_path_.size() == *two_fold.first_step_index) ||
+          full_path_.back().is_rule50_threshold_crossing) {
         incoming_edge_stats.reset();
       }
     }

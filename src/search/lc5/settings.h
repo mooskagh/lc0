@@ -64,6 +64,8 @@ class Settings {
 
   // Earlier positions hashed into a NodeKey.
   int history_key_length() const { return history_key_length_; }
+  // Rule50 plies strictly below this threshold normalize to 0 in a NodeKey.
+  int rule50_key_threshold() const { return rule50_key_threshold_; }
   const TimeManager::Config& time_management() const {
     return time_management_;
   }
@@ -71,6 +73,7 @@ class Settings {
  private:
   Resolved configured_;  // As set by the user; zero sizes are automatic.
   int history_key_length_;
+  int rule50_key_threshold_;
   TimeManager::Config time_management_;
 };
 

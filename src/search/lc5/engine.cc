@@ -103,7 +103,8 @@ void Lc5Engine::StartSearch(const GoParams& params) {
   const Settings::Resolved resolved =
       settings.Resolve(backend_->GetAttributes());
   VisitOrigin root{
-      .key = MakeNodeKey(*root_history_, settings.history_key_length()),
+      .key = MakeNodeKey(*root_history_, settings.history_key_length(),
+                         settings.rule50_key_threshold()),
       .history = *root_history_};
   const uint64_t root_fp =
       MakeReachabilityFingerprint(root.history.Last().GetBoard());

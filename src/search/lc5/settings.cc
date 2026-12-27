@@ -44,6 +44,10 @@ const OptionId kHistoryKeyLength{
     "history-key-length", "HistoryKeyLength",
     "History positions beyond current used in Lc5 keys; shorter keys merge "
     "more histories into the same graph node."};
+const OptionId kRule50KeyThreshold{
+    "rule50-key-threshold", "Rule50KeyThreshold",
+    "Rule50 ply below which Lc5 graph keys ignore the rule50 counter so "
+    "transpositions merge; 0 keys exact rule50 everywhere."};
 const OptionId kMaxCollisionVisits{
     "max-collision-visits", "MaxCollisionVisits",
     "Total allowed node collision visits per gathered batch."};
@@ -93,6 +97,7 @@ void Settings::Populate(OptionsParser* options) {
   // Backend maximum is only known when a run starts; Resolve validates it.
   options->Add<IntOption>(kMinibatchSize, 0, 1000000) = 0;
   options->Add<IntOption>(kHistoryKeyLength, 0, 7) = 0;
+  options->Add<IntOption>(kRule50KeyThreshold, 0, 100) = 60;
   options->Add<IntOption>(kMaxCollisionVisits, 1, 100'000'000) = 80'000;
   options->Add<IntOption>(kMaxCollisionVisitsScalingStart, 1, 100'000) = 28;
   options->Add<IntOption>(kMaxCollisionVisitsScalingEnd, 0, 100'000'000) =
@@ -118,6 +123,7 @@ Settings::Settings(const OptionsDict& options)
           .max_out_of_order_evals_factor =
               options.Get<float>(kMaxOutOfOrderEvalsFactor)},
       history_key_length_(options.Get<int>(kHistoryKeyLength)),
+      rule50_key_threshold_(options.Get<int>(kRule50KeyThreshold)),
       time_management_{
           .move_overhead_ms = options.Get<int>(kMoveOverhead),
           .smart_pruning_factor = options.Get<float>(kSmartPruningFactor)} {}
