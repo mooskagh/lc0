@@ -1148,6 +1148,103 @@ TEST(Lc5PuctTest, PuctDagEvictedChildWithLooserBoundsDoesNotSpinOrClearProof) {
   EXPECT_TRUE(engine->GetNodeSummary(root.key).decided);
 }
 
+TEST(Lc5PuctTest, PuctDagBackupThroughEdgePreservesMeanWithoutDrift) {
+  // Repeated DAG-swap backups through a high-visit edge must stay free of
+  // float32 catastrophic cancellation drift in Q and D.
+  PositionHistory top_h;
+  top_h.Reset(Position::FromFen(ChessBoard::kStartposFen));
+  const Move m1 = top_h.Last().GetBoard().GenerateLegalMoves()[0];
+  PositionHistory root_h = top_h;
+  root_h.Append(m1);
+  const Move m2 = root_h.Last().GetBoard().GenerateLegalMoves()[0];
+  PositionHistory mid_h = root_h;
+  mid_h.Append(m2);
+  const Move m3 = mid_h.Last().GetBoard().GenerateLegalMoves()[0];
+
+  const VisitOrigin top{.key = MakeNodeKey(top_h, 0), .history = top_h};
+  const NodeKey root_key = MakeNodeKey(root_h, 0);
+  const NodeKey mid_key = MakeNodeKey(mid_h, 0);
+
+  auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/false,
+                                     /*history_key_length=*/0);
+  constexpr float kQ = 0.7f;
+  constexpr float kD = 0.3f;
+  ASSERT_TRUE(engine->InsertNode(
+      top.key, {.leaf = {.q = kQ, .d = kD, .m = 22.0f},
+                .moves = {m1},
+                .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(
+      root_key, {.leaf = {.q = -kQ, .d = kD, .m = 21.0f},
+                 .moves = {m2},
+                 .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(
+      mid_key, {.leaf = {.q = kQ, .d = kD, .m = 20.0f},
+                .moves = {m3},
+                .priors = {1.0f}}));
+
+  Metrics metrics;
+  auto gatherer = engine->CreateBatchGatherer(top);
+  const BatchGatherConfig config{
+      .target_batch_size = 1,
+      .max_out_of_order_count = 1,
+      .visit_budget_remaining = 1,
+  };
+
+  // Sync top -> root and root -> mid first via DAG TT short-circuit.
+  for (int i = 0; i < 2; ++i) {
+    RecordingLeafSink sink;
+    const BatchGatherStats stats =
+        gatherer->GatherBatch(config, sink, metrics);
+    ASSERT_TRUE(sink.leaves.empty());
+    ASSERT_EQ(stats.out_of_order_completed_count, 1u);
+  }
+
+  // Run 10,000 full visits through top -> root -> mid -> unmaterialized child.
+  // Each visit incrementally updates `mid` and performs a DAG swap at `root`
+  // and `top`.
+  constexpr int kVisitsCount = 10'000;
+  {
+    LocalMetrics local_metrics(metrics);
+    for (int i = 0; i < kVisitsCount; ++i) {
+      RecordingLeafSink sink;
+      gatherer->GatherBatch(config, sink, metrics);
+      ASSERT_EQ(sink.leaves.size(), 1u);
+      ASSERT_EQ(sink.leaves[0].path.size(), 3u);
+      engine->BackupPath(sink.leaves[0].path, {.q = -kQ, .d = kD, .m = 19.0f},
+                         local_metrics, TerminalKind::kNonTerminal);
+    }
+  }
+
+  // `top`'s edge caches `-root.stats.q` and `root.stats.d` in full float32
+  // precision.
+  const NodeSummary top_summary = engine->GetNodeSummary(top.key);
+  ASSERT_EQ(top_summary.tried_edges.size(), 1u);
+  EXPECT_EQ(top_summary.tried_edges[0].visits,
+            static_cast<uint32_t>(kVisitsCount + 2));
+  EXPECT_FLOAT_EQ(top_summary.tried_edges[0].wl, kQ);
+  EXPECT_FLOAT_EQ(top_summary.tried_edges[0].d, kD);
+
+  // Verify a small shift at `mid` propagates accurately into `root` without
+  // catastrophic cancellation at high `edge_stats.visits`.
+  {
+    RecordingLeafSink sink;
+    gatherer->GatherBatch(config, sink, metrics);
+    ASSERT_EQ(sink.leaves.size(), 1u);
+    BackupLeaf(*engine, sink.leaves[0], {.q = 1.0f, .d = 0.0f, .m = 19.0f},
+               metrics);
+  }
+  const NodeSummary after_shift_top = engine->GetNodeSummary(top.key);
+  ASSERT_EQ(after_shift_top.tried_edges.size(), 1u);
+  const double expected_mid_q =
+      (static_cast<double>(kVisitsCount + 1) * kQ - 1.0) /
+      static_cast<double>(kVisitsCount + 2);
+  const double expected_root_q =
+      (-static_cast<double>(kQ) +
+       static_cast<double>(kVisitsCount + 2) * (-expected_mid_q)) /
+      static_cast<double>(kVisitsCount + 3);
+  EXPECT_NEAR(after_shift_top.tried_edges[0].wl, -expected_root_q, 1e-6);
+}
+
 TEST(Lc5PuctTest, RootSmartPruningSkipsEdgesThatCannotCatchBestMove) {
   auto params = TestParams();
   params.cpuct = 2.0f;

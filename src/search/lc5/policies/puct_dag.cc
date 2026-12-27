@@ -124,15 +124,21 @@ struct PuctDag : PuctPolicy<PuctDag> {
       ValueStats& stats = node.stats;
       ValueStats& edge_stats = edge.stats;
       const VisitValue& value = backup.value;
-      const float n = static_cast<float>(edge_stats.visits++);
-      const float total = static_cast<float>(++stats.visits);
-      stats.q += ((n + 1.0f) * value.q - n * edge_stats.q - stats.q) / total;
-      stats.d += ((n + 1.0f) * value.d - n * edge_stats.d - stats.d) / total;
-      stats.m += ((n + 1.0f) * value.m - n * edge_stats.m - stats.m) / total;
+      const double n = static_cast<double>(edge_stats.visits++);
+      const double total = static_cast<double>(++stats.visits);
+      const auto update_mean = [n, total](float current, float old_edge,
+                                          float new_value) {
+        const double delta = (n * (static_cast<double>(new_value) - old_edge) +
+                              (static_cast<double>(new_value) - current)) /
+                             total;
+        return static_cast<float>(static_cast<double>(current) + delta);
+      };
       // Against float drift.
-      stats.q = std::clamp(stats.q, -1.0f, 1.0f);
-      stats.d = std::clamp(stats.d, 0.0f, 1.0f);
-      stats.m = std::max(0.0f, stats.m);
+      stats.q = std::clamp(update_mean(stats.q, edge_stats.q, value.q), -1.0f,
+                           1.0f);
+      stats.d = std::clamp(update_mean(stats.d, edge_stats.d, value.d), 0.0f,
+                           1.0f);
+      stats.m = std::max(0.0f, update_mean(stats.m, edge_stats.m, value.m));
       edge_stats.q = value.q;
       edge_stats.d = value.d;
       edge_stats.m = value.m;
