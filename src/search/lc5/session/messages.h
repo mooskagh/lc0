@@ -30,16 +30,72 @@
 #include <absl/synchronization/mutex.h>
 #include <absl/time/time.h>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
-#include "search/lc5/batch_gather.h"
+#include "chess/position.h"
+#include "neural/backend.h"
+#include "search/lc5/graph/key.h"
+#include "search/lc5/graph/node_eval.h"
+#include "search/lc5/visit.h"
 
 namespace lczero::lc5 {
+
+// One unmaterialized leaf queued by SearchSession for NN evaluation.
+// Stores the last 8 positions inline (zero heap allocation per leaf); both
+// NN encoding and cache lookups only read at most the last 8 positions.
+struct GatheredLeaf {
+  static constexpr size_t kMaxRecentPositions = 8;
+
+  NodeKey key{};
+  std::vector<PathStep> path{};
+  std::array<Position, kMaxRecentPositions> recent_positions{};
+  uint8_t recent_positions_count = 0;
+  bool is_root = false;
+  // Path depth (`path.size()`) of the first in-search two-fold repetition
+  // encountered along `path`.
+  std::optional<size_t> first_two_fold_step_index{};
+  int two_fold_cycle_plies = 0;
+  NodeEval eval{};
+
+  std::span<const Position> recent_position_span() const {
+    return std::span<const Position>(recent_positions.data(),
+                                     recent_positions_count);
+  }
+};
+
+// Whole batch collected by SearchSession and executed by EvalWorkerPool.
+// `leaves` is pre-reserved before any `AddInput` so `EvalPosition` and
+// `EvalResultPtr` references stay valid until `computation` is destroyed.
+struct GatheredBatch {
+  std::vector<GatheredLeaf> leaves{};
+  std::unique_ptr<BackendComputation> computation{};
+  bool is_evaluated = false;
+};
+
+// Copies up to the last 8 positions of `history` into `out` and returns the
+// number of positions copied.
+inline uint8_t CopyRecentPositions(
+    const PositionHistory& history,
+    std::array<Position, GatheredLeaf::kMaxRecentPositions>& out) {
+  const auto positions = history.GetPositions();
+  const size_t count =
+      std::min(positions.size(), GatheredLeaf::kMaxRecentPositions);
+  const size_t start = positions.size() - count;
+  for (size_t i = 0; i < count; ++i) {
+    out[i] = positions[start + i];
+  }
+  return static_cast<uint8_t>(count);
+}
 
 // Thread-safe FIFO for completed GatheredBatches returned from EvalWorkerPool
 // back to the gatherer thread.

@@ -28,15 +28,13 @@
 #pragma once
 
 #include <absl/algorithm/container.h>
+#include <absl/types/span.h>
 
 #include <algorithm>
-#include <array>
-#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <memory>
 #include <optional>
 #include <span>
 #include <tuple>
@@ -44,7 +42,6 @@
 #include <vector>
 
 #include "chess/position.h"
-#include "neural/backend.h"
 #include "search/lc5/graph/key.h"
 #include "search/lc5/graph/node_eval.h"
 #include "search/lc5/graph/prior.h"
@@ -52,8 +49,8 @@
 
 namespace lczero::lc5 {
 
-// Parameters controlling a single bundled BatchGatherer pass (matching
-// dag_classic's collision scaling and out-of-order evaluation budget).
+// Parameters controlling a single GatherBatch pass (matching dag_classic's
+// collision scaling and out-of-order evaluation budget).
 struct BatchGatherConfig {
   size_t target_batch_size = 1;
   // Maximum inline out-of-order completions per batch (clamped to >= 1 so
@@ -70,12 +67,56 @@ struct BatchGatherConfig {
   int max_collision_visits_scaling_start = 28;
   int max_collision_visits_scaling_end = 145000;
   float max_collision_visits_scaling_power = 1.25f;
+};
 
-  // When true (eval_threads > 1), exit gather early once NN leaves > 0 and no
-  // backend evaluation is currently active.
-  bool is_early_exit_on_idle_eval = false;
-  const std::atomic<size_t>* active_eval_batches_count = nullptr;
-  const std::atomic<bool>* is_stopping = nullptr;
+// Summary counters returned by SearchAlgorithm::GatherBatch.
+struct BatchGatherStats {
+  size_t out_of_order_completed_count = 0;
+  size_t collision_events_count = 0;
+  size_t collision_visits_count = 0;
+};
+
+// Unmaterialized non-terminal leaf handed from SearchAlgorithm::GatherBatch to
+// LeafSink::SubmitLeaf. Views (`path`, `history`) are valid only for the
+// duration of the SubmitLeaf call.
+struct PendingLeaf {
+  NodeKey key{};
+  absl::Span<const PathStep> path{};
+  const PositionHistory* history = nullptr;
+  bool is_root = false;
+  // Path depth (`path.size()`) of the first in-search two-fold repetition
+  // encountered along `path`.
+  std::optional<size_t> first_two_fold_step_index{};
+  int two_fold_cycle_plies = 0;
+};
+
+enum class LeafSubmitResult : uint8_t {
+  kQueued,    // Enqueued for async NN evaluation (now in flight).
+  kCacheHit,  // Resolved immediately from cache (`eval` populated).
+  kStopped,   // Caller is stopping; leaf was not enqueued.
+};
+
+// Session-owned boundary called by SearchAlgorithm::GatherBatch to coordinate
+// early stopping, cross-batch in-flight keys, and leaf evaluation/batching
+// without exposing Backend or EvalWorkerPool to SearchAlgorithm.
+class LeafSink {
+ public:
+  virtual ~LeafSink() = default;
+
+  // Checked between DFS rounds (e.g. session stopping, or eval workers idle
+  // with leaves already queued).
+  virtual bool ShouldStopGathering() const { return false; }
+
+  // True if `key` already has an NN evaluation in flight in this or an
+  // overlapping batch.
+  virtual bool IsInFlight(NodeKey /*key*/) const { return false; }
+
+  // Submits a non-terminal unmaterialized leaf (`eval.moves` populated).
+  // - kQueued: sink took ownership of `eval` and enqueued the leaf.
+  // - kCacheHit: sink populated `eval.leaf` and `eval.priors` immediately.
+  // - kStopped: caller is stopping; leaf was not queued.
+  virtual LeafSubmitResult SubmitLeaf(const PendingLeaf& leaf,
+                                      NodeEval& eval) = 0;
 };
 
 // Exact dag_classic power-law collision budget curve: 1 visit at or below
@@ -100,58 +141,6 @@ inline int CalculateCollisionsLeft(int64_t nodes,
       1, static_cast<int>(std::round(
              1.0f + static_cast<float>(config.max_collision_visits - 1) *
                         ratio)));
-}
-
-// One unmaterialized leaf gathered for NN evaluation.
-// Stores the last 8 positions inline (zero heap allocation per leaf); both
-// NN encoding and terminal/cache checks only read at most the last 8 positions.
-struct GatheredLeaf {
-  static constexpr size_t kMaxRecentPositions = 8;
-
-  NodeKey key{};
-  std::vector<PathStep> path{};
-  std::array<Position, kMaxRecentPositions> recent_positions{};
-  uint8_t recent_positions_count = 0;
-  bool is_root = false;
-  // Path depth (`path.size()`) of the first in-search two-fold repetition
-  // encountered along `path`, matching Visit's two-fold descent semantics.
-  std::optional<size_t> first_two_fold_step_index{};
-  int two_fold_cycle_plies = 0;
-  NodeEval eval{};
-
-  std::span<const Position> recent_position_span() const {
-    return std::span<const Position>(recent_positions.data(),
-                                     recent_positions_count);
-  }
-};
-
-// Whole batch produced by SearchAlgorithm::GatherBatch and executed directly
-// by EvalWorkerPool.
-// `leaves` is pre-reserved to `target_batch_size` before any `AddInput` so
-// `EvalPosition` and `EvalResultPtr` references stay valid until `computation`
-// is destroyed.
-struct GatheredBatch {
-  std::vector<GatheredLeaf> leaves{};
-  std::unique_ptr<BackendComputation> computation{};
-  bool is_evaluated = false;
-  size_t out_of_order_completed_count = 0;
-  size_t collision_events_count = 0;
-  size_t collision_visits_count = 0;
-};
-
-// Copies up to the last 8 positions of `history` into `out` and returns the
-// number of positions copied.
-inline uint8_t CopyRecentPositions(
-    const PositionHistory& history,
-    std::array<Position, GatheredLeaf::kMaxRecentPositions>& out) {
-  const auto positions = history.GetPositions();
-  const size_t count =
-      std::min(positions.size(), GatheredLeaf::kMaxRecentPositions);
-  const size_t start = positions.size() - count;
-  for (size_t i = 0; i < count; ++i) {
-    out[i] = positions[start + i];
-  }
-  return static_cast<uint8_t>(count);
 }
 
 // Returns a terminal evaluation, or a nonterminal one populated with legal

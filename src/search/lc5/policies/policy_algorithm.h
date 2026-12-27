@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -61,6 +62,7 @@ class PolicyAlgorithm final : public SearchAlgorithm {
       Clear();
     }
   }
+
   void Clear() override {
     graph_.Clear();
     wave_clock_.store(0, std::memory_order_relaxed);
@@ -68,21 +70,92 @@ class PolicyAlgorithm final : public SearchAlgorithm {
     last_root_key_.reset();
   }
 
-  void GatherBatch(const VisitOrigin& root, const BatchGatherConfig& config,
-                   Backend* backend, PositionHistory& scratch_history,
-                   absl::flat_hash_set<NodeKey>& in_flight_keys,
-                   GatheredBatch& batch_out, Metrics& metrics) override;
+  BatchGatherStats GatherBatch(const VisitOrigin& root,
+                               const BatchGatherConfig& config,
+                               PositionHistory& scratch_history,
+                               LeafSink& leaf_sink, Metrics& metrics) override;
+
   void BackupPath(
       absl::Span<const PathStep> path, const VisitValue& value,
       Metrics& metrics, TerminalKind terminal,
       std::optional<size_t> first_two_fold_step_index = std::nullopt,
-      int two_fold_cycle_plies = 0) override;
-  void CancelPath(absl::Span<const PathStep> path) override;
+      int two_fold_cycle_plies = 0) override {
+    if (terminal != TerminalKind::kNonTerminal) {
+      metrics.terminal_visits.fetch_add(1, std::memory_order_relaxed);
+    }
+    const bool is_repetition = terminal == TerminalKind::kRepetition;
+    const auto leaf = P::MakeLeafBackup(value, IsExact(terminal), is_repetition);
+    BackupPathSteps(path, P::MakeSkipBackup(leaf), /*leaf_steps_count=*/0,
+                    {.first_step_index = first_two_fold_step_index,
+                     .cycle_plies = two_fold_cycle_plies},
+                    metrics);
+  }
+
+  void CancelPath(absl::Span<const PathStep> path) override {
+    ReleasePathInFlight(path, /*visit_count=*/1);
+  }
+
   void FillThinkingInfo(const VisitOrigin& root,
-                        ThinkingInfo& info) const override;
-  NodeSummary GetNodeSummary(NodeKey key) const override;
+                        ThinkingInfo& info) const override {
+    info.pv.clear();
+    auto node = graph_.SnapshotNode(root.key);
+    if (!node) return;
+    P::FillThinkingInfo(*node, params_, info);
+    PositionHistory history = root.history;
+    absl::flat_hash_set<NodeKey> seen{root.key};
+    while (node && info.pv.size() < kMaxPvLength &&
+           node->terminal == TerminalKind::kNonTerminal &&
+           !node->edges().empty()) {
+      const Move move = P::GetBestMove(*node, params_);
+      Move uci_move = move;
+      // Graph moves are from the side-to-move's perspective; UCI is not.
+      if (history.IsBlackToMove()) uci_move.Flip();
+      info.pv.push_back(uci_move);
+      history.Append(move);
+      const NodeKey key = MakeNodeKey(history, history_key_length_);
+      if (!seen.insert(key).second) break;
+      node = graph_.SnapshotNode(key);
+    }
+  }
+
+  NodeSummary GetNodeSummary(NodeKey key) const override {
+    const auto node = graph_.SnapshotNode(key);
+    if (!node) return {};
+    const auto edges = node->edges();
+    const auto tried = node->tried();
+    NodeSummary summary{
+        .materialized = true,
+        .visits = node->stats.visits,
+        .edges = edges.size(),
+        .decided = P::IsNodeDecided(*node, params_),
+    };
+    if (edges.empty()) return summary;
+
+    const size_t best_index = P::GetBestMoveIndex(*node, params_);
+    summary.best_move = edges[best_index].move;
+    summary.best_edge_visits =
+        best_index < tried.size() ? tried[best_index].stats.visits : 0;
+
+    // Under StickyEndgames, proven-lost edges cannot overtake a non-lost best
+    // move by gaining visits, so exclude them from smart-pruning contention.
+    const auto is_proven_loss = [&](size_t index) {
+      return params_.sticky_endgames && index < tried.size() &&
+             tried[index].stats.bounds.Proven() &&
+             tried[index].stats.bounds.lower < 0;
+    };
+    const bool exclude_proven_losses = !is_proven_loss(best_index);
+    for (size_t i = 0; i < tried.size(); ++i) {
+      if (i == best_index || (exclude_proven_losses && is_proven_loss(i))) {
+        continue;
+      }
+      summary.second_edge_visits =
+          std::max<uint64_t>(summary.second_edge_visits, tried[i].stats.visits);
+    }
+    return summary;
+  }
 
   size_t GetGraphSize() const override { return graph_.Size(); }
+
   void PrepareRoot(NodeKey root) override {
     graph_.EraseDrawByRuleNode(root);
     if (last_root_key_ && *last_root_key_ != root) {
@@ -92,19 +165,45 @@ class PolicyAlgorithm final : public SearchAlgorithm {
     last_root_key_ = root;
     graph_.TouchNode(root, wave_clock_.load(std::memory_order_relaxed));
   }
+
   bool InsertNode(NodeKey key, const NodeEval& eval,
                   uint64_t reachability_fp = kWildcardReachabilityFp) override {
     return graph_.InsertNode(key, eval,
                              wave_clock_.load(std::memory_order_relaxed),
                              reachability_fp);
   }
+
   size_t Evict(size_t max, NodeKey keep, uint64_t root_fp,
-               Metrics* metrics) override;
+               Metrics* metrics) override {
+    const size_t size = graph_.Size();
+    if (size == 0 || max == 0) return 0;
+    constexpr double kMinEvictFraction = 0.02;
+    const double fraction =
+        std::clamp(static_cast<double>(max) / size, kMinEvictFraction, 1.0);
+    const size_t evicted = graph_.EvictNodes(
+        max, fraction, wave_clock_.load(std::memory_order_relaxed), root_fp,
+        keep);
+    if (metrics && evicted > 0) metrics->nodes_evicted.fetch_add(evicted);
+    return evicted;
+  }
+
   size_t EvictUnreachable(size_t max, NodeKey keep, uint64_t root_fp,
                           Metrics* metrics,
-                          const std::atomic<bool>& is_stopping) override;
+                          const std::atomic<bool>& is_stopping) override {
+    if (graph_.Size() == 0 || max == 0) return 0;
+    const size_t evicted =
+        graph_.EvictUnreachableNodes(max, root_fp, keep, is_stopping);
+    if (metrics && evicted > 0) metrics->nodes_evicted.fetch_add(evicted);
+    return evicted;
+  }
 
  private:
+  struct TwoFoldContext {
+    std::optional<size_t> first_step_index{};
+    int cycle_plies = 0;
+  };
+  class BatchGatherer;
+
   static constexpr size_t kMaxPvLength = 256;
   static constexpr uint64_t kUnlimitedPlayouts =
       std::numeric_limits<uint64_t>::max();
@@ -117,12 +216,42 @@ class PolicyAlgorithm final : public SearchAlgorithm {
       wave_clock_.fetch_add(1, std::memory_order_relaxed);
     }
   }
-  void BackupIndexedPath(absl::Span<const PathStep> path,
-                         typename P::BackupValue backup, size_t leaf_steps,
-                         std::optional<size_t> first_two_fold_step_index,
-                         int two_fold_cycle_plies, Metrics& metrics);
-  void CancelCollisionPath(absl::Span<const PathStep> ancestor_path,
-                           int multivisit);
+
+  void BackupPathSteps(absl::Span<const PathStep> path,
+                       typename P::BackupValue backup, size_t leaf_steps_count,
+                       TwoFoldContext two_fold, Metrics& metrics) {
+    RaiseHighWater(metrics.max_depth, path.size() + 1);
+    metrics.backup_node_steps.fetch_add(path.size() + leaf_steps_count,
+                                        std::memory_order_relaxed);
+    TickWaveVisit();
+    for (size_t step_index = path.size(); step_index-- > 0;) {
+      if (two_fold.first_step_index &&
+          step_index + 1 == *two_fold.first_step_index &&
+          !(params_.sticky_endgames && backup.bounds.Proven())) {
+        metrics.two_fold_visits.fetch_add(1, std::memory_order_relaxed);
+        backup = P::MakeRepetitionBackup(
+            static_cast<float>(two_fold.cycle_plies) + 1.0f);
+      }
+      const PathStep& step = path[step_index];
+      backup =
+          graph_.BackupThroughEdgeByIndex(step.key, step.edge_index, backup);
+    }
+  }
+
+  void AddPathInFlight(absl::Span<const PathStep> path, uint32_t visit_count) {
+    if (visit_count == 0) return;
+    for (const PathStep& step : path) {
+      graph_.AddEdgeInFlight(step.key, step.edge_index, visit_count);
+    }
+  }
+
+  void ReleasePathInFlight(absl::Span<const PathStep> path,
+                           uint32_t visit_count) {
+    if (visit_count == 0) return;
+    for (const PathStep& step : path) {
+      graph_.ReleaseEdgeInFlight(step.key, step.edge_index, visit_count);
+    }
+  }
 
   GameGraph<P> graph_;
   typename P::Params params_{};
@@ -132,701 +261,409 @@ class PolicyAlgorithm final : public SearchAlgorithm {
   std::optional<NodeKey> last_root_key_;
 };
 
+// Single-batch multivisit DFS gatherer.
+//
+// Uniform Path Reservation Invariant:
+// When any `DfsFrame` is popped and its `incoming_step` (if any) is appended to
+// `full_path_`:
+//   1. Every step in `full_path_` holds `frame.visit_count` in-flight
+//      reservations owned by this frame (0 steps at root).
+//   2. `frame.max_limit` bounds total visits that may be upsized along
+//      `full_path_` (capped at 1 once any unvisited edge is traversed so
+//      unvisited edges never exceed `in_flight == 1`).
+//
+// `~BatchGatherer()` releases any remaining stack frames and all un-reverted
+// collisions so only queued leaves retain `in_flight == 1` on exit.
 template <typename P>
-void PolicyAlgorithm<P>::BackupPath(
-    absl::Span<const PathStep> path, const VisitValue& value, Metrics& metrics,
-    TerminalKind terminal, std::optional<size_t> first_two_fold_step_index,
-    int two_fold_cycle_plies) {
-  if (terminal != TerminalKind::kNonTerminal) {
-    metrics.terminal_visits.fetch_add(1, std::memory_order_relaxed);
-  }
-  const bool is_repetition = terminal == TerminalKind::kRepetition;
-  const auto leaf = P::MakeLeafBackup(value, IsExact(terminal), is_repetition);
-  BackupIndexedPath(path, P::MakeSkipBackup(leaf), /*leaf_steps=*/0,
-                    first_two_fold_step_index, two_fold_cycle_plies, metrics);
-}
-
-template <typename P>
-void PolicyAlgorithm<P>::CancelPath(absl::Span<const PathStep> path) {
-  for (const PathStep& step : path) {
-    graph_.ReleaseEdgeInFlight(step.key, step.edge_index, 1);
-  }
-}
-
-template <typename P>
-void PolicyAlgorithm<P>::CancelCollisionPath(
-    absl::Span<const PathStep> ancestor_path, int multivisit) {
-  if (multivisit <= 0) return;
-  for (const PathStep& step : ancestor_path) {
-    graph_.ReleaseEdgeInFlight(step.key, step.edge_index,
-                               static_cast<uint32_t>(multivisit));
-  }
-}
-
-template <typename P>
-void PolicyAlgorithm<P>::GatherBatch(
-    const VisitOrigin& root, const BatchGatherConfig& config, Backend* backend,
-    PositionHistory& scratch_history,
-    absl::flat_hash_set<NodeKey>& in_flight_keys, GatheredBatch& batch_out,
-    Metrics& metrics) {
-  batch_out.leaves.clear();
-  batch_out.computation.reset();
-  batch_out.is_evaluated = false;
-  batch_out.out_of_order_completed_count = 0;
-  batch_out.collision_events_count = 0;
-  batch_out.collision_visits_count = 0;
-
-  if (config.target_batch_size == 0 || config.visit_budget_remaining == 0) {
-    return;
+class PolicyAlgorithm<P>::BatchGatherer {
+ public:
+  BatchGatherer(PolicyAlgorithm& algorithm, const VisitOrigin& root,
+                const BatchGatherConfig& config,
+                PositionHistory& scratch_history, LeafSink& leaf_sink,
+                Metrics& metrics)
+      : algorithm_(algorithm),
+        root_(root),
+        config_(config),
+        scratch_history_(scratch_history),
+        leaf_sink_(leaf_sink),
+        metrics_(metrics) {
+    dfs_stack_.reserve(128);
+    full_path_.reserve(128);
+    picked_edges_.reserve(32);
+    collision_paths_.reserve(256);
   }
 
-  const size_t max_leaves = static_cast<size_t>(std::min<uint64_t>(
-      config.target_batch_size, config.visit_budget_remaining));
-  const size_t max_ooo = static_cast<size_t>(
-      std::min<uint64_t>(std::max<size_t>(1, config.max_out_of_order_count),
-                         config.visit_budget_remaining));
-  // Pre-reserve so BackendComputation::AddInput pointers into `leaves[i]` never
-  // invalidate due to vector reallocation.
-  batch_out.leaves.reserve(max_leaves);
+  ~BatchGatherer() {
+    ReleaseRemainingFrames();
+    for (const auto& col : collisions_) {
+      algorithm_.ReleasePathInFlight(CollisionPath(col),
+                                     static_cast<uint32_t>(col.visit_count));
+    }
+    scratch_history_.Trim(root_.history.GetLength());
+    const auto add_metric = [](std::atomic<uint64_t>& metric, size_t delta) {
+      if (delta > 0) metric.fetch_add(delta, std::memory_order_relaxed);
+    };
+    add_metric(metrics_.selection_node_steps, selection_steps_count_);
+    add_metric(metrics_.out_of_order_visits,
+               stats_.out_of_order_completed_count);
+    add_metric(metrics_.collision_events, stats_.collision_events_count);
+    add_metric(metrics_.collision_visits, stats_.collision_visits_count);
+  }
 
-  const int root_history_length = root.history.GetLength();
-  const auto is_stopping = [&]() {
-    return config.is_stopping != nullptr &&
-           config.is_stopping->load(std::memory_order_relaxed);
+  BatchGatherStats Run() {
+    const size_t max_leaves_count = static_cast<size_t>(std::min<uint64_t>(
+        config_.target_batch_size, config_.visit_budget_remaining));
+    const size_t max_out_of_order_count = static_cast<size_t>(
+        std::min<uint64_t>(std::max<size_t>(1, config_.max_out_of_order_count),
+                           config_.visit_budget_remaining));
+    const uint64_t effective_nodes = std::min<uint64_t>(
+        algorithm_.graph_.GetNodeVisits(root_.key), config_.remaining_playouts);
+    int collisions_left =
+        CalculateCollisionsLeft(static_cast<int64_t>(effective_nodes), config_);
+
+    while (queued_leaves_count_ < max_leaves_count &&
+           stats_.out_of_order_completed_count < max_out_of_order_count &&
+           budget_used_count_ < config_.visit_budget_remaining &&
+           collisions_left > 0 && !is_root_queued_ &&
+           !leaf_sink_.IsInFlight(root_.key) &&
+           !leaf_sink_.ShouldStopGathering()) {
+      const int round_limit = static_cast<int>(std::min<uint64_t>({
+          static_cast<uint64_t>(collisions_left),
+          static_cast<uint64_t>(max_leaves_count - queued_leaves_count_),
+          static_cast<uint64_t>(max_out_of_order_count -
+                                stats_.out_of_order_completed_count),
+          config_.visit_budget_remaining - budget_used_count_,
+      }));
+      if (round_limit <= 0) break;
+
+      const size_t collisions_before = collisions_.size();
+      const size_t paths_before = collision_paths_.size();
+      const size_t ooo_before = stats_.out_of_order_completed_count;
+      round_rejections_count_ = 0;
+
+      dfs_stack_.clear();
+      dfs_stack_.push_back(DfsFrame{.visit_count = round_limit});
+      while (!dfs_stack_.empty()) {
+        const DfsFrame frame = dfs_stack_.back();
+        dfs_stack_.pop_back();
+        StepFrame(frame, round_limit);
+        if (is_stopped_) {
+          ReleaseRemainingFrames();
+          return stats_;
+        }
+      }
+
+      // Match dag_classic: if any OOO visit completed, revert this round's
+      // collisions so the next round sees the updated tree; otherwise upsize
+      // single-path collisions onto ancestor in_flight and deduct from budget.
+      if (stats_.out_of_order_completed_count > ooo_before) {
+        for (size_t i = collisions_before; i < collisions_.size(); ++i) {
+          algorithm_.ReleasePathInFlight(
+              CollisionPath(collisions_[i]),
+              static_cast<uint32_t>(collisions_[i].visit_count));
+        }
+        collisions_.resize(collisions_before);
+        collision_paths_.resize(paths_before);
+      } else {
+        for (size_t i = collisions_before; i < collisions_.size(); ++i) {
+          auto& col = collisions_[i];
+          const int extra =
+              std::min(col.max_visit_count, collisions_left) - col.visit_count;
+          if (extra > 0) {
+            col.visit_count += extra;
+            algorithm_.AddPathInFlight(CollisionPath(col),
+                                       static_cast<uint32_t>(extra));
+          }
+          ++stats_.collision_events_count;
+          stats_.collision_visits_count += static_cast<size_t>(col.visit_count);
+          collisions_left -= col.visit_count;
+        }
+        collisions_left -= static_cast<int>(round_rejections_count_);
+      }
+    }
+    return stats_;
+  }
+
+ private:
+  struct DfsFrame {
+    size_t parent_depth = 0;
+    std::optional<PathStep> incoming_step{};
+    int visit_count = 0;
+    int max_limit = std::numeric_limits<int>::max();
+    std::optional<typename P::EdgeStats> incoming_edge_stats{};
+    TwoFoldContext two_fold{};
   };
 
   struct CollisionRecord {
-    std::vector<PathStep> ancestor_path;
-    int multivisit = 0;
-    int max_visit = 0;
-  };
-  std::vector<CollisionRecord> collisions;
-  size_t selection_steps_local = 0;
-  size_t max_selected_depth_local = 0;
-
-  // Always cancel every gather-time collision BEFORE returning the batch for
-  // GPU evaluation so only real leaves hold in_flight == 1 during eval.
-  const absl::Cleanup cleanup = [&] {
-    for (const auto& collision : collisions) {
-      CancelCollisionPath(collision.ancestor_path, collision.multivisit);
-    }
-    if (selection_steps_local > 0) {
-      metrics.selection_node_steps.fetch_add(selection_steps_local,
-                                             std::memory_order_relaxed);
-    }
-    if (max_selected_depth_local > 0) {
-      RaiseHighWater(metrics.max_selected_depth, max_selected_depth_local);
-    }
-    if (batch_out.out_of_order_completed_count > 0) {
-      metrics.out_of_order_visits.fetch_add(
-          batch_out.out_of_order_completed_count, std::memory_order_relaxed);
-    }
-    if (batch_out.collision_events_count > 0) {
-      metrics.collision_events.fetch_add(batch_out.collision_events_count,
-                                         std::memory_order_relaxed);
-    }
-    if (batch_out.collision_visits_count > 0) {
-      metrics.collision_visits.fetch_add(batch_out.collision_visits_count,
-                                         std::memory_order_relaxed);
-    }
-  };
-
-  const uint32_t root_visits = graph_.GetNodeVisits(root.key);
-  const uint64_t effective_nodes =
-      std::min<uint64_t>(root_visits, config.remaining_playouts);
-  int collisions_left =
-      CalculateCollisionsLeft(static_cast<int64_t>(effective_nodes), config);
-
-  // Reusable DFS workspace across gather rounds. Each frame stores the parent's
-  // path depth and incoming step so `full_path` and `scratch_history` stay
-  // strictly synchronized on pop without manual backtrack bookkeeping.
-  struct DfsFrame {
-    size_t parent_depth = 0;
-    bool has_step = false;
-    PathStep incoming_step{};
+    size_t path_offset = 0;
+    size_t path_length = 0;
     int visit_count = 0;
-    int max_limit = std::numeric_limits<int>::max();
-    bool is_stop_picking = false;
-    bool is_visit_child = false;
-    std::optional<typename P::EdgeStats> incoming_edge_stats{};
-    std::optional<size_t> first_two_fold_step_index{};
-    int two_fold_cycle_plies = 0;
-  };
-  std::vector<DfsFrame> dfs_stack;
-  dfs_stack.reserve(128);
-  std::vector<PathStep> full_path;
-  full_path.reserve(128);
-  std::vector<BatchEdgePick<P>> picked_edges;
-  picked_edges.reserve(32);
-
-  size_t ooo_count = 0;
-  uint64_t total_budget_used = 0;
-
-  const auto record_depth = [&](size_t path_size) {
-    const size_t depth = path_size + 1;
-    if (depth > max_selected_depth_local) {
-      max_selected_depth_local = depth;
-      RaiseHighWater(metrics.max_selected_depth, depth);
-    }
+    int max_visit_count = 0;
   };
 
-  // Helper: materialize a missing leaf (either root or child) with 1 reserved
-  // visit along `full_path`. Returns true if an OOO completion happened.
-  const auto materialize_missing_leaf =
-      [&](NodeKey leaf_key, bool is_root_leaf,
-          std::optional<size_t> first_two_fold_step_index,
-          int two_fold_cycle_plies) -> bool {
-    record_depth(full_path.size());
-    if (is_stopping()) {
-      if (!full_path.empty()) {
-        collisions.push_back(
-            {.ancestor_path = full_path, .multivisit = 1, .max_visit = 0});
+  static int UpsizeLimit(int visit_count, int max_limit, int round_limit) {
+    return (visit_count == round_limit && max_limit > visit_count) ? max_limit
+                                                                   : 0;
+  }
+
+  void RecordDepth(size_t path_length) {
+    const size_t depth = path_length + 1;
+    if (depth > max_selected_depth_) {
+      max_selected_depth_ = depth;
+      RaiseHighWater(metrics_.max_selected_depth, depth);
+    }
+  }
+
+  absl::Span<const PathStep> CollisionPath(const CollisionRecord& col) const {
+    return absl::MakeConstSpan(collision_paths_)
+        .subspan(col.path_offset, col.path_length);
+  }
+
+  void RecordCollision(absl::Span<const PathStep> path, int visit_count,
+                       int max_visit_count = 0) {
+    const size_t offset = collision_paths_.size();
+    collision_paths_.insert(collision_paths_.end(), path.begin(), path.end());
+    collisions_.push_back({.path_offset = offset,
+                           .path_length = path.size(),
+                           .visit_count = visit_count,
+                           .max_visit_count = max_visit_count});
+  }
+
+  void ReleaseRemainingFrames() {
+    while (!dfs_stack_.empty()) {
+      const DfsFrame frame = dfs_stack_.back();
+      dfs_stack_.pop_back();
+      assert(frame.parent_depth <= full_path_.size());
+      algorithm_.ReleasePathInFlight(
+          absl::MakeConstSpan(full_path_).first(frame.parent_depth),
+          static_cast<uint32_t>(frame.visit_count));
+      if (frame.incoming_step) {
+        algorithm_.graph_.ReleaseEdgeInFlight(
+            frame.incoming_step->key, frame.incoming_step->edge_index,
+            static_cast<uint32_t>(frame.visit_count));
       }
-      return false;
     }
-    if (in_flight_keys.contains(leaf_key)) {
-      collisions.push_back(
-          {.ancestor_path = full_path, .multivisit = 1, .max_visit = 0});
-      return false;
+  }
+
+  void CompleteOutOfOrder(int visit_count, typename P::BackupValue backup,
+                          size_t leaf_steps_count, TwoFoldContext two_fold) {
+    RecordDepth(full_path_.size());
+    if (!full_path_.empty() && visit_count > 1) {
+      RecordCollision(full_path_, visit_count - 1);
+    }
+    algorithm_.BackupPathSteps(full_path_, backup, leaf_steps_count, two_fold,
+                               metrics_);
+    ++stats_.out_of_order_completed_count;
+    ++budget_used_count_;
+  }
+
+  void StepFrame(const DfsFrame& frame, int round_limit) {
+    full_path_.resize(frame.parent_depth);
+    scratch_history_.Trim(root_.history.GetLength() +
+                          static_cast<int>(frame.parent_depth));
+    const bool is_root = !frame.incoming_step.has_value();
+    if (frame.incoming_step) {
+      full_path_.push_back(*frame.incoming_step);
+      scratch_history_.Append(frame.incoming_step->move);
     }
 
-    NodeEval eval =
-        DetectTerminal(scratch_history.GetPositions(), is_root_leaf);
-    if (eval.terminal != TerminalKind::kNonTerminal) {
-      const bool is_accepted = InsertNode(
-          leaf_key, eval,
-          MakeReachabilityFingerprint(scratch_history.Last().GetBoard()));
-      if (is_accepted) {
-        metrics.graph_nodes_created.fetch_add(1, std::memory_order_relaxed);
-        RaiseHighWater(metrics.graph_size_high_water, graph_.Size());
+    const NodeKey node_key =
+        is_root ? root_.key
+                : MakeNodeKey(scratch_history_, algorithm_.history_key_length_);
+
+    TwoFoldContext two_fold = frame.two_fold;
+    std::optional<typename P::EdgeStats> incoming_edge_stats =
+        frame.incoming_edge_stats;
+    if (!is_root) {
+      const Position& pos = scratch_history_.Last();
+      const int search_plies = static_cast<int>(full_path_.size());
+      if (!two_fold.first_step_index && pos.GetRepetitions() == 1 &&
+          search_plies >= 4 &&
+          search_plies >= pos.GetPliesSincePrevRepetition()) {
+        two_fold.first_step_index = full_path_.size();
+        two_fold.cycle_plies = pos.GetPliesSincePrevRepetition();
       }
-      metrics.terminal_visits.fetch_add(1, std::memory_order_relaxed);
-      const bool is_repetition = eval.terminal == TerminalKind::kRepetition;
-      const auto leaf_backup =
-          P::MakeLeafBackup(eval.leaf, IsExact(eval.terminal), is_repetition);
-      const auto backup = is_accepted
-                              ? P::MakeSkipBackup(leaf_backup)
-                              : graph_.BackupLeaf(leaf_key, leaf_backup)
-                                    .value_or(P::MakeStaleBackup(leaf_backup));
-      BackupIndexedPath(full_path, backup, is_accepted ? 0 : 1,
-                        first_two_fold_step_index, two_fold_cycle_plies,
-                        metrics);
-      ++ooo_count;
-      ++total_budget_used;
-      return true;
-    }
-
-    metrics.eval_requests.fetch_add(1, std::memory_order_relaxed);
-    assert(batch_out.leaves.size() < batch_out.leaves.capacity());
-    auto& leaf = batch_out.leaves.emplace_back();
-    leaf.key = leaf_key;
-    leaf.path = full_path;
-    leaf.recent_positions_count =
-        CopyRecentPositions(scratch_history, leaf.recent_positions);
-    leaf.is_root = is_root_leaf;
-    leaf.first_two_fold_step_index = first_two_fold_step_index;
-    leaf.two_fold_cycle_plies = two_fold_cycle_plies;
-    leaf.eval = std::move(eval);
-    leaf.eval.priors.resize(leaf.eval.moves.size());
-
-    if (backend == nullptr) {
-      in_flight_keys.insert(leaf_key);
-      ++total_budget_used;
-      return false;
-    }
-
-    if (!batch_out.computation) {
-      batch_out.computation = backend->CreateComputation();
-    }
-    const auto add_result = batch_out.computation->AddInput(
-        EvalPosition{.pos = leaf.recent_position_span(),
-                     .legal_moves = leaf.eval.moves},
-        EvalResultPtr{.q = &leaf.eval.leaf.q,
-                      .d = &leaf.eval.leaf.d,
-                      .m = &leaf.eval.leaf.m,
-                      .p = leaf.eval.priors});
-    if (add_result == BackendComputation::FETCHED_IMMEDIATELY) {
-      NodeEval cached_eval = std::move(leaf.eval);
-      batch_out.leaves.pop_back();
-      metrics.cache_hits.fetch_add(1, std::memory_order_relaxed);
-      SortByPrior(cached_eval);
-      const bool is_accepted = InsertNode(
-          leaf_key, cached_eval,
-          MakeReachabilityFingerprint(scratch_history.Last().GetBoard()));
-      if (is_accepted) {
-        metrics.graph_nodes_created.fetch_add(1, std::memory_order_relaxed);
-        RaiseHighWater(metrics.graph_size_high_water, graph_.Size());
+      if (two_fold.first_step_index &&
+          full_path_.size() == *two_fold.first_step_index) {
+        incoming_edge_stats.reset();
       }
-      const auto leaf_backup =
-          P::MakeLeafBackup(cached_eval.leaf, /*exact=*/false);
-      const auto backup = is_accepted
-                              ? P::MakeSkipBackup(leaf_backup)
-                              : graph_.BackupLeaf(leaf_key, leaf_backup)
-                                    .value_or(P::MakeStaleBackup(leaf_backup));
-      BackupIndexedPath(full_path, backup, is_accepted ? 0 : 1,
-                        first_two_fold_step_index, two_fold_cycle_plies,
-                        metrics);
-      ++ooo_count;
-      ++total_budget_used;
-      return true;
     }
 
-    in_flight_keys.insert(leaf_key);
-    ++total_budget_used;
-    return false;
-  };
+    ++selection_steps_count_;
+    int node_max_limit = frame.max_limit;
+    const auto selection = algorithm_.graph_.SelectEdgesForBatch(
+        node_key, algorithm_.params_, /*is_stop_at_proven=*/!is_root,
+        algorithm_.wave_clock_.load(std::memory_order_relaxed),
+        incoming_edge_stats,
+        is_root ? config_.remaining_playouts : kUnlimitedPlayouts,
+        frame.visit_count, node_max_limit, picked_edges_);
 
-  while (batch_out.leaves.size() < max_leaves && ooo_count < max_ooo &&
-         total_budget_used < config.visit_budget_remaining &&
-         collisions_left > 0 && !in_flight_keys.contains(root.key)) {
-    if (is_stopping()) break;
+    switch (selection.status) {
+      case BatchSelectResult<P>::kNodeMissing:
+        HandleMissingNode(node_key, is_root, frame, round_limit, two_fold);
+        return;
+      case BatchSelectResult<P>::kNodeTerminal: {
+        metrics_.terminal_visits.fetch_add(1, std::memory_order_relaxed);
+        const auto leaf = P::MakeLeafBackup(
+            TerminalValue(selection.terminal), IsExact(selection.terminal),
+            selection.terminal == TerminalKind::kRepetition);
+        CompleteOutOfOrder(frame.visit_count,
+                           algorithm_.graph_.BackupLeaf(node_key, leaf)
+                               .value_or(P::MakeStaleBackup(leaf)),
+                           /*leaf_steps_count=*/1, two_fold);
+        return;
+      }
+      case BatchSelectResult<P>::kNodeProven: {
+        metrics_.proven_visits.fetch_add(1, std::memory_order_relaxed);
+        const auto leaf = P::MakeLeafBackup(selection.value, /*exact=*/true);
+        CompleteOutOfOrder(frame.visit_count,
+                           algorithm_.graph_.BackupLeaf(node_key, leaf)
+                               .value_or(P::MakeStaleBackup(leaf)),
+                           /*leaf_steps_count=*/1, two_fold);
+        return;
+      }
+      case BatchSelectResult<P>::kNodeDiverged:
+        assert(!is_root);
+        CompleteOutOfOrder(frame.visit_count, selection.diverged_backup,
+                           /*leaf_steps_count=*/0, two_fold);
+        return;
+      case BatchSelectResult<P>::kEdgesPicked:
+        PushPickedChildren(node_key, node_max_limit, round_limit, two_fold);
+        return;
+    }
+  }
 
-    const size_t nn_leaves = batch_out.leaves.size();
-    if (config.is_early_exit_on_idle_eval && nn_leaves > 0 &&
-        config.active_eval_batches_count != nullptr &&
-        config.active_eval_batches_count->load(std::memory_order_relaxed) ==
-            0) {
-      break;
+  void HandleMissingNode(NodeKey node_key, bool is_root, const DfsFrame& frame,
+                         int round_limit, TwoFoldContext two_fold) {
+    RecordDepth(full_path_.size());
+    if (leaf_sink_.IsInFlight(node_key)) {
+      assert(!is_root);  // Outer loop stops once root is in flight.
+      RecordCollision(
+          full_path_, frame.visit_count,
+          UpsizeLimit(frame.visit_count, frame.max_limit, round_limit));
+      return;
+    }
+    if (frame.visit_count > 1) {
+      RecordCollision(full_path_, frame.visit_count - 1);
     }
 
-    const int round_limit = static_cast<int>(std::min<uint64_t>({
-        static_cast<uint64_t>(collisions_left),
-        static_cast<uint64_t>(max_leaves - nn_leaves),
-        static_cast<uint64_t>(max_ooo - ooo_count),
-        config.visit_budget_remaining - total_budget_used,
-    }));
-    if (round_limit <= 0) break;
+    NodeEval eval = DetectTerminal(scratch_history_.GetPositions(), is_root);
+    if (eval.terminal == TerminalKind::kNonTerminal) {
+      const PendingLeaf pending{
+          .key = node_key,
+          .path = full_path_,
+          .history = &scratch_history_,
+          .is_root = is_root,
+          .first_two_fold_step_index = two_fold.first_step_index,
+          .two_fold_cycle_plies = two_fold.cycle_plies,
+      };
+      absl::Cleanup release_on_throw = [&] {
+        algorithm_.ReleasePathInFlight(full_path_, /*visit_count=*/1);
+      };
+      const LeafSubmitResult result = leaf_sink_.SubmitLeaf(pending, eval);
+      std::move(release_on_throw).Cancel();
 
-    const size_t collisions_before_round = collisions.size();
-    const size_t ooo_before_round = ooo_count;
-
-    dfs_stack.clear();
-    dfs_stack.push_back(DfsFrame{
-        .parent_depth = 0,
-        .has_step = false,
-        .visit_count = round_limit,
-        .max_limit = std::numeric_limits<int>::max(),
-        .is_stop_picking = false,
-        .is_visit_child = false,
-        .incoming_edge_stats = std::nullopt,
-    });
-
-    while (!dfs_stack.empty()) {
-      const DfsFrame frame = dfs_stack.back();
-      dfs_stack.pop_back();
-
-      full_path.resize(frame.parent_depth);
-      scratch_history.Trim(root_history_length +
-                           static_cast<int>(frame.parent_depth));
-      if (frame.has_step) {
-        full_path.push_back(frame.incoming_step);
-        scratch_history.Append(frame.incoming_step.move);
+      if (result == LeafSubmitResult::kQueued) {
+        ++queued_leaves_count_;
+        ++budget_used_count_;
+        if (is_root) is_root_queued_ = true;
+        return;
       }
-      const NodeKey node_key =
-          frame.has_step ? MakeNodeKey(scratch_history, history_key_length_)
-                         : root.key;
-
-      std::optional<size_t> first_two_fold_step_index =
-          frame.first_two_fold_step_index;
-      int two_fold_cycle_plies = frame.two_fold_cycle_plies;
-      std::optional<typename P::EdgeStats> incoming_edge_stats =
-          frame.incoming_edge_stats;
-      if (frame.has_step) {
-        const Position& pos = scratch_history.Last();
-        const int search_plies = static_cast<int>(full_path.size());
-        if (!first_two_fold_step_index && pos.GetRepetitions() == 1 &&
-            search_plies >= 4 &&
-            search_plies >= pos.GetPliesSincePrevRepetition()) {
-          first_two_fold_step_index = full_path.size();
-          two_fold_cycle_plies = pos.GetPliesSincePrevRepetition();
-        }
-        if (first_two_fold_step_index &&
-            full_path.size() == *first_two_fold_step_index) {
-          incoming_edge_stats.reset();
-        }
+      if (result == LeafSubmitResult::kStopped) {
+        algorithm_.ReleasePathInFlight(full_path_, /*visit_count=*/1);
+        is_stopped_ = true;
+        return;
       }
+      assert(result == LeafSubmitResult::kCacheHit);
+    }
 
-      // Case 1: Stop-picking child emitted by parent's PickEdgesForBatch for an
-      // unvisited edge (in_flight == 1 reserved on `full_path.back()`).
-      if (frame.is_stop_picking) {
-        assert(frame.is_visit_child && frame.has_step);
-        if (frame.visit_count > 1) {
-          std::vector<PathStep> ancestors(full_path.begin(),
-                                          full_path.end() - 1);
-          collisions.push_back({.ancestor_path = std::move(ancestors),
-                                .multivisit = frame.visit_count - 1,
-                                .max_visit = 0});
-        }
+    if (PublishEvaluatedLeaf(
+            algorithm_, node_key, eval,
+            MakeReachabilityFingerprint(scratch_history_.Last().GetBoard()),
+            full_path_, two_fold.first_step_index, two_fold.cycle_plies,
+            metrics_)) {
+      ++stats_.out_of_order_completed_count;
+      ++budget_used_count_;
+    } else {
+      ++round_rejections_count_;
+    }
+  }
 
-        // Check if this unvisited edge transposes into an already-materialized
-        // graph node.
-        ++selection_steps_local;
-        int child_max_limit = frame.max_limit;
-        const auto selection = graph_.SelectEdgesForBatch(
-            node_key, params_, /*is_stop_at_proven=*/true,
-            wave_clock_.load(std::memory_order_relaxed), incoming_edge_stats,
-            kUnlimitedPlayouts, /*visits_to_distribute=*/1, child_max_limit,
-            picked_edges);
-        switch (selection.status) {
-          case BatchSelectResult<P>::kNodeMissing:
-            materialize_missing_leaf(node_key, /*is_root_leaf=*/false,
-                                     first_two_fold_step_index,
-                                     two_fold_cycle_plies);
-            break;
-          case BatchSelectResult<P>::kNodeTerminal: {
-            record_depth(full_path.size());
-            metrics.terminal_visits.fetch_add(1, std::memory_order_relaxed);
-            const bool is_repetition =
-                selection.terminal == TerminalKind::kRepetition;
-            const auto leaf_backup =
-                P::MakeLeafBackup(TerminalValue(selection.terminal),
-                                  IsExact(selection.terminal), is_repetition);
-            const auto backup = graph_.BackupLeaf(node_key, leaf_backup)
-                                    .value_or(P::MakeStaleBackup(leaf_backup));
-            BackupIndexedPath(full_path, backup, /*leaf_steps=*/1,
-                              first_two_fold_step_index, two_fold_cycle_plies,
-                              metrics);
-            ++ooo_count;
-            ++total_budget_used;
-            break;
-          }
-          case BatchSelectResult<P>::kNodeProven: {
-            record_depth(full_path.size());
-            metrics.proven_visits.fetch_add(1, std::memory_order_relaxed);
-            const auto leaf_backup = P::MakeLeafBackup(
-                selection.value, /*exact=*/true, /*is_repetition=*/false);
-            const auto backup = graph_.BackupLeaf(node_key, leaf_backup)
-                                    .value_or(P::MakeStaleBackup(leaf_backup));
-            BackupIndexedPath(full_path, backup, /*leaf_steps=*/1,
-                              first_two_fold_step_index, two_fold_cycle_plies,
-                              metrics);
-            ++ooo_count;
-            ++total_budget_used;
-            break;
-          }
-          case BatchSelectResult<P>::kNodeDiverged: {
-            record_depth(full_path.size());
-            BackupIndexedPath(full_path, selection.diverged_backup,
-                              /*leaf_steps=*/0, first_two_fold_step_index,
-                              two_fold_cycle_plies, metrics);
-            ++ooo_count;
-            ++total_budget_used;
-            break;
-          }
-          case BatchSelectResult<P>::kEdgesPicked: {
-            // Non-DAG policy or suppressed two-fold transposed into an
-            // already-materialized non-terminal node: continue descending with
-            // this 1 visit.
-            assert(picked_edges.size() == 1);
-            const auto& pick = picked_edges[0];
-            if (pick.is_stop_picking && !pick.is_visit_child) {
-              record_depth(full_path.size() + 1);
-              collisions.push_back({.ancestor_path = full_path,
-                                    .multivisit = 1,
-                                    .max_visit = 0});
-            } else {
-              dfs_stack.push_back(DfsFrame{
-                  .parent_depth = full_path.size(),
-                  .has_step = true,
-                  .incoming_step = {.key = node_key,
-                                    .move = pick.move,
-                                    .edge_index = pick.edge_index},
-                  .visit_count = 1,
-                  .max_limit = child_max_limit,
-                  .is_stop_picking = pick.is_stop_picking,
-                  .is_visit_child = pick.is_visit_child,
-                  .incoming_edge_stats = pick.incoming_edge_stats,
-                  .first_two_fold_step_index = first_two_fold_step_index,
-                  .two_fold_cycle_plies = two_fold_cycle_plies,
-              });
-            }
-            break;
-          }
-        }
+  void PushPickedChildren(NodeKey node_key, int node_max_limit, int round_limit,
+                          TwoFoldContext two_fold) {
+    assert(!picked_edges_.empty());
+    // Push in reverse so the highest-visit_count pick (index 0) is popped
+    // first.
+    for (auto it = picked_edges_.rbegin(); it != picked_edges_.rend(); ++it) {
+      const auto& pick = *it;
+      if (pick.is_stop_picking && !pick.is_visit_child) {
+        RecordDepth(full_path_.size() + 1);
+        RecordCollision(
+            full_path_, pick.visit_count,
+            UpsizeLimit(pick.visit_count, node_max_limit, round_limit));
         continue;
       }
 
-      // Case 2: Non-stop frame (root, or already-visited edge where `full_path`
-      // has `frame.visit_count` reserved on every step).
-      const bool is_root_node = !frame.has_step;
+      int child_visit_count = pick.visit_count;
+      int child_max_limit = node_max_limit;
+      if (pick.is_stop_picking) {
+        // Unvisited edge: PickEdgesForBatch reserved only 1 in_flight on
+        // `pick.edge_index`. Peel extra visits onto `full_path_` and cap
+        // `max_limit` at 1 so this edge can never be upsized above 1.
+        assert(pick.is_visit_child);
+        if (pick.visit_count > 1) {
+          RecordCollision(full_path_, pick.visit_count - 1);
+        }
+        child_visit_count = 1;
+        child_max_limit = 1;
+      }
 
-      ++selection_steps_local;
-      int node_max_limit = frame.max_limit;
-      const auto selection = graph_.SelectEdgesForBatch(
-          node_key, params_, /*is_stop_at_proven=*/!is_root_node,
-          wave_clock_.load(std::memory_order_relaxed), incoming_edge_stats,
-          is_root_node ? config.remaining_playouts : kUnlimitedPlayouts,
-          frame.visit_count, node_max_limit, picked_edges);
-
-      switch (selection.status) {
-        case BatchSelectResult<P>::kNodeMissing: {
-          if (is_root_node) {
-            materialize_missing_leaf(node_key, /*is_root_leaf=*/true,
-                                     first_two_fold_step_index,
-                                     two_fold_cycle_plies);
-            if (frame.visit_count > 1) {
-              collisions.push_back({.ancestor_path = {},
-                                    .multivisit = frame.visit_count - 1,
-                                    .max_visit = 0});
-            }
-          } else if (in_flight_keys.contains(node_key)) {
-            record_depth(full_path.size());
-            const int max_visit = (frame.visit_count == round_limit &&
-                                   frame.max_limit > frame.visit_count)
-                                      ? frame.max_limit
-                                      : 0;
-            collisions.push_back({.ancestor_path = full_path,
-                                  .multivisit = frame.visit_count,
-                                  .max_visit = max_visit});
-          } else {
-            if (frame.visit_count > 1) {
-              collisions.push_back({.ancestor_path = full_path,
-                                    .multivisit = frame.visit_count - 1,
-                                    .max_visit = 0});
-            }
-            materialize_missing_leaf(node_key, /*is_root_leaf=*/false,
-                                     first_two_fold_step_index,
-                                     two_fold_cycle_plies);
-          }
-          break;
-        }
-        case BatchSelectResult<P>::kNodeTerminal: {
-          record_depth(full_path.size());
-          if (!is_root_node && frame.visit_count > 1) {
-            collisions.push_back({.ancestor_path = full_path,
-                                  .multivisit = frame.visit_count - 1,
-                                  .max_visit = 0});
-          }
-          metrics.terminal_visits.fetch_add(1, std::memory_order_relaxed);
-          const bool is_repetition =
-              selection.terminal == TerminalKind::kRepetition;
-          const auto leaf_backup =
-              P::MakeLeafBackup(TerminalValue(selection.terminal),
-                                IsExact(selection.terminal), is_repetition);
-          const auto backup = graph_.BackupLeaf(node_key, leaf_backup)
-                                  .value_or(P::MakeStaleBackup(leaf_backup));
-          BackupIndexedPath(full_path, backup, /*leaf_steps=*/1,
-                            first_two_fold_step_index, two_fold_cycle_plies,
-                            metrics);
-          ++ooo_count;
-          ++total_budget_used;
-          break;
-        }
-        case BatchSelectResult<P>::kNodeProven: {
-          record_depth(full_path.size());
-          if (!is_root_node && frame.visit_count > 1) {
-            collisions.push_back({.ancestor_path = full_path,
-                                  .multivisit = frame.visit_count - 1,
-                                  .max_visit = 0});
-          }
-          metrics.proven_visits.fetch_add(1, std::memory_order_relaxed);
-          const auto leaf_backup = P::MakeLeafBackup(
-              selection.value, /*exact=*/true, /*is_repetition=*/false);
-          const auto backup = graph_.BackupLeaf(node_key, leaf_backup)
-                                  .value_or(P::MakeStaleBackup(leaf_backup));
-          BackupIndexedPath(full_path, backup, /*leaf_steps=*/1,
-                            first_two_fold_step_index, two_fold_cycle_plies,
-                            metrics);
-          ++ooo_count;
-          ++total_budget_used;
-          break;
-        }
-        case BatchSelectResult<P>::kNodeDiverged: {
-          assert(!is_root_node);
-          record_depth(full_path.size());
-          if (frame.visit_count > 1) {
-            collisions.push_back({.ancestor_path = full_path,
-                                  .multivisit = frame.visit_count - 1,
-                                  .max_visit = 0});
-          }
-          BackupIndexedPath(full_path, selection.diverged_backup,
-                            /*leaf_steps=*/0, first_two_fold_step_index,
-                            two_fold_cycle_plies, metrics);
-          ++ooo_count;
-          ++total_budget_used;
-          break;
-        }
-        case BatchSelectResult<P>::kEdgesPicked: {
-          assert(!picked_edges.empty());
-          // Push children in reverse order so the highest-visit_count child
-          // (index 0) is popped and processed first. Pure collisions are
-          // recorded directly against `full_path` (all ancestors above this
-          // node, excluding the colliding edge which took 0 in_flight).
-          for (auto it = picked_edges.rbegin(); it != picked_edges.rend();
-               ++it) {
-            const auto& pick = *it;
-            if (pick.is_stop_picking && !pick.is_visit_child) {
-              record_depth(full_path.size() + 1);
-              const int max_visit = (pick.visit_count == round_limit &&
-                                     node_max_limit > pick.visit_count)
-                                        ? node_max_limit
-                                        : 0;
-              collisions.push_back({.ancestor_path = full_path,
-                                    .multivisit = pick.visit_count,
-                                    .max_visit = max_visit});
-            } else {
-              dfs_stack.push_back(DfsFrame{
-                  .parent_depth = full_path.size(),
-                  .has_step = true,
-                  .incoming_step = {.key = node_key,
+      dfs_stack_.push_back(DfsFrame{
+          .parent_depth = full_path_.size(),
+          .incoming_step = PathStep{.key = node_key,
                                     .move = pick.move,
                                     .edge_index = pick.edge_index},
-                  .visit_count = pick.visit_count,
-                  .max_limit = node_max_limit,
-                  .is_stop_picking = pick.is_stop_picking,
-                  .is_visit_child = pick.is_visit_child,
-                  .incoming_edge_stats = pick.incoming_edge_stats,
-                  .first_two_fold_step_index = first_two_fold_step_index,
-                  .two_fold_cycle_plies = two_fold_cycle_plies,
-              });
-            }
-          }
-          break;
-        }
-      }
-    }
-
-    // Match dag_classic/search.cc:1460-1502:
-    // If any OOO visit completed in this round, revert all collisions added in
-    // this round so the next round sees the updated tree without stale
-    // collisions; otherwise upsize single-root-path collisions onto ancestor
-    // in_flight and deduct from collisions_left.
-    if (ooo_count > ooo_before_round) {
-      for (size_t i = collisions_before_round; i < collisions.size(); ++i) {
-        CancelCollisionPath(collisions[i].ancestor_path,
-                            collisions[i].multivisit);
-      }
-      collisions.resize(collisions_before_round);
-    } else {
-      for (size_t i = collisions_before_round; i < collisions.size(); ++i) {
-        auto& col = collisions[i];
-        const int extra =
-            std::min(col.max_visit, collisions_left) - col.multivisit;
-        if (extra > 0) {
-          col.multivisit += extra;
-          for (const PathStep& step : col.ancestor_path) {
-            graph_.AddEdgeInFlight(step.key, step.edge_index,
-                                   static_cast<uint32_t>(extra));
-          }
-        }
-        ++batch_out.collision_events_count;
-        batch_out.collision_visits_count += static_cast<size_t>(col.multivisit);
-        collisions_left -= col.multivisit;
-      }
+          .visit_count = child_visit_count,
+          .max_limit = child_max_limit,
+          .incoming_edge_stats = pick.incoming_edge_stats,
+          .two_fold = two_fold,
+      });
     }
   }
 
-  scratch_history.Trim(root_history_length);
-  batch_out.out_of_order_completed_count = ooo_count;
-}
+  PolicyAlgorithm& algorithm_;
+  const VisitOrigin& root_;
+  const BatchGatherConfig& config_;
+  PositionHistory& scratch_history_;
+  LeafSink& leaf_sink_;
+  Metrics& metrics_;
+
+  std::vector<DfsFrame> dfs_stack_;
+  std::vector<PathStep> full_path_;
+  std::vector<BatchEdgePick<P>> picked_edges_;
+  std::vector<CollisionRecord> collisions_;
+  std::vector<PathStep> collision_paths_;
+
+  BatchGatherStats stats_{};
+  size_t queued_leaves_count_ = 0;
+  uint64_t budget_used_count_ = 0;
+  size_t round_rejections_count_ = 0;
+  size_t selection_steps_count_ = 0;
+  size_t max_selected_depth_ = 0;
+  bool is_root_queued_ = false;
+  bool is_stopped_ = false;
+};
 
 template <typename P>
-void PolicyAlgorithm<P>::FillThinkingInfo(const VisitOrigin& root,
-                                          ThinkingInfo& info) const {
-  info.pv.clear();
-  auto node = graph_.SnapshotNode(root.key);
-  if (!node) return;
-  P::FillThinkingInfo(*node, params_, info);
-  PositionHistory history = root.history;
-  absl::flat_hash_set<NodeKey> seen{root.key};
-  while (node && info.pv.size() < kMaxPvLength &&
-         node->terminal == TerminalKind::kNonTerminal &&
-         !node->edges().empty()) {
-    const Move move = P::GetBestMove(*node, params_);
-    Move uci_move = move;
-    // Graph moves are from the side-to-move's perspective; UCI is not.
-    if (history.IsBlackToMove()) uci_move.Flip();
-    info.pv.push_back(uci_move);
-    history.Append(move);
-    const NodeKey key = MakeNodeKey(history, history_key_length_);
-    if (!seen.insert(key).second) break;
-    node = graph_.SnapshotNode(key);
+BatchGatherStats PolicyAlgorithm<P>::GatherBatch(
+    const VisitOrigin& root, const BatchGatherConfig& config,
+    PositionHistory& scratch_history, LeafSink& leaf_sink, Metrics& metrics) {
+  if (config.target_batch_size == 0 || config.visit_budget_remaining == 0) {
+    return {};
   }
-}
-
-template <typename P>
-NodeSummary PolicyAlgorithm<P>::GetNodeSummary(NodeKey key) const {
-  const auto node = graph_.SnapshotNode(key);
-  if (!node) return {};
-  const auto edges = node->edges();
-  const auto tried = node->tried();
-  NodeSummary summary{
-      .materialized = true,
-      .visits = node->stats.visits,
-      .edges = edges.size(),
-      .decided = P::IsNodeDecided(*node, params_),
-  };
-  if (edges.empty()) return summary;
-
-  const size_t best_index = P::GetBestMoveIndex(*node, params_);
-  summary.best_move = edges[best_index].move;
-  summary.best_edge_visits =
-      best_index < tried.size() ? tried[best_index].stats.visits : 0;
-
-  // Under StickyEndgames, proven-lost edges cannot overtake a non-lost best
-  // move by gaining visits, so exclude them from smart-pruning contention.
-  const auto is_proven_loss = [&](size_t index) {
-    return params_.sticky_endgames && index < tried.size() &&
-           tried[index].stats.bounds.Proven() &&
-           tried[index].stats.bounds.lower < 0;
-  };
-  const bool exclude_proven_losses = !is_proven_loss(best_index);
-  for (size_t i = 0; i < tried.size(); ++i) {
-    if (i == best_index || (exclude_proven_losses && is_proven_loss(i))) {
-      continue;
-    }
-    summary.second_edge_visits =
-        std::max<uint64_t>(summary.second_edge_visits, tried[i].stats.visits);
-  }
-  return summary;
-}
-
-template <typename P>
-size_t PolicyAlgorithm<P>::Evict(size_t max, NodeKey keep, uint64_t root_fp,
-                                 Metrics* metrics) {
-  const size_t size = graph_.Size();
-  if (size == 0 || max == 0) return 0;
-  constexpr double kMinEvictFraction = 0.02;
-  const double fraction =
-      std::clamp(static_cast<double>(max) / size, kMinEvictFraction, 1.0);
-  const size_t evicted = graph_.EvictNodes(
-      max, fraction, wave_clock_.load(std::memory_order_relaxed), root_fp,
-      keep);
-  if (metrics && evicted > 0) metrics->nodes_evicted.fetch_add(evicted);
-  return evicted;
-}
-
-template <typename P>
-size_t PolicyAlgorithm<P>::EvictUnreachable(
-    size_t max, NodeKey keep, uint64_t root_fp, Metrics* metrics,
-    const std::atomic<bool>& is_stopping) {
-  if (graph_.Size() == 0 || max == 0) return 0;
-  const size_t evicted =
-      graph_.EvictUnreachableNodes(max, root_fp, keep, is_stopping);
-  if (metrics && evicted > 0) metrics->nodes_evicted.fetch_add(evicted);
-  return evicted;
-}
-
-template <typename P>
-void PolicyAlgorithm<P>::BackupIndexedPath(
-    absl::Span<const PathStep> path, typename P::BackupValue backup,
-    size_t leaf_steps, std::optional<size_t> first_two_fold_step_index,
-    int two_fold_cycle_plies, Metrics& metrics) {
-  RaiseHighWater(metrics.max_depth, path.size() + 1);
-  metrics.backup_node_steps.fetch_add(path.size() + leaf_steps,
-                                      std::memory_order_relaxed);
-  TickWaveVisit();
-  for (size_t step_index = path.size(); step_index-- > 0;) {
-    if (first_two_fold_step_index &&
-        step_index + 1 == *first_two_fold_step_index &&
-        !(params_.sticky_endgames && backup.bounds.Proven())) {
-      metrics.two_fold_visits.fetch_add(1, std::memory_order_relaxed);
-      backup = P::MakeRepetitionBackup(
-          static_cast<float>(two_fold_cycle_plies) + 1.0f);
-    }
-    const PathStep& step = path[step_index];
-    backup = graph_.BackupThroughEdgeByIndex(step.key, step.edge_index, backup);
-  }
+  BatchGatherer gatherer(*this, root, config, scratch_history, leaf_sink,
+                         metrics);
+  return gatherer.Run();
 }
 
 }  // namespace lczero::lc5

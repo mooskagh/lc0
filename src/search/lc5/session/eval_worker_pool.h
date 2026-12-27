@@ -33,7 +33,6 @@
 #include <thread>
 #include <vector>
 
-#include "search/lc5/batch_gather.h"
 #include "search/lc5/metrics.h"
 #include "search/lc5/session/messages.h"
 #include "search/lc5/session/work_queue.h"

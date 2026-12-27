@@ -253,6 +253,7 @@ class ControlledBackend final : public Backend {
             .maximum_batch_size = maximum_batch_size_};
   }
   std::unique_ptr<BackendComputation> CreateComputation() override {
+    computations_created_count.fetch_add(1, std::memory_order_relaxed);
     return std::make_unique<Computation>(*this);
   }
   bool WaitForInputs(size_t count) {
@@ -280,6 +281,7 @@ class ControlledBackend final : public Backend {
   float q = 0.25f;
   std::atomic<size_t> inputs{0};
   std::atomic<size_t> computes{0};
+  std::atomic<size_t> computations_created_count{0};
   // Protected by mutex_ while writing; tests read after the session joins.
   std::vector<size_t> history_sizes;
   std::vector<size_t> batch_sizes;
@@ -772,20 +774,39 @@ TEST(Lc5SearchTest, TwoFoldDrawBacksUpToRoot) {
     cur.history.Append(move);
     cur.key = MakeNodeKey(cur.history, 7);
   }
+  struct RecordedLeaf {
+    NodeKey key{};
+    std::vector<PathStep> path{};
+    std::optional<size_t> first_two_fold_step_index{};
+    int two_fold_cycle_plies = 0;
+  };
+  class RecordingLeafSink final : public LeafSink {
+   public:
+    LeafSubmitResult SubmitLeaf(const PendingLeaf& pending,
+                                NodeEval&) override {
+      leaves.push_back({
+          .key = pending.key,
+          .path = {pending.path.begin(), pending.path.end()},
+          .first_two_fold_step_index = pending.first_two_fold_step_index,
+          .two_fold_cycle_plies = pending.two_fold_cycle_plies,
+      });
+      return LeafSubmitResult::kQueued;
+    }
+    std::vector<RecordedLeaf> leaves;
+  };
+
   Metrics metrics;
   PositionHistory scratch = origins.front().history;
-  absl::flat_hash_set<NodeKey> in_flight_keys;
-  GatheredBatch batch;
+  RecordingLeafSink leaf_sink;
   const BatchGatherConfig config{
       .target_batch_size = 1,
       .max_out_of_order_count = 1,
       .visit_budget_remaining = 1,
       .remaining_playouts = 100,
   };
-  engine->GatherBatch(origins.front(), config, /*backend=*/nullptr, scratch,
-                      in_flight_keys, batch, metrics);
-  ASSERT_EQ(batch.leaves.size(), 1u);
-  const auto& leaf = batch.leaves[0];
+  engine->GatherBatch(origins.front(), config, scratch, leaf_sink, metrics);
+  ASSERT_EQ(leaf_sink.leaves.size(), 1u);
+  const auto& leaf = leaf_sink.leaves[0];
   ASSERT_EQ(leaf.path.size(), kNodes);
   EXPECT_EQ(leaf.key, cur.key);
   engine->BackupPath(leaf.path, draw, metrics, TerminalKind::kNonTerminal,
@@ -1335,12 +1356,13 @@ TEST(Lc5SearchTest, AbortDuringRespondBestMoveDoesNotMutateTimeManager) {
       inner_->Configure(options, backend);
     }
     void Clear() override { inner_->Clear(); }
-    void GatherBatch(const VisitOrigin& root, const BatchGatherConfig& config,
-                     Backend* backend, PositionHistory& scratch_history,
-                     absl::flat_hash_set<NodeKey>& in_flight_keys,
-                     GatheredBatch& batch_out, Metrics& metrics) override {
-      inner_->GatherBatch(root, config, backend, scratch_history,
-                          in_flight_keys, batch_out, metrics);
+    BatchGatherStats GatherBatch(const VisitOrigin& root,
+                                 const BatchGatherConfig& config,
+                                 PositionHistory& scratch_history,
+                                 LeafSink& leaf_sink,
+                                 Metrics& metrics) override {
+      return inner_->GatherBatch(root, config, scratch_history, leaf_sink,
+                                 metrics);
     }
     void BackupPath(absl::Span<const PathStep> path, const VisitValue& value,
                     Metrics& metrics, TerminalKind terminal,
@@ -1815,10 +1837,12 @@ TEST(Lc5SearchTest, SingleActiveVisitWithCachedEvaluationsDoesNotHang) {
     }
 
     std::unique_ptr<BackendComputation> CreateComputation() override {
+      computations_created_count.fetch_add(1, std::memory_order_relaxed);
       return std::make_unique<DummyComputation>(computes);
     }
 
     std::atomic<size_t> computes{0};
+    std::atomic<size_t> computations_created_count{0};
 
    private:
     class DummyComputation final : public BackendComputation {
@@ -1854,6 +1878,57 @@ TEST(Lc5SearchTest, SingleActiveVisitWithCachedEvaluationsDoesNotHang) {
   session.Wait();
   ExpectIdleFinalOutput(responder, 1000);
   EXPECT_GT(CommentMetric(responder.thinking.back(), "cache"), 0u);
+  EXPECT_EQ(backend.computes.load(), 0u);
+  EXPECT_EQ(backend.computations_created_count.load(), 0u);
+  ExpectNoLeakedReservations(*engine);
+}
+
+TEST(Lc5SearchTest, TerminalOnlySearchDoesNotCreateBackendComputation) {
+  // Checkmate root: every visit resolves inline as a terminal without ever
+  // calling Backend::CreateComputation().
+  auto engine = MakeTestEngine();
+  ControlledBackend backend;
+  RecordingResponder responder;
+  const auto root = Origin("7k/6Q1/5K2/8/8/8/8/8 b - - 0 1");
+  SearchSession session(engine.get(), &backend, &responder, TestSettings(),
+                        TimeManager::MoveBudget{}, root, GoParams{.nodes = 8},
+                        std::chrono::steady_clock::now());
+  session.Start();
+  session.Wait();
+  ExpectIdleFinalOutput(responder, 8);
+  EXPECT_EQ(backend.computations_created_count.load(), 0u);
+  EXPECT_EQ(backend.inputs.load(), 0u);
+  EXPECT_EQ(backend.computes.load(), 0u);
+  ExpectNoLeakedReservations(*engine);
+}
+
+TEST(Lc5SearchTest, AbortMidGatherCancelsLeavesWithoutLeakingReservations) {
+  constexpr std::string_view kWideFen =
+      "kr6/pp6/3Q4/1Q2Q2Q/8/2Q2Q2/1Q4Q1/3RK3 w - - 0 1";
+  auto engine = MakeTestEngine();
+  ControlledBackend backend(ControlledBackend::Cache::kNone, /*blocked=*/false,
+                            /*maximum_batch_size=*/8);
+  backend.blocked_input = 2;
+  RecordingResponder responder;
+  const auto root = Origin(kWideFen);
+  InsertUniformRootChildren(*engine, root, 8);
+  auto settings = TestSettings();
+  settings.minibatch_size = 8;
+  // Disable collision scaling so round 1 fans out all 8 children onto the DFS
+  // stack at once, exercising mid-round stop + remaining-frame rollback.
+  settings.max_collision_visits_scaling_end = 0;
+  SearchSession session(engine.get(), &backend, &responder, settings,
+                        TimeManager::MoveBudget{}, root,
+                        GoParams{.nodes = 100, .infinite = true},
+                        std::chrono::steady_clock::now());
+  session.Start();
+  const bool arrived = backend.input.WaitForArrival();
+  session.Abort();
+  backend.Release();
+  session.Wait();
+  ASSERT_TRUE(arrived);
+  EXPECT_TRUE(responder.bestmoves.empty());
+  EXPECT_EQ(backend.inputs.load(), 2u);
   EXPECT_EQ(backend.computes.load(), 0u);
   ExpectNoLeakedReservations(*engine);
 }

@@ -42,7 +42,6 @@
 #include "chess/callbacks.h"
 #include "chess/uciloop.h"
 #include "neural/backend.h"
-#include "search/lc5/batch_gather.h"
 #include "search/lc5/eviction_worker.h"
 #include "search/lc5/metrics.h"
 #include "search/lc5/search_algorithm.h"

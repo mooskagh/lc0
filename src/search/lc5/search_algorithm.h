@@ -27,7 +27,6 @@
 
 #pragma once
 
-#include <absl/container/flat_hash_set.h>
 #include <absl/types/span.h>
 
 #include <atomic>
@@ -73,15 +72,15 @@ class SearchAlgorithm {
   // Drops the whole graph; called while idle.
   virtual void Clear() = 0;
 
-  // Gathers up to `config.target_batch_size` unmaterialized leaves into
-  // `batch_out` using multivisit DFS with ancestor collision upsizing, inline
-  // out-of-order completions, and batch-scoped collision cancellation before
-  // returning. `scratch_history` is reused across calls via Trim().
-  virtual void GatherBatch(const VisitOrigin& root,
-                           const BatchGatherConfig& config, Backend* backend,
-                           PositionHistory& scratch_history,
-                           absl::flat_hash_set<NodeKey>& in_flight_keys,
-                           GatheredBatch& batch_out, Metrics& metrics) = 0;
+  // Gathers up to `config.target_batch_size` unmaterialized non-terminal leaves
+  // into `leaf_sink` using multivisit DFS with ancestor collision upsizing,
+  // inline out-of-order completions, and batch-scoped collision cancellation
+  // before returning. `scratch_history` is reused across calls via Trim().
+  virtual BatchGatherStats GatherBatch(const VisitOrigin& root,
+                                       const BatchGatherConfig& config,
+                                       PositionHistory& scratch_history,
+                                       LeafSink& leaf_sink,
+                                       Metrics& metrics) = 0;
   // Backs up `value` along `path` after InsertNode (O(1) per ply via
   // edge_index), releasing all edge reservations. When
   // `first_two_fold_step_index` is set, real values back up below that ply and
@@ -122,5 +121,26 @@ class SearchAlgorithm {
                                   Metrics* metrics,
                                   const std::atomic<bool>& is_stopping) = 0;
 };
+
+// Installs `eval` at `key` (sorting non-terminal priors first) and backs up
+// along `path`, or records a rejected publication and cancels `path` if `key`
+// is already materialized. Returns true if the node was inserted and backed up.
+inline bool PublishEvaluatedLeaf(
+    SearchAlgorithm& algorithm, NodeKey key, NodeEval& eval,
+    uint64_t reachability_fp, absl::Span<const PathStep> path,
+    std::optional<size_t> first_two_fold_step_index, int two_fold_cycle_plies,
+    Metrics& metrics) {
+  if (!eval.moves.empty()) SortByPrior(eval);
+  if (!algorithm.InsertNode(key, eval, reachability_fp)) {
+    metrics.publications_rejected.fetch_add(1, std::memory_order_relaxed);
+    algorithm.CancelPath(path);
+    return false;
+  }
+  metrics.graph_nodes_created.fetch_add(1, std::memory_order_relaxed);
+  RaiseHighWater(metrics.graph_size_high_water, algorithm.GetGraphSize());
+  algorithm.BackupPath(path, eval.leaf, metrics, eval.terminal,
+                       first_two_fold_step_index, two_fold_cycle_plies);
+  return true;
+}
 
 }  // namespace lczero::lc5
