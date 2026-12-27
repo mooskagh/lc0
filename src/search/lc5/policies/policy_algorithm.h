@@ -129,29 +129,48 @@ class PolicyAlgorithm final : public SearchAlgorithm {
   void FillThinkingInfo(const VisitOrigin& root,
                         ThinkingInfo& info) const override {
     info.pv.clear();
-    auto node = graph_.SnapshotNode(root.key);
-    if (!node) return;
-    P::FillThinkingInfo(*node, params_, info);
+    const auto best_move_if_expandable =
+        [&](const Node<P>& node) -> std::optional<Move> {
+      if (node.terminal() != TerminalKind::kNonTerminal ||
+          node.edges().empty()) {
+        return std::nullopt;
+      }
+      return P::GetBestMove(node, params_);
+    };
+
+    std::optional<Move> next_move =
+        graph_
+            .ReadNode(root.key,
+                      [&](const Node<P>& node) {
+                        P::FillThinkingInfo(node, params_, info);
+                        return best_move_if_expandable(node);
+                      })
+            .value_or(std::nullopt);
+    if (!next_move) return;
+
     PositionHistory history = root.history;
     absl::flat_hash_set<NodeKey> seen{root.key};
-    while (node && info.pv.size() < kMaxPvLength &&
-           node->terminal() == TerminalKind::kNonTerminal &&
-           !node->edges().empty()) {
-      const Move move = P::GetBestMove(*node, params_);
-      Move uci_move = move;
+    while (next_move) {
+      Move uci_move = *next_move;
       // Graph moves are from the side-to-move's perspective; UCI is not.
       if (history.IsBlackToMove()) uci_move.Flip();
       info.pv.push_back(uci_move);
-      history.Append(move);
+      if (info.pv.size() >= kMaxPvLength) break;
+      history.Append(*next_move);
       const NodeKey key = MakeNodeKey(history, history_key_length_);
       if (!seen.insert(key).second) break;
-      node = graph_.SnapshotNode(key);
+      next_move =
+          graph_.ReadNode(key, best_move_if_expandable).value_or(std::nullopt);
     }
   }
 
   NodeSummary GetNodeSummary(NodeKey key) const override {
-    const auto node = graph_.SnapshotNode(key);
-    return node ? P::MakeNodeSummary(*node, params_) : NodeSummary{};
+    return graph_
+        .ReadNode(key,
+                  [&](const Node<P>& node) {
+                    return P::MakeNodeSummary(node, params_);
+                  })
+        .value_or(NodeSummary{});
   }
 
   size_t GetGraphSize() const override { return graph_.Size(); }

@@ -85,30 +85,13 @@ inline bool PreferOnTie(const LegalEdge& a, const LegalEdge& b) {
 template <typename P>
 struct Node {
   Node() = default;
-  Node(const Node& other) { *this = other; }
+  ~Node() = default;
+  Node(const Node&) = delete;
+  Node& operator=(const Node&) = delete;
   Node(Node&& other) noexcept { *this = std::move(other); }
-  Node& operator=(const Node& other) {
-    if (this == &other) return *this;
-    stats = other.stats;
-    in_flight_ = other.in_flight_;
-    reachability_fp_ = other.reachability_fp_;
-    wave_clock_ = other.wave_clock_;
-    terminal_ = other.terminal_;
-    if (auto dst = AllocateEdges(other.edges_count_); !dst.empty()) {
-      std::copy_n(other.edges_data_.get(), dst.size(), dst.data());
-    }
-    tried_data_ = other.tried_count_
-                      ? std::make_unique<TriedEdge<P>[]>(other.tried_count_)
-                      : nullptr;
-    tried_count_ = tried_capacity_ = other.tried_count_;
-    if (tried_count_ > 0) {
-      std::copy_n(other.tried_data_.get(), tried_count_, tried_data_.get());
-    }
-    return *this;
-  }
   Node& operator=(Node&& other) noexcept {
     if (this == &other) return *this;
-    stats = other.stats;
+    stats = std::move(other.stats);
     in_flight_ = std::exchange(other.in_flight_, 0);
     reachability_fp_ = other.reachability_fp_;
     wave_clock_ = other.wave_clock_;

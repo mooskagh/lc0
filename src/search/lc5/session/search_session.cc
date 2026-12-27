@@ -173,10 +173,6 @@ SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
       start_time_(start_time),
       time_budget_(std::move(time_budget)),
       may_stop_early_(!go_params.infinite && !go_params.ponder),
-      root_visits_at_start_([&] {
-        algorithm_->PrepareRoot(root_.key);
-        return algorithm_->GetNodeSummary(root_.key).visits;
-      }()),
       scratch_history_(root_.history),
       eval_workers_({.settings = settings_,
                      .is_stopping = is_stopping_,
@@ -190,7 +186,9 @@ SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
           .max_graph_size = settings_.graph_node_limit,
           .metrics = &metrics_,
       }) {
+  algorithm_->PrepareRoot(root_.key);
   const NodeSummary root_summary = algorithm_->GetNodeSummary(root_.key);
+  root_visits_at_start_ = root_summary.visits;
   node_limit_.store(GetNodeLimit(go_params, root_summary),
                     std::memory_order_relaxed);
   scratch_history_.Reserve(root_.history.GetLength() + 256);
@@ -229,8 +227,8 @@ void SearchSession::CapNodeLimit(uint64_t cap) {
 
 void SearchSession::Stop() {
   is_stop_requested_.store(true, std::memory_order_release);
-  if (algorithm_->GetNodeSummary(root_.key).materialized &&
-      (root_visits_at_start_ > 0 || metrics_.visits_completed.load() > 0)) {
+  if ((root_visits_at_start_ > 0 || metrics_.visits_completed.load() > 0) &&
+      algorithm_->GetNodeSummary(root_.key).materialized) {
     RequestStop();
   } else {
     CapNodeLimit(1);
@@ -262,23 +260,24 @@ void SearchSession::RunControllerWorkerBlocking() {
       first_visit_time_ = now;
     }
 
-    if (!IsStopping() && (is_stop_requested_.load(std::memory_order_acquire) ||
-                          time_budget_.ShouldStop(now))) {
-      CapNodeLimit(1);
-    }
     if (!IsStopping()) {
+      if (is_stop_requested_.load(std::memory_order_acquire) ||
+          time_budget_.ShouldStop(now)) {
+        CapNodeLimit(1);
+      }
       const auto remaining_visits =
           first_visit_time_
               ? time_budget_.EstimateRemainingVisits(
                     metrics_.visits_completed.load(), *first_visit_time_, now)
               : std::nullopt;
-      if (ShouldStop(now, remaining_visits)) {
+      const NodeSummary root = algorithm_->GetNodeSummary(root_.key);
+      if (ShouldStop(root, now, remaining_visits)) {
         RequestStop();
       } else {
         estimated_remaining_playouts_.store(
             remaining_visits.value_or(kUnlimitedPlayouts),
             std::memory_order_relaxed);
-        MaybeOutputInfo(now, next_info);
+        MaybeOutputInfo(root, now, next_info);
       }
     }
     if (IsStopping() && !is_responded) {
@@ -300,9 +299,9 @@ void SearchSession::RunControllerWorkerBlocking() {
   }
 }
 
-void SearchSession::MaybeOutputInfo(steady_clock::time_point now,
+void SearchSession::MaybeOutputInfo(const NodeSummary& root,
+                                    steady_clock::time_point now,
                                     steady_clock::time_point& next_info) {
-  const NodeSummary root = algorithm_->GetNodeSummary(root_.key);
   const int depth = static_cast<int>(metrics_.max_depth.load());
   const int seldepth = static_cast<int>(metrics_.max_selected_depth.load());
   const bool is_changed = root.materialized && (depth > 0 || seldepth > 0) &&
@@ -318,9 +317,9 @@ void SearchSession::MaybeOutputInfo(steady_clock::time_point now,
   next_info = now + kInfoInterval;
 }
 
-bool SearchSession::ShouldStop(steady_clock::time_point now,
+bool SearchSession::ShouldStop(const NodeSummary& root,
+                               steady_clock::time_point now,
                                std::optional<uint64_t> remaining_visits) const {
-  const NodeSummary root = algorithm_->GetNodeSummary(root_.key);
   if (!root.materialized) return false;
   if (root_visits_at_start_ == 0 && metrics_.visits_completed.load() == 0) {
     return false;

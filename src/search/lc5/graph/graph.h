@@ -39,8 +39,10 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <optional>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -156,7 +158,31 @@ class GameGraph {
 
   size_t Size() const { return size_.load(std::memory_order_relaxed); }
   uint32_t GetNodeVisits(NodeKey key) const;
-  std::optional<Node> SnapshotNode(NodeKey key) const;
+
+  // Invokes `fn(const Node&)` while holding the node's shard lock if `key` is
+  // present. Returns `bool` (whether found) when `fn` returns `void`, or
+  // `std::optional<R>` (by value; `std::nullopt` if absent) otherwise.
+  //
+  // `fn` must be fast, must not escape pointers or spans referencing the node,
+  // and must not call back into this `GameGraph` (the shard mutex is
+  // non-recursive).
+  template <std::invocable<const Node&> Fn>
+  auto ReadNode(NodeKey key, Fn&& fn) const {
+    using R = std::remove_cvref_t<std::invoke_result_t<Fn, const Node&>>;
+    const auto& shard = ShardFor(key);
+    absl::MutexLock lock(shard.mutex);
+    const Node* node = FindOrNull(shard.nodes, key);
+    if constexpr (std::is_void_v<R>) {
+      if (!node) return false;
+      std::invoke(std::forward<Fn>(fn), *node);
+      return true;
+    } else {
+      if (!node) return std::optional<R>{std::nullopt};
+      return std::optional<R>{std::in_place,
+                              std::invoke(std::forward<Fn>(fn), *node)};
+    }
+  }
+
   void Clear();
 
   // Inserts a new node initialized from `eval` (counting `eval.leaf` as its
@@ -281,19 +307,9 @@ class GameGraph {
 
 template <GraphPolicy P>
 uint32_t GameGraph<P>::GetNodeVisits(NodeKey key) const {
-  const auto& shard = ShardFor(key);
-  absl::MutexLock lock(shard.mutex);
-  const Node* node = FindOrNull(shard.nodes, key);
-  return node ? P::GetNodeVisits(node->stats) : 0;
-}
-
-template <GraphPolicy P>
-std::optional<Node<P>> GameGraph<P>::SnapshotNode(NodeKey key) const {
-  const auto& shard = ShardFor(key);
-  absl::MutexLock lock(shard.mutex);
-  const Node* node = FindOrNull(shard.nodes, key);
-  if (!node) return std::nullopt;
-  return *node;
+  return ReadNode(key,
+                  [](const Node& node) { return P::GetNodeVisits(node.stats); })
+      .value_or(0);
 }
 
 template <GraphPolicy P>

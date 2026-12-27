@@ -92,9 +92,11 @@ class SearchSession {
   void CapNodeLimit(uint64_t cap);
 
   // Controller helpers.
-  bool ShouldStop(std::chrono::steady_clock::time_point now,
+  bool ShouldStop(const NodeSummary& root,
+                  std::chrono::steady_clock::time_point now,
                   std::optional<uint64_t> remaining_visits) const;
-  void MaybeOutputInfo(std::chrono::steady_clock::time_point now,
+  void MaybeOutputInfo(const NodeSummary& root,
+                       std::chrono::steady_clock::time_point now,
                        std::chrono::steady_clock::time_point& next_info);
   std::chrono::steady_clock::time_point NextWakeup(
       std::chrono::steady_clock::time_point now,
@@ -128,7 +130,7 @@ class SearchSession {
   Move last_best_move_{};
 
   // Counters and gatherer state.
-  const uint64_t root_visits_at_start_;
+  uint64_t root_visits_at_start_ = 0;
   Metrics metrics_;
   std::atomic<size_t> leaves_in_flight_count_{0};
 
