@@ -364,8 +364,8 @@ void ExpectFinalOutput(const RecordingResponder& responder,
   ASSERT_FALSE(responder.thinking.empty());
   const auto& final = responder.thinking.back();
   EXPECT_LE(final.nodes, max_nodes);
-  EXPECT_NE(final.comment.find(" active="), std::string::npos);
-  EXPECT_NE(final.comment.find(" ready_eval="), std::string::npos);
+  EXPECT_NE(final.comment.find(" active_leaves="), std::string::npos);
+  EXPECT_NE(final.comment.find(" queued_batches="), std::string::npos);
   EXPECT_EQ(final.comment.find(" suspended="), std::string::npos);
   EXPECT_EQ(final.comment.find(" reselected="), std::string::npos);
   EXPECT_EQ(final.comment.find(" inbox="), std::string::npos);
@@ -387,8 +387,8 @@ void ExpectIdleFinalOutput(const RecordingResponder& responder,
   ExpectFinalOutput(responder, expected_nodes);
   const auto& final = responder.thinking.back();
   EXPECT_EQ(final.nodes, expected_nodes);
-  EXPECT_EQ(CommentMetric(final, "active"), 0u);
-  EXPECT_EQ(CommentMetric(final, "ready_eval"), 0u);
+  EXPECT_EQ(CommentMetric(final, "active_leaves"), 0u);
+  EXPECT_EQ(CommentMetric(final, "queued_batches"), 0u);
 }
 
 void ExpectLegalBestmove(const RecordingResponder& responder,
@@ -1123,7 +1123,7 @@ TEST(Lc5SearchTest, DoubleBufferedEvaluatorsOverlapWholeBatchesWithMixedCache) {
     EXPECT_EQ(engine->GetNodeSummary(root.key).visits,
               1u + static_cast<uint64_t>(test.nodes));
     EXPECT_EQ(engine->GetGraphSize(), 1u + test.nodes);
-    EXPECT_LE(CommentMetric(final, "io_high"),
+    EXPECT_LE(CommentMetric(final, "batches_high"),
               static_cast<uint64_t>(test.evaluators));
     size_t evaluated = 0;
     for (const auto size : backend.batch_sizes) {
@@ -1516,8 +1516,8 @@ TEST(Lc5SearchTest, EngineRetainsGraphAcrossSearchesAndResetsForNewGame) {
     engine.WaitSearch();
     EXPECT_EQ(responder.bestmoves.size(), static_cast<size_t>(i + 1));
     EXPECT_EQ(responder.thinking.back().nodes, i == 1 ? 2u : 1u);
-    EXPECT_EQ(CommentMetric(responder.thinking.back(), "active"), 0u);
-    EXPECT_EQ(CommentMetric(responder.thinking.back(), "ready_eval"), 0u);
+    EXPECT_EQ(CommentMetric(responder.thinking.back(), "active_leaves"), 0u);
+    EXPECT_EQ(CommentMetric(responder.thinking.back(), "queued_batches"), 0u);
     EXPECT_EQ(CommentMetric(responder.thinking.back(), "rejected"), 0u);
     EXPECT_TRUE(responder.thinking.back().comment.ends_with(" final"));
   }

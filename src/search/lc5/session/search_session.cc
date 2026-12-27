@@ -472,7 +472,8 @@ void SearchSession::RunGathererLoopBlocking() {
     ++batches_in_flight_count_;
     leaves_in_flight_count_.fetch_add(batch->leaves.size(),
                                       std::memory_order_relaxed);
-    RaiseHighWater(metrics_.io_jobs_high_water, batches_in_flight_count_);
+    RaiseHighWater(metrics_.batches_in_flight_high_water,
+                   batches_in_flight_count_);
     eval_workers_.PushBatch(std::move(batch));
   }
 

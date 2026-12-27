@@ -52,13 +52,13 @@ struct Metrics {
   std::atomic<uint64_t> evaluation_batches{0};
   // NN batches run below the minibatch size (e.g. idle-eval early exit,
   // collision/OOO budget exhaustion, or search start/end).
-  std::atomic<uint64_t> partial_starvation_flushes{0};
+  std::atomic<uint64_t> partial_batches_count{0};
   // Longest path of a completed visit (UCI depth) and of any selection (UCI
   // seldepth).
   std::atomic<uint64_t> max_depth{0};
   std::atomic<uint64_t> max_selected_depth{0};
   // Eval batches in flight across all workers.
-  std::atomic<uint64_t> io_jobs_high_water{0};
+  std::atomic<uint64_t> batches_in_flight_high_water{0};
   // Leaf insertions skipped because the node was already materialized.
   std::atomic<uint64_t> publications_rejected{0};
   // Bundled batch-gatherer collision and out-of-order statistics.
@@ -66,7 +66,8 @@ struct Metrics {
   std::atomic<uint64_t> collision_visits{0};
   std::atomic<uint64_t> out_of_order_visits{0};
 
-  std::string Format(size_t graph_size, size_t active, size_t ready_eval) const;
+  std::string Format(size_t graph_nodes_count, size_t active_leaves_count,
+                     size_t queued_batches_count) const;
 };
 
 template <typename T, typename U>

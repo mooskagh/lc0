@@ -63,7 +63,7 @@ void EvalWorkerPool::EvaluateBatch(std::unique_ptr<GatheredBatch> batch) {
     const size_t used = batch->computation->UsedBatchSize();
     if (used > 0) {
       if (used < static_cast<size_t>(context_.settings.minibatch_size)) {
-        context_.metrics.partial_starvation_flushes.fetch_add(
+        context_.metrics.partial_batches_count.fetch_add(
             1, std::memory_order_relaxed);
       }
       context_.metrics.evaluation_batches.fetch_add(1,
