@@ -877,6 +877,87 @@ TEST(Lc5GraphTest, EvictNodesTreatsFutureWaveClockAsNewest) {
   check_case(/*current_wave=*/65535, /*older_wave=*/65533, /*future_wave=*/0);
 }
 
+TEST(Lc5GraphTest, EvictNodesWrapsShardWindowInsteadOfStarvingTail) {
+  Graph graph;
+  const NodeEval eval{.moves = {M(kFileA, kFileA)}, .priors = {1.0f}};
+  const auto leaf_backup =
+      TestPolicy::MakeLeafBackup({.q = 0.0f, .d = 1.0f, .m = 0.0f}, false);
+  constexpr uint64_t kHighVisitCount = 1024;
+  constexpr uint64_t kLeafCount = 32 * 1024;
+
+  for (uint64_t i = 0; i < kHighVisitCount; ++i) {
+    ASSERT_TRUE(graph.InsertNode(NodeKey{i}, eval, /*wave_clock=*/10));
+    for (int v = 1; v < 32; ++v) graph.BackupLeaf(NodeKey{i}, leaf_backup);
+  }
+  for (uint64_t i = 0; i < kLeafCount; ++i) {
+    ASSERT_TRUE(
+        graph.InsertNode(NodeKey{kHighVisitCount + i}, eval, /*wave_clock=*/10));
+  }
+
+  // Repeated small evictions advance `next_key` across shard tails; wrapping
+  // the shard window ensures high-visit nodes are never sacrificed while
+  // plenty of 1-visit leaves remain in every shard.
+  for (int i = 0; i < 2048; ++i) {
+    ASSERT_EQ(graph.EvictNodes(1, 0.05, /*current_wave=*/10,
+                               kWildcardReachabilityFp,
+                               /*keep=*/NodeKey{9999999}),
+              1u);
+  }
+
+  size_t high_visit_remaining_count = 0;
+  for (uint64_t i = 0; i < kHighVisitCount; ++i) {
+    if (graph.SnapshotNode(NodeKey{i}).has_value()) {
+      ++high_visit_remaining_count;
+    }
+  }
+  EXPECT_EQ(high_visit_remaining_count, kHighVisitCount);
+}
+
+TEST(Lc5GraphTest, EvictUnreachableNodesResumesMidShardWithoutSkipping) {
+  Graph graph;
+  const NodeEval eval{.moves = {M(kFileA, kFileA)}, .priors = {1.0f}};
+  const uint64_t fp_start = MakeReachabilityFingerprint(
+      Position::FromFen(ChessBoard::kStartposFen).GetBoard());
+  const uint64_t fp_e4 = MakeReachabilityFingerprint(
+      Position::FromFen(
+          "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1")
+          .GetBoard());
+
+  constexpr uint64_t kDeadCount = 4096;
+  constexpr uint64_t kLiveCount = 1024;
+  for (uint64_t i = 0; i < kDeadCount; ++i) {
+    ASSERT_TRUE(graph.InsertNode(NodeKey{i}, eval, /*wave_clock=*/0, fp_start));
+  }
+  for (uint64_t i = 0; i < kLiveCount; ++i) {
+    ASSERT_TRUE(graph.InsertNode(NodeKey{kDeadCount + i}, eval,
+                                 /*wave_clock=*/1, fp_e4));
+  }
+
+  // Advance EvictNodes' cursor first so its `next_keys` are populated.
+  ASSERT_EQ(graph.EvictNodes(16, 0.2, /*current_wave=*/1,
+                             kWildcardReachabilityFp,
+                             /*keep=*/NodeKey{kDeadCount}),
+            16u);
+  size_t dead_before_sweep = 0;
+  for (uint64_t i = 0; i < kDeadCount; ++i) {
+    if (graph.SnapshotNode(NodeKey{i}).has_value()) ++dead_before_sweep;
+  }
+
+  // Sweep in tiny batches (`max = 3`) to force mid-shard breaks and resumptions
+  // until no unreachable nodes remain.
+  const std::atomic<bool> is_stopping{false};
+  size_t total_swept_count = 0;
+  while (const size_t n = graph.EvictUnreachableNodes(
+             3, fp_e4, /*keep=*/NodeKey{kDeadCount}, is_stopping)) {
+    total_swept_count += n;
+  }
+  EXPECT_EQ(total_swept_count, dead_before_sweep);
+
+  for (uint64_t i = 0; i < kDeadCount; ++i) {
+    EXPECT_FALSE(graph.SnapshotNode(NodeKey{i}).has_value());
+  }
+}
+
 TEST(Lc5GraphTest, EvictUnreachableNodesSweepsAndRespectsStopFlag) {
   Graph graph;
   const NodeEval eval{.moves = {M(kFileA, kFileA)}, .priors = {1.0f}};
