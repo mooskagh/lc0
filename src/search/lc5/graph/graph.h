@@ -116,13 +116,11 @@ concept GraphPolicy =
     std::movable<typename P::BackupValue> &&
     requires(
         const Node<P>& const_node, Node<P>& node, TriedEdge<P>& edge,
-        const typename P::NodeStats& node_stats,
         const typename P::EdgeStats& edge_stats,
         const typename P::Params& params, const typename P::BackupValue& backup,
         const NodeEval& eval, int visits_to_distribute, int& max_limit_io,
         uint64_t remaining_playouts, std::vector<BatchEdgePick<P>>& picks_out) {
       { P::MakeNodeStats(eval) } -> std::same_as<typename P::NodeStats>;
-      { P::GetNodeVisits(node_stats) } -> std::same_as<uint32_t>;
       { P::BackupLeaf(node, backup) } -> std::same_as<typename P::BackupValue>;
       {
         P::BackupThroughEdge(node, edge, backup)
@@ -154,7 +152,6 @@ class GameGraph {
   using BackupValue = typename P::BackupValue;
 
   size_t Size() const { return size_.load(std::memory_order_relaxed); }
-  uint32_t GetNodeVisits(NodeKey key) const;
 
   // Invokes `fn(const Node&)` while holding the node's shard lock if `key` is
   // present. Returns `bool` (whether found) when `fn` returns `void`, or
@@ -271,13 +268,6 @@ class GameGraph {
   std::array<Shard, kShardCount> shards_;
   std::atomic<size_t> size_{0};
 };
-
-template <GraphPolicy P>
-uint32_t GameGraph<P>::GetNodeVisits(NodeKey key) const {
-  return ReadNode(key,
-                  [](const Node& node) { return P::GetNodeVisits(node.stats); })
-      .value_or(0);
-}
 
 template <GraphPolicy P>
 void GameGraph<P>::Clear() {

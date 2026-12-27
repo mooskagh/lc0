@@ -84,6 +84,12 @@ bool HasNode(const G& graph, NodeKey key) {
   return graph.ReadNode(key, [](const auto&) {});
 }
 
+uint32_t NodeVisits(const Graph& graph, NodeKey key) {
+  return graph
+      .ReadNode(key, [](const Graph::Node& node) { return node.stats.visits; })
+      .value_or(0);
+}
+
 BatchSelectResult SelectForBatch(Graph& graph, NodeKey key,
                                  const TestPolicy::Params& params,
                                  bool is_stop_at_proven,
@@ -218,16 +224,16 @@ TEST(Lc5GraphTest, DuplicatePublicationDoesNotDisturbExistingNode) {
   const uint64_t fp_e4 =
       FpOf("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1");
   EXPECT_FALSE(HasNode(graph, key));
-  EXPECT_EQ(graph.GetNodeVisits(key), 0u);
+  EXPECT_EQ(NodeVisits(graph, key), 0u);
   EXPECT_TRUE(graph.InsertNode(key, eval, fp_start));
   EXPECT_TRUE(HasNode(graph, key));
-  EXPECT_EQ(graph.GetNodeVisits(key), 1u);
+  EXPECT_EQ(NodeVisits(graph, key), 1u);
   std::vector<BatchEdgePick> picks;
   ASSERT_EQ(SelectForBatch(graph, key, TestParams(), false, picks).status,
             BatchSelectResult::kEdgesPicked);
   ASSERT_EQ(picks.size(), 1u);
   graph.BackupThroughEdgeByIndex(key, picks[0].edge_index, {0.25f, 0.5f, 3.0f});
-  EXPECT_EQ(graph.GetNodeVisits(key), 2u);
+  EXPECT_EQ(NodeVisits(graph, key), 2u);
   ASSERT_EQ(SelectForBatch(graph, key, TestParams(), false, picks).status,
             BatchSelectResult::kEdgesPicked);
   ASSERT_EQ(picks.size(), 1u);
@@ -965,9 +971,6 @@ TEST(Lc5GraphTest, CustomNonValueStatsPolicyWorksWithGameGraph) {
     static NodeStats MakeNodeStats(const NodeEval& eval) {
       return {.sample_count = 1, .is_pinned = IsExact(eval.terminal)};
     }
-    static uint32_t GetNodeVisits(const NodeStats& stats) {
-      return stats.sample_count;
-    }
     static BackupValue BackupLeaf(Node<CustomPolicy>& node,
                                   const BackupValue& backup) {
       ++node.stats.sample_count;
@@ -1020,11 +1023,18 @@ TEST(Lc5GraphTest, CustomNonValueStatsPolicyWorksWithGameGraph) {
   const uint64_t fp_start = FpOf(ChessBoard::kStartposFen);
   const uint64_t fp_e4 =
       FpOf("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1");
+  const auto sample_count = [&](NodeKey key) {
+    return graph
+        .ReadNode(key, [](const Node<CustomPolicy>& node) {
+          return node.stats.sample_count;
+        })
+        .value_or(0);
+  };
   ASSERT_TRUE(
       graph.InsertNode(pinned_key, {.moves = {m0}, .priors = {1.0f}}, fp_e4));
   ASSERT_TRUE(graph.InsertNode(normal_key, {.moves = {m0}, .priors = {1.0f}},
                                fp_start));
-  EXPECT_EQ(graph.GetNodeVisits(pinned_key), 1u);
+  EXPECT_EQ(sample_count(pinned_key), 1u);
 
   // First pick on unvisited edge reserves 1 and captures idle incoming stats.
   std::vector<lc5::BatchEdgePick<CustomPolicy>> picks;
@@ -1053,9 +1063,9 @@ TEST(Lc5GraphTest, CustomNonValueStatsPolicyWorksWithGameGraph) {
   EXPECT_EQ(graph.ReadNode(pinned_key, &Node<CustomPolicy>::in_flight), 1u);
 
   graph.BackupThroughEdgeByIndex(pinned_key, 0, {.is_pin = true});
-  EXPECT_EQ(graph.GetNodeVisits(pinned_key), 2u);
+  EXPECT_EQ(sample_count(pinned_key), 2u);
   graph.BackupLeaf(normal_key, {.is_pin = false});
-  EXPECT_EQ(graph.GetNodeVisits(normal_key), 2u);
+  EXPECT_EQ(sample_count(normal_key), 2u);
 
   const std::atomic<bool> is_stopping{false};
   EXPECT_EQ(

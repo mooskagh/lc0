@@ -126,7 +126,6 @@ struct PuctPolicy {
     }
     return stats;
   }
-  static uint32_t GetNodeVisits(const NodeStats& stats) { return stats.visits; }
 
   // Starts backprop from a leaf; `exact` (non-repetition terminals, proven
   // nodes) sets proven bounds. `is_repetition` marks a path-dependent
