@@ -752,6 +752,10 @@ TEST(Lc5SearchTest, StickyEndgamesPlaysMateAndStopsEarly) {
       EXPECT_EQ(responder.bestmoves[0].bestmove, mate);
       EXPECT_EQ(final.mate, 1);
       EXPECT_FALSE(final.score);
+      ASSERT_TRUE(final.wdl);
+      EXPECT_EQ(final.wdl->w, 1000);
+      EXPECT_EQ(final.wdl->d, 0);
+      EXPECT_EQ(final.wdl->l, 0);
       EXPECT_LT(final.nodes, static_cast<uint64_t>(nodes));
     } else {
       EXPECT_FALSE(final.mate);

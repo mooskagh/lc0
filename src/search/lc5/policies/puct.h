@@ -199,8 +199,8 @@ struct PuctPolicy {
   static Move GetBestMove(const Node<Self>& node, const Params& params) {
     return node.edges()[GetBestMoveIndex(node, params)].move;
   }
-  // Fills the score and WDL of `info` if the node has visits; with
-  // StickyEndgames, a proven win or loss as a mate score instead.
+  // Fills the score (or mate) and WDL of `info` if the node has visits; with
+  // StickyEndgames, uses the proven outcome when the node is proven.
   static void FillThinkingInfo(const Node<Self>& node, const Params& params,
                                ThinkingInfo& info);
   // Summarizes a materialized node for search limits, info output, and smart
@@ -500,16 +500,20 @@ void PuctPolicy<Self>::FillThinkingInfo(const Node<Self>& node,
                                         ThinkingInfo& info) {
   const NodeStats& stats = node.stats;
   if (!stats.visits) return;
-  info.score = CentipawnsFromQ(stats.Q());
-  info.wdl = WdlFromValue(stats.Q(), stats.D());
+  const std::optional<VisitValue> proven = GetProvenNodeValue(node, params);
+  const float q = proven ? proven->q : stats.Q();
+  const float d = proven ? proven->d : stats.D();
+  info.wdl = WdlFromValue(q, d);
   const GameResultBounds& bounds = stats.bounds;
   // A terminal root (0 plies) has no move to show a mate for.
-  if (params.sticky_endgames && bounds.Proven() && bounds.lower != 0 &&
-      bounds.plies > 0) {
+  if (proven && bounds.lower != 0 && bounds.plies > 0) {
     // UCI counts mates in moves, negative when the side to move is mated.
     info.mate =
         bounds.lower == 1 ? (bounds.plies + 1) / 2 : -(bounds.plies / 2);
     info.score.reset();
+  } else {
+    info.mate.reset();
+    info.score = CentipawnsFromQ(q);
   }
 }
 

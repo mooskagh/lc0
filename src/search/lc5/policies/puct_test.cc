@@ -581,36 +581,61 @@ TEST(Lc5PuctTest, FillThinkingInfoNeedsVisits) {
   EXPECT_EQ(info.wdl->l, 250);
 }
 
-TEST(Lc5PuctTest, FillThinkingInfoShowsProvenMates) {
+TEST(Lc5PuctTest, FillThinkingInfoUsesProvenOutcomeUnderStickyEndgames) {
   auto params = TestParams();
   params.sticky_endgames = true;
-  const auto describe = [&](GameResultBounds bounds) {
-    ThinkingInfo info;
+  // Noisy running averages simulate prior non-proven visits before proof.
+  const auto describe = [&](GameResultBounds bounds, ThinkingInfo info = {}) {
     TestPolicy::FillThinkingInfo(
-        MakeNode({.visits = 2,
-                  .q = static_cast<float>(bounds.lower),
-                  .bounds = bounds},
-                 {}),
+        MakeNode({.visits = 4, .q = 0.25f, .d = 0.5f, .bounds = bounds}, {}),
         params, info);
     return info;
   };
-  // Mate in one move (one ply), and mated after our move and theirs.
+  const auto wdl_tuple = [](const ThinkingInfo& info) {
+    EXPECT_TRUE(info.wdl);
+    return info.wdl ? std::tuple(info.wdl->w, info.wdl->d, info.wdl->l)
+                    : std::tuple(-1, -1, -1);
+  };
+
+  // Mate in one move (one ply) and two moves (three plies) report exact win
+  // WDL.
   ThinkingInfo info = describe(WithPlies(kWin, 1));
   EXPECT_EQ(info.mate, 1);
   EXPECT_FALSE(info.score);
-  EXPECT_EQ(describe(WithPlies(kWin, 3)).mate, 2);
+  EXPECT_EQ(wdl_tuple(info), std::tuple(1000, 0, 0));
+
+  info = describe(WithPlies(kWin, 3));
+  EXPECT_EQ(info.mate, 2);
+  EXPECT_FALSE(info.score);
+  EXPECT_EQ(wdl_tuple(info), std::tuple(1000, 0, 0));
+
+  // Proven loss (two plies) reports negative mate and exact loss WDL.
   info = describe(WithPlies(kLoss, 2));
   EXPECT_EQ(info.mate, -1);
   EXPECT_FALSE(info.score);
-  // A proven draw keeps its centipawns.
-  info = describe(kDraw);
+  EXPECT_EQ(wdl_tuple(info), std::tuple(0, 0, 1000));
+
+  // Terminal checkmated root (0 plies) has no move for mate, uses proven
+  // score/WDL.
+  info = describe(WithPlies(kLoss, 0), info);
+  EXPECT_FALSE(info.mate);
+  EXPECT_EQ(info.score, CentipawnsFromQ(-1.0f));
+  EXPECT_EQ(wdl_tuple(info), std::tuple(0, 0, 1000));
+
+  // Proven draw overrides noisy prior visits with 0 cp and 100% draw WDL.
+  info = describe(kDraw, describe(WithPlies(kWin, 1)));
   EXPECT_FALSE(info.mate);
   EXPECT_EQ(info.score, 0);
-  // Not without the option.
+  EXPECT_EQ(wdl_tuple(info), std::tuple(0, 1000, 0));
+
+  // Without StickyEndgames, running averages are reported even when proven.
   params.sticky_endgames = false;
   info = describe(WithPlies(kWin, 1));
   EXPECT_FALSE(info.mate);
-  EXPECT_TRUE(info.score);
+  EXPECT_EQ(info.score, CentipawnsFromQ(0.25f));
+  const auto expected_wdl = WdlFromValue(0.25f, 0.5f);
+  EXPECT_EQ(wdl_tuple(info),
+            std::tuple(expected_wdl.w, expected_wdl.d, expected_wdl.l));
 }
 
 TEST(Lc5PuctTest, PoliciesShareThePuctOptions) {
