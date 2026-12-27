@@ -637,10 +637,9 @@ TEST(Lc5SearchTest, MultiBatchSearchDrainsExactNodeBudget) {
     auto settings = TestSettings();
     settings.eval_threads = eval_threads;
     constexpr int64_t kNodes = 64;
-    SearchSession session(engine.get(), &backend, &responder, settings,
-                          TimeManager::MoveBudget{}, root,
-                          GoParams{.nodes = kNodes},
-                          std::chrono::steady_clock::now());
+    SearchSession session(
+        engine.get(), &backend, &responder, settings, TimeManager::MoveBudget{},
+        root, GoParams{.nodes = kNodes}, std::chrono::steady_clock::now());
     session.Start();
     session.Wait();
     ExpectIdleFinalOutput(responder, kNodes);
@@ -657,8 +656,8 @@ TEST(Lc5SearchTest, NextBatchReselectsChildAfterBackup) {
   for (const bool child_bad_for_root : {true, false}) {
     SCOPED_TRACE(child_bad_for_root);
     auto engine = MakeTestEngine();
-    engine->InsertNode(
-        root.key, {.moves = {moves[0], moves[1]}, .priors = {0.8f, 0.2f}});
+    engine->InsertNode(root.key,
+                       {.moves = {moves[0], moves[1]}, .priors = {0.8f, 0.2f}});
     ControlledBackend backend;
     // Positive child Q flips to negative on the root's edge.
     backend.q = child_bad_for_root ? 0.9f : -0.9f;
@@ -948,8 +947,8 @@ TEST(Lc5SearchTest, DrawByRuleRootPlaysLegalMoveEvenAfterReuse) {
                                        {.moves = {move}, .priors = {1.0f}}));
         RecordingResponder warmup;
         SearchSession parent_session(engine.get(), &backend, &warmup,
-                                     TestSettings(),
-                                     TimeManager::MoveBudget{}, parent,
+                                     TestSettings(), TimeManager::MoveBudget{},
+                                     parent,
                                      GoParams{.nodes = 2, .infinite = true},
                                      std::chrono::steady_clock::now());
         parent_session.Start();
@@ -1719,6 +1718,129 @@ TEST(Lc5SearchTest, MultiMoveUnreachableEviction) {
     }
     EXPECT_LT(final_graph_size, 30u);
   }
+}
+
+TEST(Lc5SearchTest, EvictionWorkerSkipsEmptyAndDuplicateTargetsAndInvalidates) {
+  class SpyEvictionAlgorithm final : public SearchAlgorithm {
+   public:
+    void Configure(const OptionsDict&, const BackendAttributes&) override {}
+    void Clear() override {}
+    BatchGatherStats GatherBatch(const VisitOrigin&, const BatchGatherConfig&,
+                                 PositionHistory&, LeafSink&,
+                                 Metrics&) override {
+      return {};
+    }
+    void BackupPath(absl::Span<const PathStep>, const VisitValue&,
+                    LocalMetrics&, TerminalKind, std::optional<size_t>,
+                    int) override {}
+    void CancelPath(absl::Span<const PathStep>) override {}
+    void FillThinkingInfo(const VisitOrigin&, ThinkingInfo&) const override {}
+    NodeSummary GetNodeSummary(NodeKey) const override { return {}; }
+    size_t GetGraphSize() const override {
+      return graph_size_.load(std::memory_order_relaxed);
+    }
+    void PrepareRoot(NodeKey) override {}
+    bool InsertNode(NodeKey, const NodeEval&, uint64_t) override {
+      return false;
+    }
+    size_t EvictUnreachable(NodeKey, uint64_t root_fp,
+                            const std::atomic<bool>& is_stopping) override {
+      {
+        std::lock_guard lock(mutex_);
+        swept_fps_.push_back(root_fp);
+      }
+      cv_.notify_all();
+      if (is_block_on_sweep_.load(std::memory_order_acquire)) {
+        while (!is_stopping.load(std::memory_order_acquire)) {
+          std::this_thread::yield();
+        }
+      }
+      return 0;
+    }
+
+    void SetGraphSize(size_t size) {
+      graph_size_.store(size, std::memory_order_relaxed);
+    }
+    void SetBlockOnSweep(bool is_blocking) {
+      is_block_on_sweep_.store(is_blocking, std::memory_order_release);
+    }
+    size_t SweepCount() const {
+      std::lock_guard lock(mutex_);
+      return swept_fps_.size();
+    }
+    uint64_t LastSweptFp() const {
+      std::lock_guard lock(mutex_);
+      return swept_fps_.empty() ? kWildcardReachabilityFp : swept_fps_.back();
+    }
+    bool WaitForSweepCount(size_t expected_count) {
+      std::unique_lock lock(mutex_);
+      return cv_.wait_for(lock, std::chrono::seconds(5),
+                          [&] { return swept_fps_.size() >= expected_count; });
+    }
+
+   private:
+    std::atomic<size_t> graph_size_{0};
+    std::atomic<bool> is_block_on_sweep_{false};
+    mutable std::mutex mutex_;
+    std::condition_variable cv_;
+    std::vector<uint64_t> swept_fps_;
+  };
+
+  constexpr uint64_t kFp0 = 100;
+  constexpr uint64_t kFp1 = 200;
+  SpyEvictionAlgorithm spy;
+  EvictionWorker worker;
+
+  // Move 1 on an empty graph records kFp0 as clean without sweeping, even after
+  // nodes are inserted and the next move keeps the same fingerprint.
+  worker.SetTarget({.algorithm = &spy, .keep = NodeKey{1}, .root_fp = kFp0});
+  spy.SetGraphSize(50);
+  worker.Pause();
+  worker.SetTarget({.algorithm = &spy, .keep = NodeKey{2}, .root_fp = kFp0});
+  worker.Pause();
+  EXPECT_EQ(spy.SweepCount(), 0u);
+
+  // Advancing to a new fingerprint triggers a single sweep and records kFp1 as
+  // clean.
+  worker.SetTarget({.algorithm = &spy, .keep = NodeKey{3}, .root_fp = kFp1});
+  ASSERT_TRUE(spy.WaitForSweepCount(1u));
+  // Let the worker finish recording `swept_` after EvictUnreachable returns.
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  worker.Pause();
+  EXPECT_EQ(spy.LastSweptFp(), kFp1);
+
+  // Re-targeting the already-swept fingerprint does not re-sweep.
+  worker.SetTarget({.algorithm = &spy, .keep = NodeKey{4}, .root_fp = kFp1});
+  worker.Pause();
+  EXPECT_EQ(spy.SweepCount(), 1u);
+
+  // Starting a sweep for another fingerprint invalidates the prior clean record
+  // even if interrupted before completion, so returning to kFp1 sweeps again.
+  spy.SetBlockOnSweep(true);
+  worker.SetTarget({.algorithm = &spy, .keep = NodeKey{1}, .root_fp = kFp0});
+  ASSERT_TRUE(spy.WaitForSweepCount(2u));
+  worker.Pause();
+  EXPECT_EQ(spy.LastSweptFp(), kFp0);
+
+  spy.SetBlockOnSweep(false);
+  worker.SetTarget({.algorithm = &spy, .keep = NodeKey{3}, .root_fp = kFp1});
+  ASSERT_TRUE(spy.WaitForSweepCount(3u));
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  worker.Pause();
+  EXPECT_EQ(spy.SweepCount(), 3u);
+  EXPECT_EQ(spy.LastSweptFp(), kFp1);
+
+  // Wildcard target skips sweeping and invalidates the prior clean record.
+  worker.SetTarget({.algorithm = &spy,
+                    .keep = NodeKey{5},
+                    .root_fp = kWildcardReachabilityFp});
+  worker.Pause();
+  EXPECT_EQ(spy.SweepCount(), 3u);
+
+  worker.SetTarget({.algorithm = &spy, .keep = NodeKey{3}, .root_fp = kFp1});
+  ASSERT_TRUE(spy.WaitForSweepCount(4u));
+  worker.Pause();
+  EXPECT_EQ(spy.SweepCount(), 4u);
 }
 
 TEST(Lc5SearchTest, AllCachedBackendCompletesWithoutCreatingComputation) {

@@ -398,7 +398,8 @@ size_t GameGraph<P>::EvictUnreachableNodes(
       ++shard_erased_count;
     }
     if (shard.nodes.size() * 8 < shard.nodes.bucket_count() &&
-        shard.nodes.bucket_count() > 64) {
+        shard.nodes.bucket_count() > 64 &&
+        !is_stopping.load(std::memory_order_acquire)) {
       shard.nodes.rehash(0);
     }
     if (shard_erased_count > 0) {

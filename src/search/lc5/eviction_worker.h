@@ -68,14 +68,20 @@ class EvictionWorker {
   void Reset();
 
  private:
+  struct SweepKey {
+    SearchAlgorithm* algorithm = nullptr;
+    uint64_t root_fp = kWildcardReachabilityFp;
+
+    bool operator==(const SweepKey&) const = default;
+  };
+
   bool HasPendingWorkLocked() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
   void PauseLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
   void RunLoopBlocking();
 
   absl::Mutex mutex_;
   Target target_ ABSL_GUARDED_BY(mutex_){};
-  SearchAlgorithm* swept_algorithm_ ABSL_GUARDED_BY(mutex_) = nullptr;
-  uint64_t swept_root_fp_ ABSL_GUARDED_BY(mutex_) = kWildcardReachabilityFp;
+  SweepKey swept_ ABSL_GUARDED_BY(mutex_){};
   bool is_sweeping_ ABSL_GUARDED_BY(mutex_) = false;
   bool is_stopping_ ABSL_GUARDED_BY(mutex_) = false;
   std::atomic<bool> is_interrupt_requested_{false};

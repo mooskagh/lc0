@@ -27,16 +27,9 @@
 
 #include "search/lc5/eviction_worker.h"
 
-#include <absl/time/time.h>
-
 #include <atomic>
 
 namespace lczero::lc5 {
-namespace {
-
-constexpr absl::Duration kIdlePollInterval = absl::Seconds(1);
-
-}  // namespace
 
 EvictionWorker::EvictionWorker()
     : thread_(&EvictionWorker::RunLoopBlocking, this) {}
@@ -55,11 +48,17 @@ void EvictionWorker::SetTarget(Target target) {
   absl::MutexLock lock(mutex_);
   if (target == target_) return;
   PauseLocked();
-  if (target.algorithm != swept_algorithm_) {
-    swept_algorithm_ = nullptr;
-    swept_root_fp_ = kWildcardReachabilityFp;
-  }
   target_ = target;
+  if (target_.algorithm == nullptr) return;
+  if (target_.root_fp == kWildcardReachabilityFp) {
+    swept_ = {};
+    return;
+  }
+  const SweepKey key{target_.algorithm, target_.root_fp};
+  if (key == swept_) return;
+  // An empty graph has no unreachable nodes, and subsequent search insertions
+  // under `target_` are all reachable from `target_.root_fp`.
+  swept_ = target_.algorithm->GetGraphSize() == 0 ? key : SweepKey{};
 }
 
 void EvictionWorker::Pause() {
@@ -70,16 +69,13 @@ void EvictionWorker::Pause() {
 void EvictionWorker::Reset() {
   absl::MutexLock lock(mutex_);
   PauseLocked();
-  swept_algorithm_ = nullptr;
-  swept_root_fp_ = kWildcardReachabilityFp;
+  swept_ = {};
 }
 
 bool EvictionWorker::HasPendingWorkLocked() const {
   return target_.algorithm != nullptr &&
          target_.root_fp != kWildcardReachabilityFp &&
-         !(target_.algorithm == swept_algorithm_ &&
-           target_.root_fp == swept_root_fp_) &&
-         target_.algorithm->GetGraphSize() > 0;
+         SweepKey{target_.algorithm, target_.root_fp} != swept_;
 }
 
 void EvictionWorker::PauseLocked() {
@@ -102,10 +98,8 @@ void EvictionWorker::RunLoopBlocking() {
     Target target{};
     {
       absl::MutexLock lock(mutex_);
-      mutex_.AwaitWithTimeout(absl::Condition(&has_work_or_stop),
-                              kIdlePollInterval);
+      mutex_.Await(absl::Condition(&has_work_or_stop));
       if (is_stopping_) return;
-      if (!HasPendingWorkLocked()) continue;
       target = target_;
       is_sweeping_ = true;
       is_interrupt_requested_.store(false, std::memory_order_relaxed);
@@ -117,11 +111,8 @@ void EvictionWorker::RunLoopBlocking() {
     {
       absl::MutexLock lock(mutex_);
       is_sweeping_ = false;
-      if (!is_interrupt_requested_.load(std::memory_order_relaxed) &&
-          target_.algorithm == target.algorithm &&
-          target_.root_fp == target.root_fp) {
-        swept_algorithm_ = target.algorithm;
-        swept_root_fp_ = target.root_fp;
+      if (!is_interrupt_requested_.load(std::memory_order_relaxed)) {
+        swept_ = {target.algorithm, target.root_fp};
       }
     }
   }
