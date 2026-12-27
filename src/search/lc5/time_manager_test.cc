@@ -762,6 +762,84 @@ TEST(Lc5TimeManagerTest, SmartPruningGatesAndEarlyMoveNpsBlending) {
   }
 }
 
+TEST(Lc5TimeManagerTest,
+     RemainingVisitsEstimateIsContinuousAcrossBlendWindowWithDelayedFirstVisit) {
+  // Delayed first_visit_time_ (e.g. prep or first-batch GPU latency) must not
+  // cause an NPS discontinuity or spike when crossing kNpsBlendWindowMs (120ms).
+  TimeManager manager;
+  CompleteFirstMove(manager, /*elapsed_ms=*/200,
+                    /*visits_completed_count=*/1000);  // ema_nps = 5,000.
+  auto budget = manager.StartMove(kConfig, GoParams{.wtime = 10200, .winc = 0},
+                                  false, 0, kStart);
+  const std::array<RootEdgeSummary, 2> edges = {
+      {{.visits = 300, .wl = 0.10f, .d = 0.45f},
+       {.visits = 50, .wl = 0.05f, .d = 0.45f}}};
+
+  // First visit arrives late at +100ms; fair_move ~= 194ms -> eff_tol_ms = 15ms.
+  EXPECT_EQ(budget
+                .Update({.visits_completed_count = 256,
+                         .batches_completed_count = 1,
+                         .root_edges_count = 20,
+                         .tried_edges = edges},
+                        kStart + milliseconds(100))
+                .remaining_visits_estimate,
+            std::nullopt);
+
+  // Just before (119ms) and at (120ms) the 120ms blend boundary, both past the
+  // 15ms tolerance: estimate must remain continuous without jumping upward.
+  const auto before_boundary = budget.Update({.visits_completed_count = 350,
+                                              .batches_completed_count = 3,
+                                              .root_edges_count = 20,
+                                              .tried_edges = edges},
+                                             kStart + milliseconds(119));
+  const auto at_boundary = budget.Update({.visits_completed_count = 353,
+                                          .batches_completed_count = 3,
+                                          .root_edges_count = 20,
+                                          .tried_edges = edges},
+                                         kStart + milliseconds(120));
+  ASSERT_FALSE(before_boundary.is_time_up);
+  ASSERT_FALSE(at_boundary.is_time_up);
+  ASSERT_TRUE(before_boundary.remaining_visits_estimate.has_value());
+  ASSERT_TRUE(at_boundary.remaining_visits_estimate.has_value());
+  EXPECT_LE(*at_boundary.remaining_visits_estimate,
+            *before_boundary.remaining_visits_estimate);
+  EXPECT_GT(*at_boundary.remaining_visits_estimate * 100,
+            *before_boundary.remaining_visits_estimate * 95);
+
+  // When first_visit_time_ arrives at/past 120ms (e.g. +120ms, queried at
+  // +136ms), NPS must still use elapsed_ms (136ms), not eval_elapsed_ms (16ms).
+  TimeManager late_manager;
+  CompleteFirstMove(late_manager, /*elapsed_ms=*/200,
+                    /*visits_completed_count=*/1000);
+  auto late_budget = late_manager.StartMove(
+      kConfig, GoParams{.wtime = 10200, .winc = 0}, false, 0, kStart);
+  EXPECT_EQ(late_budget
+                .Update({.visits_completed_count = 256,
+                         .batches_completed_count = 1,
+                         .root_edges_count = 20,
+                         .tried_edges = edges},
+                        kStart + milliseconds(120))
+                .remaining_visits_estimate,
+            std::nullopt);
+  const auto late_now = kStart + milliseconds(136);
+  const auto late_update = late_budget.Update({.visits_completed_count = 350,
+                                               .batches_completed_count = 3,
+                                               .root_edges_count = 20,
+                                               .tried_edges = edges},
+                                              late_now);
+  ASSERT_FALSE(late_update.is_time_up);
+  ASSERT_TRUE(late_update.next_deadline.has_value());
+  ASSERT_TRUE(late_update.remaining_visits_estimate.has_value());
+  const double remaining_s =
+      std::chrono::duration<double>(*late_update.next_deadline - late_now)
+          .count();
+  const double expected_nps = 1000.0 * (350.0 + 300.0) / 136.0;
+  const uint64_t expected_visits = static_cast<uint64_t>(
+      remaining_s * expected_nps / static_cast<double>(kConfig.smart_pruning_factor));
+  EXPECT_NEAR(static_cast<double>(*late_update.remaining_visits_estimate),
+              static_cast<double>(expected_visits), 1.0);
+}
+
 TEST(Lc5TimeManagerTest, CrossMoveLogPaceAdaptsAndNonClockOrAbortNeverMutate) {
   const GoParams params{.wtime = 60'200, .winc = 600};
   const std::array<RootEdgeSummary, 2> neutral_edges = {

@@ -466,29 +466,18 @@ std::optional<uint64_t> TimeManager::MoveBudget::ComputeRemainingVisitsEstimate(
   }
   assert(now < target_deadline);
 
-  double nps = 0.0;
+  const double live_nps =
+      1000.0 *
+      (static_cast<double>(progress.visits_completed_count) +
+       kLiveNpsNodeOffset) /
+      static_cast<double>(std::max<int64_t>(1, elapsed_ms));
+  double nps = std::max(1.0, live_nps);
   const double ema_nps = manager_.ptr ? manager_.ptr->ema_nps_ : 0.0;
-  if (mode_ == Mode::kAdaptive && ema_nps > 0.0 && kNpsBlendWindowMs > 0.0 &&
-      elapsed_ms > 0 && progress.visits_completed_count > 0 &&
+  if (mode_ == Mode::kAdaptive && ema_nps > 0.0 && elapsed_ms > 0 &&
       static_cast<double>(elapsed_ms) < kNpsBlendWindowMs) {
-    const double live_weight = std::clamp(
-        static_cast<double>(elapsed_ms) / kNpsBlendWindowMs, 0.0, 1.0);
-    const double live_nps =
-        1000.0 *
-        (static_cast<double>(progress.visits_completed_count) +
-         kLiveNpsNodeOffset) /
-        std::max(1.0, static_cast<double>(elapsed_ms));
+    const double live_weight =
+        static_cast<double>(elapsed_ms) / kNpsBlendWindowMs;
     nps = std::max(1.0, live_weight * live_nps + (1.0 - live_weight) * ema_nps);
-  } else {
-    const int64_t eval_elapsed_ms = std::max<int64_t>(
-        1, std::chrono::duration_cast<std::chrono::milliseconds>(
-               now - *first_visit_time_)
-               .count());
-    nps = 1000.0 *
-              (static_cast<double>(progress.visits_completed_count) +
-               kLiveNpsNodeOffset) /
-              static_cast<double>(eval_elapsed_ms) +
-          1.0;
   }
 
   double effective_spf = static_cast<double>(smart_pruning_factor_);
