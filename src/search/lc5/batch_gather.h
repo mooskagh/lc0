@@ -56,6 +56,8 @@ namespace lczero::lc5 {
 // dag_classic's collision scaling and out-of-order evaluation budget).
 struct BatchGatherConfig {
   size_t target_batch_size = 1;
+  // Maximum inline out-of-order completions per batch (clamped to >= 1 so
+  // terminal, proven, and cached subtrees cannot stall).
   size_t max_out_of_order_count = 1;
   // Remaining total visit budget (NN leaves + OOO completions) allowed for this
   // batch.

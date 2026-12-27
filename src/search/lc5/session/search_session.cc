@@ -302,9 +302,9 @@ ThinkingInfo SearchSession::BuildThinkingInfo(bool is_final) const {
 void SearchSession::RunGathererLoopBlocking() {
   const size_t max_batches_in_flight =
       static_cast<size_t>(std::max(1, settings_.eval_threads));
-  const size_t max_ooo = std::max<size_t>(
-      1, static_cast<size_t>(settings_.max_out_of_order_evals_factor *
-                             static_cast<float>(settings_.minibatch_size)));
+  const size_t max_ooo =
+      static_cast<size_t>(settings_.max_out_of_order_evals_factor *
+                          static_cast<float>(settings_.minibatch_size));
 
   for (;;) {
     // Always ingest completed batches first so freshly evaluated subtrees

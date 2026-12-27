@@ -1214,6 +1214,16 @@ TEST(Lc5PuctTest, GatherBatchRespectsOutOfOrderEvalCap) {
   EXPECT_EQ(batch.out_of_order_completed_count, 5u);
   EXPECT_EQ(engine->GetNodeSummary(root.key).visits, 5u);
   EXPECT_TRUE(in_flight_keys.empty());
+
+  // 0 clamps to 1 so terminal/proven/cached subtrees cannot stall.
+  BatchGatherConfig zero_ooo_config = config;
+  zero_ooo_config.max_out_of_order_count = 0;
+  GatheredBatch zero_ooo_batch;
+  engine->GatherBatch(root, zero_ooo_config, /*backend=*/nullptr, scratch,
+                      in_flight_keys, zero_ooo_batch, metrics);
+  EXPECT_TRUE(zero_ooo_batch.leaves.empty());
+  EXPECT_EQ(zero_ooo_batch.out_of_order_completed_count, 1u);
+  EXPECT_EQ(engine->GetNodeSummary(root.key).visits, 6u);
 }
 
 TEST(Lc5PuctTest, TwoFoldDescendsBuildsSubtreeAndDoesNotPingPong) {

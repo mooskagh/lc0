@@ -57,8 +57,9 @@ const OptionId kMaxCollisionVisitsScalingPower{
     "Power applied to the collision scaling interpolation curve."};
 const OptionId kMaxOutOfOrderEvalsFactor{
     "max-out-of-order-evals-factor", "MaxOutOfOrderEvalsFactor",
-    "Maximum out-of-order completions per batch as a multiple of "
-    "MinibatchSize."};
+    "Maximum out-of-order completions (terminals, proven nodes, and cache "
+    "hits) per batch as a multiple of MinibatchSize (clamped to at least 1 so "
+    "search cannot stall)."};
 const OptionId kGraphNodeLimit{
     "lc5-graph-node-limit", "Lc5GraphNodeLimit",
     "Lc5 graph nodes kept in RAM. Above it, unreachable and low-utility nodes "
