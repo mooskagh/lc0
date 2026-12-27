@@ -245,6 +245,32 @@ TEST(Lc5GraphTest, DuplicatePublicationDoesNotDisturbExistingNode) {
   EXPECT_EQ(graph.Size(), 2u);
 }
 
+TEST(Lc5GraphTest, InsertNodeSortsEdgesByPackedPriorAndMoveEncoding) {
+  Graph graph;
+  const NodeKey key{123};
+  const Move lowest = M(kFileD, kFileD);
+  const Move tied_high = M(kFileC, kFileC);
+  const Move tied_low = M(kFileB, kFileB);
+  const Move highest = M(kFileA, kFileA);
+  ASSERT_LT(tied_low.raw_data(), tied_high.raw_data());
+  // Both floats quantize to the same fp16 PackedPrior, so PreferOnTie must
+  // break the tie by ascending move encoding despite 0.5001f > 0.5f in fp32.
+  ASSERT_EQ(PackedPrior(0.5f).bits, PackedPrior(0.5001f).bits);
+
+  ASSERT_TRUE(graph.InsertNode(
+      key, {.moves = {lowest, tied_high, tied_low, highest},
+            .priors = {0.1f, 0.5001f, 0.5f, 0.9f}}));
+  ASSERT_TRUE(graph.ReadNode(key, [&](const Graph::Node& node) {
+    const auto edges = node.edges();
+    ASSERT_EQ(edges.size(), 4u);
+    EXPECT_TRUE(absl::c_is_sorted(edges, PreferOnTie));
+    EXPECT_EQ(edges[0].move, highest);
+    EXPECT_EQ(edges[1].move, tied_low);
+    EXPECT_EQ(edges[2].move, tied_high);
+    EXPECT_EQ(edges[3].move, lowest);
+  }));
+}
+
 TEST(Lc5GraphTest, SelectionReservesMaterializedEdge) {
   Graph graph;
   const NodeKey key{123};

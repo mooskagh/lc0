@@ -249,7 +249,8 @@ void PuctPolicy<Self>::PickEdgesForBatch(
     const Node<Self>& node, const Params& params, int visits_to_distribute,
     int& max_limit_io, uint64_t remaining_playouts,
     std::vector<BatchEdgePick>& picks_out) {
-  constexpr size_t kMaxEdges = 256;
+  constexpr uint8_t kUnpicked = std::numeric_limits<uint8_t>::max();
+  static_assert(kMaxEdges <= kUnpicked);
   const auto edges = node.edges();
   const size_t edge_count = edges.size();
   assert(edge_count > 0 && edge_count <= kMaxEdges);
@@ -318,18 +319,21 @@ void PuctPolicy<Self>::PickEdgesForBatch(
 
   std::array<float, kMaxEdges> edge_util;
   std::array<float, kMaxEdges> edge_score;
-  std::array<uint32_t, kMaxEdges> edge_n_started;
-  std::array<int, kMaxEdges> picked_visits;
-  std::array<BatchPickKind, kMaxEdges> picked_kind;
+  std::array<uint32_t, kMaxEdges> edge_started_count;
+  std::array<uint8_t, kMaxEdges> edge_pick_index;
+
+  const auto compute_score = [&](size_t index) -> float {
+    return edge_util[index] +
+           puct_mult * static_cast<float>(edges[index].prior) /
+               (1.0f + static_cast<float>(edge_started_count[index]));
+  };
 
   // Edges beyond `tried_count` start with visits == 0 and util == fpu in
   // descending prior order.
   const size_t scan_limit = min_visits_required > 0 ? tried_count : edge_count;
 
-  int cache_filled_index = -1;
-  int highest_picked_index = -1;
+  size_t cached_edge_count = 0;
   const int parent_max_limit = max_limit_io;
-  const int initial_limit = visits_to_distribute;
   int cur_limit = visits_to_distribute;
 
   while (cur_limit > 0) {
@@ -341,21 +345,17 @@ void PuctPolicy<Self>::PickEdgesForBatch(
     int untried_zero_seen_count = 0;
 
     for (size_t i = 0; i < scan_limit; ++i) {
-      if (static_cast<int>(i) > cache_filled_index) {
-        const float prior = static_cast<float>(edges[i].prior);
+      if (i >= cached_edge_count) {
         if (i < tried_count) {
           edge_util[i] = edge_utility(tried[i]);
-          edge_n_started[i] = visits_started(tried[i]);
+          edge_started_count[i] = visits_started(tried[i]);
         } else {
           edge_util[i] = fpu;
-          edge_n_started[i] = 0;
+          edge_started_count[i] = 0;
         }
-        edge_score[i] =
-            edge_util[i] +
-            puct_mult * prior / (1.0f + static_cast<float>(edge_n_started[i]));
-        picked_visits[i] = 0;
-        picked_kind[i] = BatchPickKind::kDescend;
-        cache_filled_index = static_cast<int>(i);
+        edge_score[i] = compute_score(i);
+        edge_pick_index[i] = kUnpicked;
+        cached_edge_count = i + 1;
       }
 
       if (min_visits_required > 0 && i != protected_best_index &&
@@ -377,7 +377,7 @@ void PuctPolicy<Self>::PickEdgesForBatch(
 
       // Untried edges share `fpu` and are sorted by PreferOnTie; once we have
       // seen two unstarted untried edges, no later edge can beat second_best.
-      if (i >= tried_count && edge_n_started[i] == 0) {
+      if (i >= tried_count && edge_started_count[i] == 0) {
         if (++untried_zero_seen_count >= 2) break;
       }
     }
@@ -387,7 +387,8 @@ void PuctPolicy<Self>::PickEdgesForBatch(
     if (second_best_index < edge_count) {
       int estimated_visits_to_change_best = std::numeric_limits<int>::max();
       if (best_without_u < second_best_score) {
-        const float n1 = static_cast<float>(edge_n_started[best_index]) + 1.0f;
+        const float n1 =
+            static_cast<float>(edge_started_count[best_index]) + 1.0f;
         const float prior = static_cast<float>(edges[best_index].prior);
         const float raw =
             prior * puct_mult / (second_best_score - best_without_u) - n1 +
@@ -399,75 +400,66 @@ void PuctPolicy<Self>::PickEdgesForBatch(
       new_visits = std::min(cur_limit, estimated_visits_to_change_best);
     }
 
-    const bool is_already_picked = picked_visits[best_index] > 0;
-    picked_visits[best_index] += new_visits;
     cur_limit -= new_visits;
-    if (static_cast<int>(best_index) > highest_picked_index) {
-      highest_picked_index = static_cast<int>(best_index);
-    }
 
-    if (is_already_picked) {
-      if (picked_kind[best_index] != BatchPickKind::kDescend) {
+    uint8_t& pick_index = edge_pick_index[best_index];
+    uint32_t started_delta = 0;
+    if (pick_index != kUnpicked) {
+      BatchEdgePick& pick = picks_out[pick_index];
+      pick.visit_count += new_visits;
+      if (pick.kind != BatchPickKind::kDescend) {
         // Collision on an unvisited edge we already claimed in this loop:
         // absorb all remaining visits rather than spraying weak siblings.
-        picked_visits[best_index] += cur_limit;
+        pick.visit_count += cur_limit;
         cur_limit = 0;
-        continue;
+      } else {
+        started_delta = static_cast<uint32_t>(new_visits);
       }
-      edge_n_started[best_index] += static_cast<uint32_t>(new_visits);
-      edge_score[best_index] =
-          edge_util[best_index] +
-          puct_mult * static_cast<float>(edges[best_index].prior) /
-              (1.0f + static_cast<float>(edge_n_started[best_index]));
-      continue;
-    }
-
-    const bool is_visited =
-        best_index < tried_count && tried[best_index].stats.visits > 0;
-    const bool is_unstarted =
-        best_index >= tried_count || tried[best_index].in_flight() == 0;
-    if (is_visited) {
-      picked_kind[best_index] = BatchPickKind::kDescend;
-      edge_n_started[best_index] += static_cast<uint32_t>(new_visits);
-      edge_score[best_index] =
-          edge_util[best_index] +
-          puct_mult * static_cast<float>(edges[best_index].prior) /
-              (1.0f + static_cast<float>(edge_n_started[best_index]));
-    } else if (is_unstarted) {
-      // Unvisited edge, not yet in flight: GameGraph reserves 1 for the leaf;
-      // remaining `new_visits - 1` convert into a collision on ancestors.
-      picked_kind[best_index] = BatchPickKind::kVisitUnvisited;
-      edge_n_started[best_index] += 1;
-      edge_score[best_index] =
-          edge_util[best_index] +
-          puct_mult * static_cast<float>(edges[best_index].prior) /
-              (1.0f + static_cast<float>(edge_n_started[best_index]));
     } else {
-      // Unvisited edge already in flight: absorb all remaining visits as a
-      // collision without adding in_flight to this edge.
-      picked_visits[best_index] += cur_limit;
-      picked_kind[best_index] = BatchPickKind::kCollision;
-      cur_limit = 0;
-      if (picked_visits[best_index] == initial_limit) {
-        max_limit_io = parent_max_limit;
+      const bool is_visited =
+          best_index < tried_count && tried[best_index].stats.visits > 0;
+      const bool is_unstarted =
+          best_index >= tried_count || tried[best_index].in_flight() == 0;
+      BatchPickKind kind = BatchPickKind::kDescend;
+      int visit_count = new_visits;
+      if (is_visited) {
+        started_delta = static_cast<uint32_t>(new_visits);
+      } else if (is_unstarted) {
+        // Unvisited edge, not yet in flight: GameGraph reserves 1 for the leaf;
+        // remaining `new_visits - 1` convert into a collision on ancestors.
+        kind = BatchPickKind::kVisitUnvisited;
+        started_delta = 1;
+      } else {
+        // Unvisited edge already in flight: absorb all remaining visits as a
+        // collision without adding in_flight to this edge.
+        kind = BatchPickKind::kCollision;
+        visit_count += cur_limit;
+        cur_limit = 0;
+        if (visit_count == visits_to_distribute) {
+          max_limit_io = parent_max_limit;
+        }
       }
-    }
-  }
-
-  for (int i = 0; i <= highest_picked_index; ++i) {
-    if (picked_visits[i] > 0) {
+      pick_index = static_cast<uint8_t>(picks_out.size());
       picks_out.push_back(BatchEdgePick{
-          .edge_index = static_cast<uint16_t>(i),
-          .move = edges[i].move,
-          .visit_count = picked_visits[i],
-          .kind = picked_kind[i],
+          .edge_index = static_cast<uint16_t>(best_index),
+          .move = edges[best_index].move,
+          .visit_count = visit_count,
+          .kind = kind,
       });
     }
+
+    if (cur_limit > 0) {
+      edge_started_count[best_index] += started_delta;
+      edge_score[best_index] = compute_score(best_index);
+    }
   }
-  absl::c_sort(picks_out, [](const BatchEdgePick& a, const BatchEdgePick& b) {
-    if (a.visit_count != b.visit_count) return a.visit_count > b.visit_count;
-    return a.edge_index < b.edge_index;
-  });
+
+  if (picks_out.size() > 1) {
+    absl::c_sort(picks_out, [](const BatchEdgePick& a, const BatchEdgePick& b) {
+      if (a.visit_count != b.visit_count) return a.visit_count > b.visit_count;
+      return a.edge_index < b.edge_index;
+    });
+  }
 }
 
 template <typename Self>

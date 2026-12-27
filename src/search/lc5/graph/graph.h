@@ -185,8 +185,9 @@ class GameGraph {
 
   void Clear();
 
-  // Inserts a new node initialized from `eval` (counting `eval.leaf` as its
-  // first visit) if absent; returns true if inserted, false if already present.
+  // Inserts a new node initialized from `eval` (packing and sorting edges by
+  // `PreferOnTie`, and counting `eval.leaf` as its first visit) if absent;
+  // returns true if inserted, false if already present.
   bool InsertNode(NodeKey key, const NodeEval& eval, uint16_t wave_clock = 0,
                   uint64_t reachability_fp = kWildcardReachabilityFp);
 
@@ -343,7 +344,7 @@ bool GameGraph<P>::InsertNode(NodeKey key, const NodeEval& eval,
   for (size_t i = 0; i < edges.size(); ++i) {
     edges[i] = {.move = eval.moves[i], .prior = eval.priors[i]};
   }
-  assert(absl::c_is_sorted(edges, PreferOnTie));
+  absl::c_sort(edges, PreferOnTie);
   node.stats = P::MakeNodeStats(eval);
   return true;
 }
@@ -594,12 +595,12 @@ template <GraphPolicy P>
 bool GameGraph<P>::EraseDrawByRuleNode(NodeKey key) {
   auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
-  const Node* node = FindOrNull(shard.nodes, key);
-  if (!node || !IsDrawByRule(node->terminal()) || node->in_flight() > 0) {
-    return false;
-  }
-  assert(node->edges().empty());
-  shard.nodes.erase(key);
+  const auto it = shard.nodes.find(key);
+  if (it == shard.nodes.end()) return false;
+  const Node& node = it->second;
+  if (!IsDrawByRule(node.terminal()) || node.in_flight() > 0) return false;
+  assert(node.edges().empty());
+  shard.nodes.erase(it);
   size_.fetch_sub(1, std::memory_order_relaxed);
   return true;
 }

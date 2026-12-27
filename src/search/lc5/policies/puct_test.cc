@@ -1830,8 +1830,8 @@ TEST(Lc5PuctTest, GatherBatchInlineCacheHitSortsPriorsAndBacksUpOutOfOrder) {
       ++submit_calls_count;
       eval.leaf = {.q = -0.6f, .d = 0.2f, .m = 10.0f};
       eval.priors.assign(eval.moves.size(), 0.01f);
-      // Give the last legal move the highest prior so SortByPrior must move it
-      // to index 0 before InsertNode.
+      // Give the last legal move the highest prior so InsertNode must sort it
+      // to index 0.
       highest_prior_move = eval.moves.back();
       eval.priors.back() = 0.9f;
       return LeafSubmitResult::kCacheHit;

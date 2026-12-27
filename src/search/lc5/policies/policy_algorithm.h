@@ -305,7 +305,9 @@ class PolicyAlgorithm<P>::BatchGatherer {
         config_(config),
         scratch_history_(scratch_history),
         leaf_sink_(leaf_sink),
-        metrics_(metrics) {
+        metrics_(metrics),
+        max_selected_depth_(static_cast<size_t>(
+            metrics.max_selected_depth.load(std::memory_order_relaxed))) {
     dfs_stack_.reserve(128);
     full_path_.reserve(128);
     picked_edges_.reserve(32);
@@ -566,7 +568,7 @@ class PolicyAlgorithm<P>::BatchGatherer {
       RecordCollision(full_path_, frame.visit_count - 1);
     }
 
-    NodeEval eval = DetectTerminal(scratch_history_.GetPositions(), is_root);
+    NodeEval eval = DetectTerminal(scratch_history_.Last(), is_root);
     if (eval.terminal == TerminalKind::kNonTerminal) {
       const PendingLeaf pending{
           .key = node_key,

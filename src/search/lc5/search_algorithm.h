@@ -122,15 +122,14 @@ class SearchAlgorithm {
                                   const std::atomic<bool>& is_stopping) = 0;
 };
 
-// Installs `eval` at `key` (sorting non-terminal priors first) and backs up
-// along `path`, or records a rejected publication and cancels `path` if `key`
-// is already materialized. Returns true if the node was inserted and backed up.
+// Installs `eval` at `key` and backs up along `path`, or records a rejected
+// publication and cancels `path` if `key` is already materialized. Returns true
+// if the node was inserted and backed up.
 inline bool PublishEvaluatedLeaf(
-    SearchAlgorithm& algorithm, NodeKey key, NodeEval& eval,
+    SearchAlgorithm& algorithm, NodeKey key, const NodeEval& eval,
     uint64_t reachability_fp, absl::Span<const PathStep> path,
     std::optional<size_t> first_two_fold_step_index, int two_fold_cycle_plies,
     Metrics& metrics) {
-  if (!eval.moves.empty()) SortByPrior(eval);
   if (!algorithm.InsertNode(key, eval, reachability_fp)) {
     metrics.publications_rejected.fetch_add(1, std::memory_order_relaxed);
     algorithm.CancelPath(path);

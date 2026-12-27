@@ -43,6 +43,9 @@
 
 namespace lczero::lc5 {
 
+// Maximum number of outgoing edges stored by a Node (matches `edges_count_`).
+inline constexpr size_t kMaxEdges = std::numeric_limits<uint8_t>::max();
+
 // A legal move and its prior.
 struct LegalEdge {
   Move move;
@@ -125,7 +128,7 @@ struct Node {
   }
 
   std::span<LegalEdge> AllocateEdges(size_t count) {
-    assert(count <= std::numeric_limits<uint8_t>::max());
+    assert(count <= kMaxEdges);
     edges_data_ = count ? std::make_unique<LegalEdge[]>(count) : nullptr;
     edges_count_ = static_cast<uint8_t>(count);
     return edges();

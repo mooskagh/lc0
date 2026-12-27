@@ -27,7 +27,6 @@
 
 #pragma once
 
-#include <absl/algorithm/container.h>
 #include <absl/types/span.h>
 
 #include <algorithm>
@@ -36,15 +35,11 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
-#include <span>
-#include <tuple>
 #include <utility>
-#include <vector>
 
 #include "chess/position.h"
 #include "search/lc5/graph/key.h"
 #include "search/lc5/graph/node_eval.h"
-#include "search/lc5/graph/prior.h"
 #include "search/lc5/visit.h"
 
 namespace lczero::lc5 {
@@ -146,44 +141,28 @@ inline int CalculateCollisionsLeft(int64_t nodes,
 // Returns a terminal evaluation, or a nonterminal one populated with legal
 // moves. Draws by rule still have legal moves and are only short-circuited
 // below the root, so the root always has moves to search and play.
-inline NodeEval DetectTerminal(std::span<const Position> positions,
-                               bool is_root) {
+inline NodeEval DetectTerminal(const Position& position, bool is_root) {
   NodeEval eval;
-  const Position& position = positions.back();
   const ChessBoard& board = position.GetBoard();
-  const auto legal = board.GenerateLegalMoves();
+  MoveList legal = board.GenerateLegalMoves();
   if (legal.empty()) {
     eval.terminal = board.IsUnderCheck() ? TerminalKind::kCheckmate
                                          : TerminalKind::kStalemate;
-  } else if (!is_root && !board.HasMatingMaterial()) {
-    eval.terminal = TerminalKind::kInsufficientMaterial;
-  } else if (!is_root && position.GetRule50Ply() >= 100) {
-    eval.terminal = TerminalKind::kRule50;
-  } else if (!is_root && position.GetRepetitions() >= 2) {
-    eval.terminal = TerminalKind::kRepetition;
+  } else if (!is_root) {
+    if (!board.HasMatingMaterial()) {
+      eval.terminal = TerminalKind::kInsufficientMaterial;
+    } else if (position.GetRule50Ply() >= 100) {
+      eval.terminal = TerminalKind::kRule50;
+    } else if (position.GetRepetitions() >= 2) {
+      eval.terminal = TerminalKind::kRepetition;
+    }
+  }
+  if (eval.terminal == TerminalKind::kNonTerminal) {
+    eval.moves = std::move(legal);
   } else {
-    eval.moves.assign(legal.begin(), legal.end());
-    return eval;
+    eval.leaf = TerminalValue(eval.terminal);
   }
-  eval.leaf = TerminalValue(eval.terminal);
   return eval;
-}
-
-// Rounds priors to the precision the graph stores them in, then orders edges
-// by descending prior, ties by move encoding.
-inline void SortByPrior(NodeEval& eval) {
-  std::vector<std::pair<float, Move>> edges;
-  edges.reserve(eval.moves.size());
-  for (size_t i = 0; i < eval.moves.size(); ++i) {
-    edges.emplace_back(PackedPrior(eval.priors[i]), eval.moves[i]);
-  }
-  absl::c_sort(edges, [](const auto& a, const auto& b) {
-    if (a.first != b.first) return a.first > b.first;
-    return a.second.raw_data() < b.second.raw_data();
-  });
-  for (size_t i = 0; i < edges.size(); ++i) {
-    std::tie(eval.priors[i], eval.moves[i]) = edges[i];
-  }
 }
 
 }  // namespace lczero::lc5
