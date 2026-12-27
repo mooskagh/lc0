@@ -255,16 +255,16 @@ steady_clock::time_point SearchSession::NextWakeup(
 }
 
 void SearchSession::RespondBestMove() {
+  if (is_aborted_.load(std::memory_order_acquire)) return;
+  const auto finish_time = steady_clock::now();
+  std::vector<ThinkingInfo> infos{BuildThinkingInfo(/*is_final=*/true)};
+  const auto& pv = infos.front().pv;
+  BestMoveInfo best(pv.empty() ? kInvalidMove : pv.front(),
+                    pv.size() > 1 ? pv[1] : Move{});
   if (!is_aborted_.load(std::memory_order_acquire)) {
-    time_budget_.Finish(steady_clock::now());
-    std::vector<ThinkingInfo> infos{BuildThinkingInfo(/*is_final=*/true)};
-    const auto& pv = infos.front().pv;
-    BestMoveInfo best(pv.empty() ? kInvalidMove : pv.front(),
-                      pv.size() > 1 ? pv[1] : Move{});
-    if (!is_aborted_.load(std::memory_order_acquire)) {
-      responder_->OutputThinkingInfo(&infos);
-      responder_->OutputBestMove(&best);
-    }
+    time_budget_.Finish(finish_time);
+    responder_->OutputThinkingInfo(&infos);
+    responder_->OutputBestMove(&best);
   }
 }
 

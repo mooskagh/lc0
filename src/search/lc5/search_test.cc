@@ -1319,6 +1319,104 @@ TEST(Lc5SearchTest, AbortOverridesRepeatedStopBeforeCommitment) {
   EXPECT_EQ(engine->GetGraphSize(), 0u);
 }
 
+TEST(Lc5SearchTest, AbortDuringRespondBestMoveDoesNotMutateTimeManager) {
+  // Wraps a real SearchAlgorithm and triggers a callback during
+  // FillThinkingInfo to deterministically hit the window between entering
+  // RespondBestMove() and committing OutputBestMove().
+  class AbortOnFillAlgorithm final : public SearchAlgorithm {
+   public:
+    explicit AbortOnFillAlgorithm(std::unique_ptr<SearchAlgorithm> inner)
+        : inner_(std::move(inner)) {}
+    void SetOnFillThinkingInfo(std::function<void()> callback) {
+      on_fill_ = std::move(callback);
+    }
+    void Configure(const OptionsDict& options,
+                   const BackendAttributes& backend) override {
+      inner_->Configure(options, backend);
+    }
+    void Clear() override { inner_->Clear(); }
+    void GatherBatch(const VisitOrigin& root, const BatchGatherConfig& config,
+                     Backend* backend, PositionHistory& scratch_history,
+                     absl::flat_hash_set<NodeKey>& in_flight_keys,
+                     GatheredBatch& batch_out, Metrics& metrics) override {
+      inner_->GatherBatch(root, config, backend, scratch_history,
+                          in_flight_keys, batch_out, metrics);
+    }
+    void BackupPath(absl::Span<const PathStep> path, const VisitValue& value,
+                    Metrics& metrics, TerminalKind terminal,
+                    std::optional<size_t> first_two_fold_step_index,
+                    int two_fold_cycle_plies) override {
+      inner_->BackupPath(path, value, metrics, terminal,
+                         first_two_fold_step_index, two_fold_cycle_plies);
+    }
+    void CancelPath(absl::Span<const PathStep> path) override {
+      inner_->CancelPath(path);
+    }
+    void FillThinkingInfo(const VisitOrigin& root,
+                          ThinkingInfo& info) const override {
+      if (on_fill_) on_fill_();
+      inner_->FillThinkingInfo(root, info);
+    }
+    NodeSummary GetNodeSummary(NodeKey key) const override {
+      return inner_->GetNodeSummary(key);
+    }
+    size_t GetGraphSize() const override { return inner_->GetGraphSize(); }
+    void PrepareRoot(NodeKey root) override { inner_->PrepareRoot(root); }
+    bool InsertNode(NodeKey key, const NodeEval& eval,
+                    uint64_t reachability_fp) override {
+      return inner_->InsertNode(key, eval, reachability_fp);
+    }
+    size_t Evict(size_t max, NodeKey keep, uint64_t root_fp,
+                 Metrics* metrics) override {
+      return inner_->Evict(max, keep, root_fp, metrics);
+    }
+    size_t EvictUnreachable(size_t max, NodeKey keep, uint64_t root_fp,
+                            Metrics* metrics,
+                            const std::atomic<bool>& is_stopping) override {
+      return inner_->EvictUnreachable(max, keep, root_fp, metrics, is_stopping);
+    }
+
+   private:
+    std::unique_ptr<SearchAlgorithm> inner_;
+    std::function<void()> on_fill_;
+  };
+
+  AbortOnFillAlgorithm algorithm(MakeTestEngine());
+  ControlledBackend backend;
+  RecordingResponder responder;
+  const auto root = Origin();
+  const TimeManager::Config tm_config{.move_overhead_ms = 0,
+                                      .smart_pruning_factor = 0.0f};
+  const GoParams clock_params{.wtime = 60'000, .nodes = 1};
+  const auto start_time = std::chrono::steady_clock::now();
+
+  TimeManager time_manager;
+  TimeManager baseline_manager;
+  auto budget = time_manager.StartMove(
+      tm_config, clock_params, /*is_black_to_move=*/false, /*game_ply=*/0,
+      /*is_first_move_of_game=*/true, start_time);
+
+  SearchSession session(&algorithm, &backend, &responder, TestSettings(),
+                        std::move(budget), root, clock_params, start_time);
+  algorithm.SetOnFillThinkingInfo([&] { session.Abort(); });
+  session.Start();
+  session.Wait();
+
+  EXPECT_TRUE(responder.bestmoves.empty());
+  EXPECT_TRUE(responder.thinking.empty());
+
+  // Because the search aborted before committing bestmove, TimeManager must
+  // not have banked unused time from the aborted move.
+  const auto probe_time = start_time + std::chrono::milliseconds(100);
+  const auto next_budget = time_manager.StartMove(
+      tm_config, clock_params, /*is_black_to_move=*/false, /*game_ply=*/2,
+      /*is_first_move_of_game=*/false, probe_time);
+  const auto baseline_budget = baseline_manager.StartMove(
+      tm_config, clock_params, /*is_black_to_move=*/false, /*game_ply=*/2,
+      /*is_first_move_of_game=*/false, probe_time);
+  EXPECT_EQ(next_budget.deadline(), baseline_budget.deadline());
+}
+
 TEST(Lc5SearchTest, SingleNodeSearchPlaysTopPriorMove) {
   auto engine = MakeTestEngine();
   ControlledBackend backend;
