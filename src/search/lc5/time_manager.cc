@@ -75,9 +75,8 @@ TimeManager::MoveBudget TimeManager::StartMove(Config config,
   if (params.movetime) {
     const int64_t budget_ms =
         std::max<int64_t>(0, *params.movetime - config.move_overhead_ms);
-    return MoveBudget(this, start_time,
+    return MoveBudget(/*manager=*/nullptr, start_time,
                       start_time + std::chrono::milliseconds(budget_ms),
-                      /*has_clock_budget=*/false,
                       /*smart_pruning_factor=*/0.0f);
   }
   if (params.infinite) return MoveBudget();
@@ -86,7 +85,7 @@ TimeManager::MoveBudget TimeManager::StartMove(Config config,
   if (!remaining_clock_ms) return MoveBudget();
 
   if (*remaining_clock_ms <= config.move_overhead_ms) {
-    return MoveBudget(this, start_time, start_time, /*has_clock_budget=*/true,
+    return MoveBudget(this, start_time, start_time,
                       config.smart_pruning_factor);
   }
 
@@ -118,13 +117,13 @@ TimeManager::MoveBudget TimeManager::StartMove(Config config,
       std::clamp(total_budget_ms, 1.0, static_cast<double>(usable_ms)));
   return MoveBudget(this, start_time,
                     start_time + std::chrono::milliseconds(clamped_ms),
-                    /*has_clock_budget=*/true, config.smart_pruning_factor);
+                    config.smart_pruning_factor);
 }
 
 std::optional<uint64_t> TimeManager::MoveBudget::EstimateRemainingVisits(
     uint64_t visits_completed, Clock::time_point first_visit_time,
     Clock::time_point now) const {
-  if (!has_clock_budget_ || smart_pruning_factor_ <= 0.0f) return std::nullopt;
+  if (smart_pruning_factor_ <= 0.0f) return std::nullopt;
   const auto elapsed = now - first_visit_time;
   const auto warmup = std::min<Clock::duration>(
       kMaxSmartPruningWarmup,
@@ -147,7 +146,7 @@ std::optional<uint64_t> TimeManager::MoveBudget::EstimateRemainingVisits(
 }
 
 void TimeManager::MoveBudget::Finish(Clock::time_point stop_time) {
-  if (!manager_ || !has_clock_budget_) return;
+  if (!manager_) return;
   manager_->saved_time_ms_ = std::max<int64_t>(
       0, std::chrono::duration_cast<std::chrono::milliseconds>(
              *search_deadline_ - stop_time)

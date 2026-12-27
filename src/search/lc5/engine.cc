@@ -56,7 +56,6 @@ void Lc5Engine::ClearGraph() {
 }
 
 void Lc5Engine::SetBackend(Backend* backend) {
-  if (backend_ == backend) return;
   ClearGraph();
   backend_ = backend;
 }

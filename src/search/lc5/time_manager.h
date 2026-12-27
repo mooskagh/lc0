@@ -61,14 +61,12 @@ class TimeManager {
         : manager_(std::exchange(other.manager_, nullptr)),
           start_time_(other.start_time_),
           search_deadline_(other.search_deadline_),
-          has_clock_budget_(other.has_clock_budget_),
           smart_pruning_factor_(other.smart_pruning_factor_) {}
     MoveBudget& operator=(MoveBudget&& other) noexcept {
       if (this != &other) {
         manager_ = std::exchange(other.manager_, nullptr);
         start_time_ = other.start_time_;
         search_deadline_ = other.search_deadline_;
-        has_clock_budget_ = other.has_clock_budget_;
         smart_pruning_factor_ = other.smart_pruning_factor_;
       }
       return *this;
@@ -96,20 +94,17 @@ class TimeManager {
    private:
     friend class TimeManager;
     MoveBudget(TimeManager* manager, Clock::time_point start_time,
-               std::optional<Clock::time_point> search_deadline,
-               bool has_clock_budget, float smart_pruning_factor)
+               Clock::time_point search_deadline, float smart_pruning_factor)
         : manager_(manager),
           start_time_(start_time),
           search_deadline_(search_deadline),
-          has_clock_budget_(has_clock_budget),
           smart_pruning_factor_(smart_pruning_factor) {}
 
+    // Non-null only for an unfinished clock-allocated budget (not movetime,
+    // ponder, or infinite).
     TimeManager* manager_ = nullptr;
     Clock::time_point start_time_{};
     std::optional<Clock::time_point> search_deadline_;
-    // True when the budget was allocated from the clock (not movetime, ponder,
-    // or infinite).
-    bool has_clock_budget_ = false;
     float smart_pruning_factor_ = 0.0f;
   };
 
