@@ -30,6 +30,7 @@
 #include <absl/time/time.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 
 namespace lczero::lc5 {
@@ -78,7 +79,12 @@ void EvictionWorker::StartIdleEviction() {
 }
 
 void EvictionWorker::Notify() {
-  if (!is_waiting_.load(std::memory_order_seq_cst) ||
+  // Dekker handshake with RunActiveLoop: order the caller's prior relaxed
+  // graph-size increment (e.g. GameGraph::InsertNode's `size_.fetch_add`)
+  // before reading `is_waiting_`. Paired with the seq_cst fence in
+  // RunActiveLoop between `is_waiting_.store(true)` and `plan()`.
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  if (!is_waiting_.load(std::memory_order_relaxed) ||
       !is_waiting_.exchange(false, std::memory_order_acq_rel)) {
     return;
   }
@@ -120,7 +126,10 @@ void EvictionWorker::RunActiveLoop() {
         nodes_to_drain = plan();
         if (nodes_to_drain > 0) break;
 
-        is_waiting_.store(true, std::memory_order_seq_cst);
+        is_waiting_.store(true, std::memory_order_relaxed);
+        // Dekker handshake with Notify(): order publishing `is_waiting_`
+        // before re-reading the relaxed graph size inside `plan()`.
+        std::atomic_thread_fence(std::memory_order_seq_cst);
         nodes_to_drain = plan();
         if (nodes_to_drain == 0) mutex_.Await(absl::Condition(&should_wake));
         is_waiting_.store(false, std::memory_order_relaxed);

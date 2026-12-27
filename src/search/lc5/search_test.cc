@@ -1512,6 +1512,38 @@ TEST(Lc5SearchTest, RamOnlyEvictionKeepsGraphBoundedWithoutStore) {
   ExpectNoLeakedReservations(*engine);
 }
 
+TEST(Lc5SearchTest, ActiveEvictionWorkerWakesReliablyOnNotify) {
+  auto engine = MakeTestEngine();
+  const auto root = Origin();
+  NodeEval stub_eval;
+  stub_eval.leaf = {.q = 0.0f, .d = 0.0f, .m = 1.0f};
+  constexpr size_t kMaxGraphSize = 10;
+  ASSERT_TRUE(engine->InsertNode(root.key, stub_eval));
+
+  EvictionWorker worker({.algorithm = engine.get(),
+                         .keep = root.key,
+                         .max_graph_size = kMaxGraphSize});
+  worker.StartActiveSearchEviction();
+
+  uint64_t next_hash = root.key.hash + 1;
+  for (int cycle = 0; cycle < 50; ++cycle) {
+    while (engine->GetGraphSize() <= kMaxGraphSize) {
+      ASSERT_TRUE(engine->InsertNode({.hash = next_hash++}, stub_eval));
+    }
+    worker.Notify();
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (engine->GetGraphSize() > kMaxGraphSize &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    ASSERT_LE(engine->GetGraphSize(), kMaxGraphSize)
+        << "EvictionWorker missed wakeup on cycle " << cycle;
+  }
+  worker.Stop();
+  EXPECT_TRUE(engine->GetNodeSummary(root.key).materialized);
+}
+
 TEST(Lc5SearchTest, MultiMoveUnreachableEvictionAndIdleTrim) {
   // 1. Re-searching the same root leaves all nodes reachable; advancing past an
   //    irreversible pawn move makes the old root and unplayed branches provably
