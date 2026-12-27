@@ -75,7 +75,7 @@ class PolicyRegistry {
 // choice. The registering file must include policy_algorithm.h.
 #define REGISTER_LC5_POLICY(P, priority)                                  \
   namespace {                                                             \
-  [[maybe_unused]] static ::lczero::lc5::PolicyRegistry::Register<        \
+  [[maybe_unused]] ::lczero::lc5::PolicyRegistry::Register<               \
       P, ::lczero::lc5::PolicyAlgorithm<P>> reg_lc5_policy_##P(priority); \
   }
 

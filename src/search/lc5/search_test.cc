@@ -1402,13 +1402,20 @@ TEST(Lc5SearchTest, AbortDuringRespondBestMoveDoesNotMutateTimeManager) {
   // Because the search aborted before committing bestmove, TimeManager must
   // not have mutated its cross-move state (first-move flag, log-pace, EMA NPS).
   const auto probe_time = start_time + std::chrono::milliseconds(100);
-  const auto next_budget = time_manager.StartMove(
+  auto next_budget = time_manager.StartMove(
       tm_config, clock_params, /*is_black_to_move=*/false, /*game_ply=*/2,
       probe_time);
-  const auto baseline_budget = baseline_manager.StartMove(
+  auto baseline_budget = baseline_manager.StartMove(
       tm_config, clock_params, /*is_black_to_move=*/false, /*game_ply=*/2,
       probe_time);
-  EXPECT_EQ(next_budget.deadline(), baseline_budget.deadline());
+  const auto next_deadline = next_budget.Update({}, probe_time).next_deadline;
+  const auto baseline_deadline =
+      baseline_budget.Update({}, probe_time).next_deadline;
+  ASSERT_TRUE(baseline_deadline.has_value());
+  EXPECT_EQ(next_deadline, baseline_deadline);
+  EXPECT_FALSE(next_budget.ShouldStop(*baseline_deadline -
+                                      std::chrono::nanoseconds(1)));
+  EXPECT_TRUE(next_budget.ShouldStop(*baseline_deadline));
 }
 
 TEST(Lc5SearchTest, SingleNodeSearchPlaysTopPriorMove) {

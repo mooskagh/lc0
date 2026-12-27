@@ -55,6 +55,33 @@ int64_t DeadlineMs(const std::optional<Clock::time_point>& deadline,
   return std::chrono::duration_cast<milliseconds>(*deadline - origin).count();
 }
 
+// Finds the exact positive millisecond hard deadline via MoveBudget::ShouldStop.
+int64_t HardDeadlineMs(const TimeManager::MoveBudget& budget,
+                       Clock::time_point origin = kStart) {
+  EXPECT_FALSE(budget.ShouldStop(origin));
+  int64_t lo = 0;
+  int64_t hi = 1;
+  while (!budget.ShouldStop(origin + milliseconds(hi))) {
+    lo = hi;
+    hi *= 2;
+    if (hi > (int64_t{1} << 40)) {
+      ADD_FAILURE() << "MoveBudget appears unbounded";
+      return hi;
+    }
+  }
+  while (lo + 1 < hi) {
+    const int64_t mid = lo + (hi - lo) / 2;
+    if (budget.ShouldStop(origin + milliseconds(mid))) {
+      hi = mid;
+    } else {
+      lo = mid;
+    }
+  }
+  EXPECT_FALSE(budget.ShouldStop(origin + milliseconds(hi) - nanoseconds(1)));
+  EXPECT_TRUE(budget.ShouldStop(origin + milliseconds(hi)));
+  return hi;
+}
+
 // Completes a synthetic first timed move so subsequent StartMove() calls enter
 // adaptive mode (moves 2+).
 void CompleteFirstMove(TimeManager& manager, int64_t elapsed_ms = 100,
@@ -70,7 +97,6 @@ void ExpectNoDeadline(const GoParams& params, bool is_black_to_move) {
   TimeManager manager;
   auto budget = manager.StartMove(kConfig, params, is_black_to_move,
                                   /*game_ply=*/0, kStart);
-  EXPECT_EQ(budget.deadline(), std::nullopt);
   for (const auto now :
        {kStart - nanoseconds(1), kStart, kStart + std::chrono::hours(24)}) {
     EXPECT_FALSE(budget.ShouldStop(now));
@@ -89,7 +115,7 @@ void ExpectHardDeadline(const GoParams& params, bool is_black_to_move,
   auto budget =
       manager.StartMove(config, params, is_black_to_move, game_ply, kStart);
   const auto deadline = kStart + milliseconds(expected_ms);
-  EXPECT_EQ(budget.deadline(), deadline);
+  EXPECT_EQ(budget.Update({}, kStart).next_deadline, deadline);
   EXPECT_FALSE(budget.ShouldStop(deadline - nanoseconds(1)));
   for (const auto now : {deadline, deadline + nanoseconds(1),
                          deadline + std::chrono::hours(1)}) {
@@ -123,22 +149,22 @@ TEST(Lc5TimeManagerTest, FirstMoveOnlyAppliesOnceAfterFinishAndResetRestores) {
   // Unfinished StartMove does not consume the first-move flag.
   {
     const auto dropped = manager.StartMove(kConfig, params, false, 0, kStart);
-    EXPECT_EQ(DeadlineMs(dropped.deadline()), 543);
+    EXPECT_EQ(HardDeadlineMs(dropped), 543);
   }
   auto move1 = manager.StartMove(kConfig, params, false, 0, kStart);
-  EXPECT_EQ(DeadlineMs(move1.deadline()), 543);
+  EXPECT_EQ(HardDeadlineMs(move1), 543);
   move1.Finish(kStart + milliseconds(500), /*visits_completed_count=*/1000);
 
   // Move 2 uses adaptive mode (not first-move bonus); its hard cap is much
   // larger than move 1's fixed deadline while target_ms starts near
   // exp(1.0) * fair_move.
   auto move2 = manager.StartMove(kConfig, params, false, 2, kStart);
-  EXPECT_GT(DeadlineMs(move2.deadline()), 543);
+  EXPECT_GT(HardDeadlineMs(move2), 543);
 
   // Reset restores first-move behavior.
   manager.Reset();
   const auto reset_move1 = manager.StartMove(kConfig, params, false, 0, kStart);
-  EXPECT_EQ(DeadlineMs(reset_move1.deadline()), 543);
+  EXPECT_EQ(HardDeadlineMs(reset_move1), 543);
 }
 
 TEST(Lc5TimeManagerTest, MoveOverheadAndExtremeTimeTroubleNeverFloorHardCap) {
@@ -174,7 +200,7 @@ TEST(Lc5TimeManagerTest, MoveOverheadAndExtremeTimeTroubleNeverFloorHardCap) {
     const auto budget = manager.StartMove(
         config, GoParams{.wtime = 105, .winc = 1000, .movestogo = 1}, false, 20,
         kStart);
-    EXPECT_EQ(DeadlineMs(budget.deadline()), 5);
+    EXPECT_EQ(HardDeadlineMs(budget), 5);
   }
 }
 
@@ -182,8 +208,8 @@ TEST(Lc5TimeManagerTest, LogLogisticCurveIncreasesFairShareThroughMiddlegame) {
   const GoParams params{.wtime = 10200};
   const auto first_move_budget_at_ply = [&](int ply) {
     TimeManager manager;
-    return DeadlineMs(
-        manager.StartMove(kConfig, params, false, ply, kStart).deadline());
+    return HardDeadlineMs(
+        manager.StartMove(kConfig, params, false, ply, kStart));
   };
   // Past ply 12 the book-ply bonus is capped at 12, so increases reflect purely
   // the log-logistic residual moves-to-go curve.
@@ -207,22 +233,16 @@ TEST(Lc5TimeManagerTest, IncludesOnlyActiveSideIncrement) {
   const GoParams params{.wtime = 10200, .btime = 5200, .winc = 100, .binc = 200};
   TimeManager white_mgr;
   TimeManager white_noinc_mgr;
-  const int64_t w_inc = DeadlineMs(
-      white_mgr.StartMove(kConfig, params, false, 0, kStart).deadline());
-  const int64_t w_noinc =
-      DeadlineMs(white_noinc_mgr
-                     .StartMove(kConfig, GoParams{.wtime = 10200, .binc = 200},
-                                false, 0, kStart)
-                     .deadline());
+  const int64_t w_inc =
+      HardDeadlineMs(white_mgr.StartMove(kConfig, params, false, 0, kStart));
+  const int64_t w_noinc = HardDeadlineMs(white_noinc_mgr.StartMove(
+      kConfig, GoParams{.wtime = 10200, .binc = 200}, false, 0, kStart));
   EXPECT_GT(w_inc, w_noinc);
 
   // Negative increment clamps to 0.
   TimeManager neg_inc_mgr;
-  const int64_t w_neg =
-      DeadlineMs(neg_inc_mgr
-                     .StartMove(kConfig, GoParams{.wtime = 10200, .winc = -100},
-                                false, 0, kStart)
-                     .deadline());
+  const int64_t w_neg = HardDeadlineMs(neg_inc_mgr.StartMove(
+      kConfig, GoParams{.wtime = 10200, .winc = -100}, false, 0, kStart));
   EXPECT_EQ(w_neg, w_noinc);
 }
 
@@ -234,13 +254,13 @@ TEST(Lc5TimeManagerTest, RepeatingTcGuardRelaxesSingleMoveCapNearTimeControl) {
   CompleteFirstMove(near_mgr);
   const auto near_budget = near_mgr.StartMove(
       kConfig, GoParams{.wtime = 10200, .movestogo = 2}, false, 40, kStart);
-  EXPECT_EQ(DeadlineMs(near_budget.deadline()), 10000);
+  EXPECT_EQ(HardDeadlineMs(near_budget), 10000);
 
   TimeManager far_mgr;
   CompleteFirstMove(far_mgr);
   const auto far_budget = far_mgr.StartMove(
       kConfig, GoParams{.wtime = 10200, .movestogo = 4}, false, 40, kStart);
-  EXPECT_EQ(DeadlineMs(far_budget.deadline()), 3500);
+  EXPECT_EQ(HardDeadlineMs(far_budget), 3500);
 }
 
 TEST(Lc5TimeManagerTest, GoParamsPrecedenceAndPreparationTime) {
@@ -289,7 +309,7 @@ TEST(Lc5TimeManagerTest, DirectTargetStopWorksWithoutSmartPruning) {
   // well below hard_cap.
   auto budget = manager.StartMove(
       no_sp, GoParams{.wtime = 20200, .winc = 200}, false, 20, kStart);
-  const int64_t hard_cap_ms = DeadlineMs(budget.deadline());
+  const int64_t hard_cap_ms = HardDeadlineMs(budget);
   const std::array<RootEdgeSummary, 2> easy_edges = {{
       {.visits = 500, .wl = 0.85f, .d = 0.05f},
       {.visits = 10, .wl = 0.10f, .d = 0.20f},
@@ -811,7 +831,7 @@ TEST(Lc5TimeManagerTest, Survives200MoveStcAndLtcGamesWithoutFlagging) {
         auto budget = manager.StartMove(kConfig, params, false,
                                         /*game_ply=*/2 * move, kStart);
         ASSERT_FALSE(budget.ShouldStop(kStart));
-        const int64_t hard_cap_ms = DeadlineMs(budget.deadline());
+        const int64_t hard_cap_ms = HardDeadlineMs(budget);
         EXPECT_GT(hard_cap_ms, 0);
         EXPECT_LE(hard_cap_ms, *params.wtime - kConfig.move_overhead_ms);
         budget.Finish(kStart + milliseconds(hard_cap_ms),
@@ -830,7 +850,7 @@ TEST(Lc5TimeManagerTest, Survives200MoveStcAndLtcGamesWithoutFlagging) {
         auto budget = manager.StartMove(kConfig, params, false,
                                         /*game_ply=*/16 + 2 * move, kStart);
         ASSERT_FALSE(budget.ShouldStop(kStart));
-        const int64_t hard_cap_ms = DeadlineMs(budget.deadline());
+        const int64_t hard_cap_ms = HardDeadlineMs(budget);
         EXPECT_LE(hard_cap_ms, *params.wtime - kConfig.move_overhead_ms);
         const int64_t spent_ms = (move % 5 == 4)
                                      ? hard_cap_ms

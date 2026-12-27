@@ -65,7 +65,6 @@ struct Node;
 template <typename P>
 struct TriedEdge {
   TriedEdge() = default;
-  explicit TriedEdge(typename P::EdgeStats stats) : stats(std::move(stats)) {}
 
   uint32_t in_flight() const { return in_flight_; }
 

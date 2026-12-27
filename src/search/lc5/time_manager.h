@@ -93,10 +93,6 @@ class TimeManager {
     MoveBudget(MoveBudget&&) noexcept = default;
     MoveBudget& operator=(MoveBudget&&) noexcept = default;
 
-    // Hard deadline by which the search must stop; nullopt if unbounded.
-    const std::optional<Clock::time_point>& deadline() const {
-      return hard_deadline_;
-    }
     bool ShouldStop(Clock::time_point now) const {
       return hard_deadline_ && now >= *hard_deadline_;
     }
@@ -137,8 +133,7 @@ class TimeManager {
       float prev_wl = 0.0f;
       float ema_h3 = 0.0f;
       float q_init = 0.0f;
-      bool is_ema_initialized = false;
-      bool is_q_init_set = false;
+      bool is_initialized = false;
     };
 
     MoveBudget(Mode mode, TimeManager* manager, Clock::time_point start_time,

@@ -71,15 +71,14 @@ struct Metrics {
 };
 
 template <typename T, typename U>
-bool RaiseHighWater(std::atomic<T>& target, U value) {
+void RaiseHighWater(std::atomic<T>& target, U value) {
   T old = target.load(std::memory_order_relaxed);
   while (old < static_cast<T>(value)) {
     if (target.compare_exchange_weak(old, static_cast<T>(value),
                                      std::memory_order_relaxed)) {
-      return true;
+      return;
     }
   }
-  return false;
 }
 
 // Non-atomic per-batch accumulator flushed once per batch to `Metrics` to

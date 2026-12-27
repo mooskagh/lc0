@@ -28,6 +28,7 @@
 #include "search/lc5/time_manager.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <limits>
 
@@ -39,7 +40,6 @@ namespace {
 // Log-logistic median residual moves-to-go curve and first-move bonus.
 constexpr double kTimeCurveMidpoint = 51.5;
 constexpr double kTimeCurveSteepness = 7.0;
-constexpr double kSlowMover = 1.0;
 constexpr double kFirstMoveBonus = 1.8;
 constexpr double kBookPlyBonus = 0.25;
 constexpr int kMaxBookBonusPlies = 12;
@@ -189,8 +189,7 @@ TimeManager::MoveBudget TimeManager::StartMove(Config config,
                       config.smart_pruning_factor);
   }
 
-  const double nom_target_base_ms =
-      std::exp(log_pace_) * fair_move_ms * kSlowMover;
+  const double nom_target_base_ms = std::exp(log_pace_) * fair_move_ms;
   const bool is_near_tc = params.movestogo && *params.movestogo > 0 &&
                           *params.movestogo <= kRepeatingTcGuardMoves;
   const double single_move_cap_ms =
@@ -293,13 +292,10 @@ void TimeManager::MoveBudget::UpdateBatchEma(
     const float wl_cur = tried_edges[i].wl;
     if (visits_cur == 0) continue;
     EdgeEmaState& state = edge_states_[i];
-    if (!state.is_q_init_set) {
+    if (!state.is_initialized) {
       state.q_init = wl_cur;
-      state.is_q_init_set = true;
-    }
-    if (!state.is_ema_initialized) {
       state.ema_h3 = wl_cur;
-      state.is_ema_initialized = true;
+      state.is_initialized = true;
     } else if (visits_cur > state.prev_visits_count) {
       const double delta_visits =
           static_cast<double>(visits_cur - state.prev_visits_count);
@@ -370,8 +366,8 @@ double TimeManager::MoveBudget::ComputeDifficultyMultiplier(
   const bool is_q_gap_overturn =
       best_other_wl && (best_wl - *best_other_wl) < kOverturnQGap;
   const bool is_ema_overturn =
-      second_index && edge_states_[best_index].is_ema_initialized &&
-      edge_states_[*second_index].is_ema_initialized &&
+      second_index && edge_states_[best_index].is_initialized &&
+      edge_states_[*second_index].is_initialized &&
       edge_states_[*second_index].ema_h3 >
           edge_states_[best_index].ema_h3 + kOverturnEmaMargin &&
       second_visits >= kOverturnMinVisits &&
@@ -428,7 +424,7 @@ double TimeManager::MoveBudget::ComputeDifficultyMultiplier(
   }
 
   // 4. Move-session leader WL shift.
-  if (edge_states_[best_index].is_q_init_set &&
+  if (edge_states_[best_index].is_initialized &&
       progress.visits_completed_count >= kQShiftMinNodes) {
     log_m += kQShiftWeight *
              std::clamp((std::fabs(best_wl - edge_states_[best_index].q_init) -
@@ -468,7 +464,7 @@ std::optional<uint64_t> TimeManager::MoveBudget::ComputeRemainingVisitsEstimate(
       return std::nullopt;
     }
   }
-  if (now >= target_deadline) return uint64_t{0};
+  assert(now < target_deadline);
 
   double nps = 0.0;
   const double ema_nps = manager_.ptr ? manager_.ptr->ema_nps_ : 0.0;

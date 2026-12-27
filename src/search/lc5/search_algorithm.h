@@ -94,7 +94,7 @@ struct BatchGatherConfig {
   int max_collision_visits_count = 1;
 };
 
-// Summary counters returned by BatchGatherer::GatherBatch.
+// Summary counter returned by BatchGatherer::GatherBatch.
 struct BatchGatherStats {
   size_t out_of_order_completed_count = 0;
 };

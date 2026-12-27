@@ -41,7 +41,6 @@
 #include "chess/bitboard.h"
 #include "chess/board.h"
 #include "chess/position.h"
-#include "search/lc5/policies/policy_algorithm.h"
 #include "search/lc5/policies/registry.h"
 #include "search/lc5/search_algorithm.h"
 #include "search/lc5/settings.h"
@@ -54,7 +53,6 @@ struct TestPolicy : PuctPolicy<TestPolicy> {
 };
 
 using Node = lc5::Node<TestPolicy>;
-using Tried = TriedEdge<TestPolicy>;
 
 Move M(File from, File to) {
   return Move::White(Square(from, kRank2), Square(to, kRank3));
@@ -64,12 +62,8 @@ LegalEdge MakeEdge(File file, float prior) {
   return {.move = M(file, file), .prior = prior};
 }
 
-Tried MakeTried(uint32_t visits, float q = 0.0f, float m = 0.0f) {
-  return Tried(ValueStats{.visits = visits, .q = q, .m = m});
-}
-
 Node MakeNode(ValueStats stats, std::initializer_list<LegalEdge> edges,
-              std::initializer_list<Tried> tried = {}) {
+              std::initializer_list<ValueStats> tried = {}) {
   NodeEval eval;
   eval.moves.reserve(edges.size());
   eval.priors.reserve(edges.size());
@@ -81,7 +75,11 @@ Node MakeNode(ValueStats stats, std::initializer_list<LegalEdge> edges,
   node.stats = stats;
   if (tried.size() > 0) {
     node.GrowTried(tried.size());
-    std::copy(tried.begin(), tried.end(), node.tried().begin());
+    auto tried_span = node.tried();
+    size_t i = 0;
+    for (const ValueStats& edge_stats : tried) {
+      tried_span[i++].stats = edge_stats;
+    }
   }
   return node;
 }
@@ -281,7 +279,7 @@ TEST(Lc5PuctTest, FirstUntriedEdgeCompetesWithTriedOnes) {
     const Node node = MakeNode({.visits = 2},
                                {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.3f),
                                 MakeEdge(kFileC, 0.2f)},
-                               {MakeTried(1, q)});
+                               {{.visits = 1, .q = q}});
     // The tried edge scores q + 0.25 and the first untried one 0.3.
     EXPECT_EQ(PickOneEdge(node, TestParams()), q > 0.05f ? 0u : 1u);
   }
@@ -299,7 +297,7 @@ TEST(Lc5PuctTest, InFlightEdgeLosesUrgency) {
 TEST(Lc5PuctTest, CompletedVisitsOnlyCountInPuctTotals) {
   Node node =
       MakeNode({.visits = 2}, {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.3f)},
-               {MakeTried(1, 0.25f)});
+               {{.visits = 1, .q = 0.25f}});
   node.ReserveEdge(0, 3);
   // Completed-visit totals (matching dag_classic): sqrt(N) = 1, edge A scores
   // 0.25 + 0.5 * 1 / 5 = 0.35 and edge B 0.3 * 1 = 0.30.
@@ -313,10 +311,11 @@ TEST(Lc5PuctTest, MovesLeftPrefersShorterWinsAndLongerLosses) {
     // Equal priors and visits, so without moves-left the tie goes to edge A.
     // The node has M 20; edge A's child has M 30 (10 plies longer) and edge
     // B's child M 10 (10 plies shorter).
-    const Node node =
-        MakeNode({.visits = 3, .q = node_q, .m = 20.0f},
-                 {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.5f)},
-                 {MakeTried(1, edge_q, 31.0f), MakeTried(1, edge_q, 11.0f)});
+    const Node node = MakeNode(
+        {.visits = 3, .q = node_q, .m = 20.0f},
+        {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.5f)},
+        {{.visits = 1, .q = edge_q, .m = 31.0f},
+         {.visits = 1, .q = edge_q, .m = 11.0f}});
     return PickOneEdge(node, params);
   };
   // Edge |Q| 0.9 is (0.9 - 0.8) / 0.2 = 0.5 above the threshold, so the
@@ -348,8 +347,9 @@ Node MakeBoundedNode(size_t edges, std::vector<GameResultBounds> bounds,
   node.GrowTried(bounds.size());
   auto tried_span = node.tried();
   for (size_t i = 0; i < bounds.size(); ++i) {
-    tried_span[i] = MakeTried(1, bounds[i].lower);
-    tried_span[i].stats.bounds = bounds[i];
+    tried_span[i].stats = {.visits = 1,
+                           .q = static_cast<float>(bounds[i].lower),
+                           .bounds = bounds[i]};
   }
   return node;
 }
@@ -510,7 +510,7 @@ TEST(Lc5PuctTest, GetBestMoveRanksVisitsThenQThenPrior) {
 
   // Tried edges without a visit don't beat a visited edge.
   node.GrowTried(3);
-  node.tried()[2] = MakeTried(1, -0.9f);
+  node.tried()[2].stats = {.visits = 1, .q = -0.9f};
   EXPECT_EQ(TestPolicy::GetBestMove(node, TestParams()), node.edges()[2].move);
 
   node.tried()[1].stats = {.visits = 2, .q = -0.5f};
@@ -1156,7 +1156,9 @@ TEST(Lc5PuctTest, RootSmartPruningSkipsEdgesThatCannotCatchBestMove) {
   const Node node = MakeNode(
       {.visits = 33},
       {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.4f), MakeEdge(kFileC, 0.1f)},
-      {MakeTried(20, 0.0f), MakeTried(10, 0.0f), MakeTried(2, 0.0f)});
+      {{.visits = 20, .q = 0.0f},
+       {.visits = 10, .q = 0.0f},
+       {.visits = 2, .q = 0.0f}});
   // Unlimited playouts: edge B has higher PUCT score than A.
   EXPECT_EQ(PickOneEdge(node, params), 1u);
   // With 10 remaining playouts: B (gap 10) can still catch A, C (gap 18) not.
