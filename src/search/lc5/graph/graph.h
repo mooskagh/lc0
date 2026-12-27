@@ -36,6 +36,7 @@
 #include <atomic>
 #include <bit>
 #include <cassert>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -49,22 +50,36 @@
 
 namespace lczero::lc5 {
 
+// How a multivisit batch-gather pick reserves and descends along an edge.
+enum class BatchPickKind : uint8_t {
+  kDescend,         // Visited edge: reserve `visit_count`, descend with all.
+  kVisitUnvisited,  // Unvisited edge, first claim: reserve 1, cap max_limit=1.
+  kCollision,       // Unvisited edge already in flight: reserve 0, collision.
+};
+
 // One edge chosen during a multivisit batch-gather pass at a node.
 template <typename P>
 struct BatchEdgePick {
   uint16_t edge_index = 0;
   Move move{};
   int visit_count = 0;
-  // True when descent stops at this edge's child (unvisited edge claimed for
-  // 1 leaf, or unvisited edge already in flight).
-  bool is_stop_picking = false;
-  // True when `is_stop_picking` is true and 1 in_flight reservation was
-  // claimed on this edge for a real visit; false means pure collision (0
-  // added to this edge's in_flight).
-  bool is_visit_child = false;
-  // Edge stats prior to this reservation, populated only when this edge had
-  // in_flight == 0 before being reserved (enables DAG divergence refresh).
+  BatchPickKind kind = BatchPickKind::kDescend;
+  // Edge stats prior to this reservation, populated by
+  // `GameGraph::SelectEdgesForBatch` when this edge had `in_flight == 0`
+  // before being reserved (enables DAG divergence refresh).
   std::optional<typename P::EdgeStats> incoming_edge_stats{};
+
+  uint32_t ReservedVisitsCount() const {
+    switch (kind) {
+      case BatchPickKind::kDescend:
+        return static_cast<uint32_t>(visit_count);
+      case BatchPickKind::kVisitUnvisited:
+        return 1;
+      case BatchPickKind::kCollision:
+        return 0;
+    }
+    return 0;
+  }
 };
 
 template <typename P>
@@ -88,11 +103,49 @@ struct BatchSelectResult {
   typename P::BackupValue diverged_backup{};
 };
 
+// Contract required of a policy `P` used with `GameGraph<P>`.
+// `Node<P>`, `TriedEdge<P>`, `BatchEdgePick<P>`, and `BatchSelectResult<P>`
+// remain unconstrained so CRTP policy bases (e.g. `PuctPolicy<Self>`) can name
+// them while `Self` is incomplete.
+template <typename P>
+concept GraphPolicy =
+    std::default_initializable<typename P::Params> &&
+    std::semiregular<typename P::NodeStats> &&
+    std::semiregular<typename P::EdgeStats> &&
+    std::default_initializable<typename P::BackupValue> &&
+    std::movable<typename P::BackupValue> &&
+    requires(
+        const Node<P>& const_node, Node<P>& node, TriedEdge<P>& edge,
+        const typename P::NodeStats& node_stats,
+        const typename P::EdgeStats& edge_stats,
+        const typename P::Params& params, const typename P::BackupValue& backup,
+        const NodeEval& eval, int visits_to_distribute, int& max_limit_io,
+        uint64_t remaining_playouts, std::vector<BatchEdgePick<P>>& picks_out) {
+      { P::MakeNodeStats(eval) } -> std::same_as<typename P::NodeStats>;
+      { P::GetNodeVisits(node_stats) } -> std::same_as<uint32_t>;
+      { P::IsEvictionProtected(node_stats) } -> std::same_as<bool>;
+      { P::BackupLeaf(node, backup) } -> std::same_as<typename P::BackupValue>;
+      {
+        P::BackupThroughEdge(node, edge, backup)
+      } -> std::same_as<typename P::BackupValue>;
+      {
+        P::GetProvenNodeValue(const_node, params)
+      } -> std::same_as<std::optional<VisitValue>>;
+      {
+        P::GetDivergentChildBackup(const_node, edge_stats, params)
+      } -> std::same_as<std::optional<typename P::BackupValue>>;
+      {
+        P::PickEdgesForBatch(const_node, params, visits_to_distribute,
+                             max_limit_io, remaining_playouts, picks_out)
+      } -> std::same_as<void>;
+    };
+
 // Sharded map from NodeKey to materialized node search state and outgoing
 // edges. Edges do not point to children; callers derive child keys from their
-// own history. The policy P owns the node and edge statistics, how a backup
-// updates them and how an edge is selected.
-template <typename P>
+// own history. `GameGraph` owns node storage, `tried_` growth, and `in_flight`
+// reservations; policy `P` owns node/edge statistics, pure read-only edge
+// selection, and backup math.
+template <GraphPolicy P>
 class GameGraph {
   static constexpr size_t kShardCount = 1024;
   static_assert(kShardCount > 1 && std::has_single_bit(kShardCount));
@@ -119,7 +172,9 @@ class GameGraph {
   std::optional<BackupValue> BackupLeaf(NodeKey key, BackupValue backup);
 
   // Multivisit batch selection under a single shard lock: checks node state
-  // (missing/terminal/proven/diverged) and delegates to P::PickEdgesForBatch.
+  // (missing/terminal/proven/diverged), delegates read-only selection to
+  // `P::PickEdgesForBatch`, and applies `tried_` growth and `in_flight`
+  // reservations.
   BatchSelectResult<P> SelectEdgesForBatch(
       NodeKey key, const typename P::Params& params, bool is_stop_at_proven,
       uint16_t wave_clock,
@@ -168,17 +223,38 @@ class GameGraph {
   const Shard& ShardFor(NodeKey key) const { return shards_[ShardIndex(key)]; }
 
   static void TouchNodeLocked(Node& node, uint16_t wave_clock) {
-    if (node.wave_clock != wave_clock) node.wave_clock = wave_clock;
+    if (node.wave_clock() != wave_clock) node.set_wave_clock(wave_clock);
   }
 
-  // Releases one reservation of the edge at `index` (in_flight -= 1).
-  static void ReleaseEdgeLocked(Node& node, size_t index) {
-    auto tried = node.tried();
-    assert(index < tried.size());
-    assert(tried[index].in_flight > 0);
-    assert(node.in_flight > 0);
-    --tried[index].in_flight;
-    --node.in_flight;
+  // Grows `node.tried_` at most once, snapshots `incoming_edge_stats` for any
+  // reserved edge that was idle (`in_flight == 0`), and applies reservations.
+  static void ApplyBatchReservationsLocked(
+      Node& node, std::vector<BatchEdgePick<P>>& picks) {
+    std::optional<size_t> max_reserved_index;
+    for (const auto& pick : picks) {
+      assert(pick.edge_index < node.edges().size());
+      assert(pick.move == node.edges()[pick.edge_index].move);
+      assert(pick.visit_count > 0);
+      if (pick.ReservedVisitsCount() > 0 &&
+          (!max_reserved_index || pick.edge_index > *max_reserved_index)) {
+        max_reserved_index = pick.edge_index;
+      }
+    }
+    if (!max_reserved_index) return;
+    node.GrowTried(*max_reserved_index + 1);
+    const auto tried = node.tried();
+    for (auto& pick : picks) {
+      const uint32_t delta = pick.ReservedVisitsCount();
+      if (delta == 0) continue;
+      assert(!pick.incoming_edge_stats.has_value());
+      if (pick.kind == BatchPickKind::kVisitUnvisited) {
+        assert(tried[pick.edge_index].in_flight() == 0);
+      }
+      if (tried[pick.edge_index].in_flight() == 0) {
+        pick.incoming_edge_stats = tried[pick.edge_index].stats;
+      }
+      node.ReserveEdge(pick.edge_index, delta);
+    }
   }
 
   static constexpr size_t kEvictWindow = 4096;
@@ -203,15 +279,15 @@ class GameGraph {
   EvictCursor evict_cursor_ ABSL_GUARDED_BY(evict_mutex_);
 };
 
-template <typename P>
+template <GraphPolicy P>
 uint32_t GameGraph<P>::GetNodeVisits(NodeKey key) const {
   const auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
   const Node* node = FindOrNull(shard.nodes, key);
-  return node ? node->stats.visits : 0;
+  return node ? P::GetNodeVisits(node->stats) : 0;
 }
 
-template <typename P>
+template <GraphPolicy P>
 std::optional<Node<P>> GameGraph<P>::SnapshotNode(NodeKey key) const {
   const auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
@@ -220,7 +296,7 @@ std::optional<Node<P>> GameGraph<P>::SnapshotNode(NodeKey key) const {
   return *node;
 }
 
-template <typename P>
+template <GraphPolicy P>
 void GameGraph<P>::Clear() {
   for (auto& shard : shards_) {
     absl::MutexLock lock(shard.mutex);
@@ -233,7 +309,7 @@ void GameGraph<P>::Clear() {
   evict_cursor_ = {};
 }
 
-template <typename P>
+template <GraphPolicy P>
 bool GameGraph<P>::InsertNode(NodeKey key, const NodeEval& eval,
                               uint16_t wave_clock, uint64_t reachability_fp) {
   assert(eval.moves.size() == eval.priors.size());
@@ -244,19 +320,19 @@ bool GameGraph<P>::InsertNode(NodeKey key, const NodeEval& eval,
   if (!inserted) return false;
   size_.fetch_add(1, std::memory_order_relaxed);
   Node& node = it->second;
-  node.terminal = eval.terminal;
-  node.wave_clock = wave_clock;
-  node.reachability_fp = reachability_fp;
+  node.set_terminal(eval.terminal);
+  node.set_wave_clock(wave_clock);
+  node.set_reachability_fp(reachability_fp);
   auto edges = node.AllocateEdges(eval.moves.size());
   for (size_t i = 0; i < edges.size(); ++i) {
     edges[i] = {.move = eval.moves[i], .prior = eval.priors[i]};
   }
   assert(absl::c_is_sorted(edges, PreferOnTie));
-  P::InitNodeStats(node, eval);
+  node.stats = P::MakeNodeStats(eval);
   return true;
 }
 
-template <typename P>
+template <GraphPolicy P>
 void GameGraph<P>::TouchNode(NodeKey key, uint16_t wave_clock) {
   auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
@@ -265,7 +341,7 @@ void GameGraph<P>::TouchNode(NodeKey key, uint16_t wave_clock) {
   }
 }
 
-template <typename P>
+template <GraphPolicy P>
 std::optional<typename P::BackupValue> GameGraph<P>::BackupLeaf(
     NodeKey key, BackupValue backup) {
   auto& shard = ShardFor(key);
@@ -275,7 +351,7 @@ std::optional<typename P::BackupValue> GameGraph<P>::BackupLeaf(
   return P::BackupLeaf(*node, backup);
 }
 
-template <typename P>
+template <GraphPolicy P>
 BatchSelectResult<P> GameGraph<P>::SelectEdgesForBatch(
     NodeKey key, const typename P::Params& params, bool is_stop_at_proven,
     uint16_t wave_clock,
@@ -287,9 +363,9 @@ BatchSelectResult<P> GameGraph<P>::SelectEdgesForBatch(
   Node* node = FindOrNull(shard.nodes, key);
   if (!node) return {.status = BatchSelectResult<P>::kNodeMissing};
   TouchNodeLocked(*node, wave_clock);
-  if (node->terminal != TerminalKind::kNonTerminal || node->edges().empty()) {
+  if (node->terminal() != TerminalKind::kNonTerminal || node->edges().empty()) {
     return {.status = BatchSelectResult<P>::kNodeTerminal,
-            .terminal = node->terminal};
+            .terminal = node->terminal()};
   }
   if (is_stop_at_proven) {
     if (const auto value = P::GetProvenNodeValue(*node, params)) {
@@ -303,53 +379,41 @@ BatchSelectResult<P> GameGraph<P>::SelectEdgesForBatch(
               .diverged_backup = *diverged_backup};
     }
   }
-  P::PickEdgesForBatch(*node, params, visits_to_distribute, max_limit_io,
-                       remaining_playouts, picks_out);
+  P::PickEdgesForBatch(std::as_const(*node), params, visits_to_distribute,
+                       max_limit_io, remaining_playouts, picks_out);
+  ApplyBatchReservationsLocked(*node, picks_out);
   return {.status = BatchSelectResult<P>::kEdgesPicked};
 }
 
-template <typename P>
+template <GraphPolicy P>
 void GameGraph<P>::AddEdgeInFlight(NodeKey key, uint16_t edge_index,
                                    uint32_t delta) {
   if (delta == 0) return;
   auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
-  Node& node = FindOrAssert(shard.nodes, key);
-  auto tried = node.tried();
-  assert(edge_index < tried.size());
-  assert(tried[edge_index].in_flight <=
-         std::numeric_limits<uint32_t>::max() - delta);
-  assert(node.in_flight <= std::numeric_limits<uint32_t>::max() - delta);
-  tried[edge_index].in_flight += delta;
-  node.in_flight += delta;
+  FindOrAssert(shard.nodes, key).ReserveEdge(edge_index, delta);
 }
 
-template <typename P>
+template <GraphPolicy P>
 void GameGraph<P>::ReleaseEdgeInFlight(NodeKey key, uint16_t edge_index,
                                        uint32_t delta) {
   if (delta == 0) return;
   auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
-  Node& node = FindOrAssert(shard.nodes, key);
-  auto tried = node.tried();
-  assert(edge_index < tried.size());
-  assert(tried[edge_index].in_flight >= delta);
-  assert(node.in_flight >= delta);
-  tried[edge_index].in_flight -= delta;
-  node.in_flight -= delta;
+  FindOrAssert(shard.nodes, key).ReleaseEdge(edge_index, delta);
 }
 
-template <typename P>
+template <GraphPolicy P>
 typename P::BackupValue GameGraph<P>::BackupThroughEdgeByIndex(
     NodeKey key, uint16_t edge_index, BackupValue backup) {
   auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
   Node& node = FindOrAssert(shard.nodes, key);
-  ReleaseEdgeLocked(node, edge_index);
+  node.ReleaseEdge(edge_index, /*delta=*/1);
   return P::BackupThroughEdge(node, node.tried()[edge_index], backup);
 }
 
-template <typename P>
+template <GraphPolicy P>
 template <typename PickFn>
 size_t GameGraph<P>::EvictFromShards(size_t max, bool is_unreachable_sweep,
                                      PickFn&& pick_in_shard,
@@ -401,12 +465,12 @@ size_t GameGraph<P>::EvictFromShards(size_t max, bool is_unreachable_sweep,
   return erased_count;
 }
 
-template <typename P>
+template <GraphPolicy P>
 size_t GameGraph<P>::EvictNodes(size_t max, double fraction,
                                 uint16_t current_wave, uint64_t root_fp,
                                 NodeKey keep) {
   struct Candidate {
-    bool is_proven;
+    bool is_protected;
     bool is_interior;
     uint32_t decayed_visits;
     uint16_t inv_wave_age;
@@ -414,7 +478,7 @@ size_t GameGraph<P>::EvictNodes(size_t max, double fraction,
     typename Map::iterator it;
 
     auto Rank() const {
-      return std::tie(is_proven, is_interior, decayed_visits, inv_wave_age,
+      return std::tie(is_protected, is_interior, decayed_visits, inv_wave_age,
                       visits);
     }
   };
@@ -441,8 +505,8 @@ size_t GameGraph<P>::EvictNodes(size_t max, double fraction,
           auto cur = it++;
           ++window;
           const Node& node = cur->second;
-          if (node.in_flight != 0 || cur->first == keep) continue;
-          if (!MayReach(root_fp, node.reachability_fp)) {
+          if (node.in_flight() != 0 || cur->first == keep) continue;
+          if (!MayReach(root_fp, node.reachability_fp())) {
             evict_node(cur);
             ++unreachable_erased_count;
             continue;
@@ -450,16 +514,16 @@ size_t GameGraph<P>::EvictNodes(size_t max, double fraction,
           // Concurrent wave ticks can stamp freshly touched nodes ahead of the
           // `current_wave` snapshot; treat negative modular deltas as age 0.
           const int16_t wave_diff = static_cast<int16_t>(
-              static_cast<uint16_t>(current_wave - node.wave_clock));
+              static_cast<uint16_t>(current_wave - node.wave_clock()));
           const uint16_t wave_age =
               wave_diff < 0 ? uint16_t{0} : static_cast<uint16_t>(wave_diff);
+          const uint32_t visits = P::GetNodeVisits(node.stats);
           candidates.push_back({
-              .is_proven = node.stats.bounds.Proven(),
-              .is_interior = !node.tried().empty() || node.stats.visits > 1,
-              .decayed_visits =
-                  node.stats.visits >> std::min<uint32_t>(wave_age, 31u),
+              .is_protected = P::IsEvictionProtected(node.stats),
+              .is_interior = !node.tried().empty() || visits > 1,
+              .decayed_visits = visits >> std::min<uint32_t>(wave_age, 31u),
               .inv_wave_age = static_cast<uint16_t>(~wave_age),
-              .visits = node.stats.visits,
+              .visits = visits,
               .it = cur,
           });
         }
@@ -483,7 +547,7 @@ size_t GameGraph<P>::EvictNodes(size_t max, double fraction,
       });
 }
 
-template <typename P>
+template <GraphPolicy P>
 size_t GameGraph<P>::EvictUnreachableNodes(
     size_t max, uint64_t root_fp, NodeKey keep,
     const std::atomic<bool>& is_stopping) {
@@ -498,8 +562,8 @@ size_t GameGraph<P>::EvictUnreachableNodes(
             break;
           }
           auto cur = it++;
-          if (cur->second.in_flight != 0 || cur->first == keep ||
-              MayReach(root_fp, cur->second.reachability_fp)) {
+          if (cur->second.in_flight() != 0 || cur->first == keep ||
+              MayReach(root_fp, cur->second.reachability_fp())) {
             continue;
           }
           evict_node(cur);
@@ -510,12 +574,12 @@ size_t GameGraph<P>::EvictUnreachableNodes(
       &is_stopping);
 }
 
-template <typename P>
+template <GraphPolicy P>
 bool GameGraph<P>::EraseDrawByRuleNode(NodeKey key) {
   auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
   const Node* node = FindOrNull(shard.nodes, key);
-  if (!node || !IsDrawByRule(node->terminal) || node->in_flight > 0) {
+  if (!node || !IsDrawByRule(node->terminal()) || node->in_flight() > 0) {
     return false;
   }
   assert(node->edges().empty());

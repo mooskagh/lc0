@@ -46,6 +46,7 @@
 #include "search/lc5/graph/graph.h"
 #include "search/lc5/graph/node.h"
 #include "search/lc5/graph/value.h"
+#include "search/lc5/search_algorithm.h"
 #include "utils/optionsdict.h"
 #include "utils/optionsparser.h"
 
@@ -115,12 +116,19 @@ struct PuctPolicy {
     bool is_repetition = false;
   };
 
-  // Seeds a newly materialized node's statistics and bounds from `eval`.
-  static void InitNodeStats(Node<Self>& node, const NodeEval& eval) {
-    node.stats.Add(eval.leaf);
+  // Builds a newly materialized node's initial statistics and bounds from
+  // `eval`.
+  static NodeStats MakeNodeStats(const NodeEval& eval) {
+    NodeStats stats;
+    stats.Add(eval.leaf);
     if (IsExact(eval.terminal)) {
-      node.stats.bounds = GameResultBounds::Exact(eval.leaf.q, eval.leaf.m);
+      stats.bounds = GameResultBounds::Exact(eval.leaf.q, eval.leaf.m);
     }
+    return stats;
+  }
+  static uint32_t GetNodeVisits(const NodeStats& stats) { return stats.visits; }
+  static bool IsEvictionProtected(const NodeStats& stats) {
+    return stats.bounds.Proven();
   }
 
   // Starts backprop from a leaf; `exact` (non-repetition terminals, proven
@@ -150,24 +158,31 @@ struct PuctPolicy {
             .child_visits = 0,
             .is_repetition = backup.is_repetition};
   }
-  // Parent-frame draw backup substituted when stepping past an in-search
-  // two-fold repetition.
-  static BackupValue MakeRepetitionBackup(float parent_moves_left) {
-    return {.value = {.q = 0.0f, .d = 1.0f, .m = parent_moves_left},
-            .bounds = {},
-            .child_visits = 0,
-            .is_repetition = true};
+  // Substitutes a parent-frame repetition draw when stepping past an in-search
+  // two-fold repetition, unless `backup` is already proven under
+  // StickyEndgames. Returns true if `backup` was replaced.
+  static bool ApplyTwoFoldRepetition(BackupValue& backup,
+                                     float parent_moves_left,
+                                     const Params& params) {
+    if (params.sticky_endgames && backup.bounds.Proven()) return false;
+    backup = {.value = {.q = 0.0f, .d = 1.0f, .m = parent_moves_left},
+              .bounds = {},
+              .child_visits = 0,
+              .is_repetition = true};
+    return true;
   }
 
   using BatchEdgePick = lc5::BatchEdgePick<Self>;
 
-  // Distributes `visits_to_distribute` visits across `node`'s edges using
-  // completed visits only for `puct_mult` and `visited_policy` (matching
-  // dag_classic), reserving `in_flight` on selected edges in place. Updates
-  // `max_limit_io` with the minimum `estimated_visits_to_change_best` along the
-  // path (restoring parent's limit on a pure collision that consumes all
-  // visits). Populates `picks_out` sorted by descending `visit_count`.
-  static void PickEdgesForBatch(Node<Self>& node, const Params& params,
+  // Pure read-only edge selection: distributes `visits_to_distribute` visits
+  // across `node`'s edges using completed visits only for `puct_mult` and
+  // `visited_policy` (matching dag_classic). `GameGraph` applies `tried_`
+  // growth, `in_flight` reservations, and `incoming_edge_stats` snapshots
+  // afterward. Updates `max_limit_io` with the minimum
+  // `estimated_visits_to_change_best` along the path (restoring parent's limit
+  // on a pure collision that consumes all visits). Populates `picks_out` sorted
+  // by descending `visit_count`.
+  static void PickEdgesForBatch(const Node<Self>& node, const Params& params,
                                 int visits_to_distribute, int& max_limit_io,
                                 uint64_t remaining_playouts,
                                 std::vector<BatchEdgePick>& picks_out);
@@ -198,6 +213,10 @@ struct PuctPolicy {
   // StickyEndgames, a proven win or loss as a mate score instead.
   static void FillThinkingInfo(const Node<Self>& node, const Params& params,
                                ThinkingInfo& info);
+  // Summarizes a materialized node for search limits, info output, and smart
+  // pruning.
+  static NodeSummary MakeNodeSummary(const Node<Self>& node,
+                                     const Params& params);
 
  protected:
   // Adds a leaf visit directly to `node` (no outgoing edge). A terminal node
@@ -227,7 +246,7 @@ struct PuctPolicy {
 
 template <typename Self>
 void PuctPolicy<Self>::PickEdgesForBatch(
-    Node<Self>& node, const Params& params, int visits_to_distribute,
+    const Node<Self>& node, const Params& params, int visits_to_distribute,
     int& max_limit_io, uint64_t remaining_playouts,
     std::vector<BatchEdgePick>& picks_out) {
   constexpr size_t kMaxEdges = 256;
@@ -238,14 +257,15 @@ void PuctPolicy<Self>::PickEdgesForBatch(
   picks_out.clear();
 
   const NodeStats& stats = node.stats;
+  const auto tried = node.tried();
+  const size_t tried_count = tried.size();
 
   // Match dag_classic: use completed visits only for `puct_mult` and
   // `visited_policy`. Safe because unvisited edges cap `in_flight` at 1.
   uint64_t completed_children_visits = 0;
   float visited_policy = 0.0f;
-  const auto initial_tried = node.tried();
-  for (size_t i = 0; i < initial_tried.size(); ++i) {
-    const uint32_t visits = initial_tried[i].stats.visits;
+  for (size_t i = 0; i < tried_count; ++i) {
+    const uint32_t visits = tried[i].stats.visits;
     if (visits > 0) {
       completed_children_visits += visits;
       visited_policy += static_cast<float>(edges[i].prior);
@@ -265,17 +285,20 @@ void PuctPolicy<Self>::PickEdgesForBatch(
           : stats.Q() - params.fpu_value * std::sqrt(visited_policy);
   const bool is_moves_left_active = params.moves_left.ActiveAt(stats.Q());
 
-  const auto edge_utility = [&](const TriedEdge<Self>& tried) -> float {
-    if (tried.stats.visits == 0) return fpu;
-    const GameResultBounds& bounds = tried.stats.bounds;
+  const auto edge_utility = [&](const TriedEdge<Self>& edge) -> float {
+    if (edge.stats.visits == 0) return fpu;
+    const GameResultBounds& bounds = edge.stats.bounds;
     if (params.sticky_endgames && bounds.Proven()) return bounds.lower;
     const float q =
         params.sticky_endgames
-            ? std::clamp<float>(tried.stats.Q(), bounds.lower, bounds.upper)
-            : tried.stats.Q();
+            ? std::clamp<float>(edge.stats.Q(), bounds.lower, bounds.upper)
+            : edge.stats.Q();
     return is_moves_left_active ? q + params.moves_left.Utility(
-                                          tried.stats.M() - 1.0f, stats.M(), q)
+                                          edge.stats.M() - 1.0f, stats.M(), q)
                                 : q;
+  };
+  const auto visits_started = [](const TriedEdge<Self>& edge) -> uint32_t {
+    return edge.stats.visits + edge.in_flight();
   };
 
   // Per-edge root smart pruning: skip edges that cannot catch the current best
@@ -283,12 +306,11 @@ void PuctPolicy<Self>::PickEdgesForBatch(
   uint64_t min_visits_required = 0;
   size_t protected_best_index = edge_count;
   if (remaining_playouts < std::numeric_limits<uint64_t>::max() &&
-      !initial_tried.empty()) {
+      tried_count > 0) {
     protected_best_index = GetBestMoveIndex(node, params);
-    const uint64_t best_visits =
-        protected_best_index < initial_tried.size()
-            ? initial_tried[protected_best_index].stats.visits
-            : 0;
+    const uint64_t best_visits = protected_best_index < tried_count
+                                     ? tried[protected_best_index].stats.visits
+                                     : 0;
     if (best_visits > remaining_playouts) {
       min_visits_required = best_visits - remaining_playouts;
     }
@@ -298,15 +320,11 @@ void PuctPolicy<Self>::PickEdgesForBatch(
   std::array<float, kMaxEdges> edge_score;
   std::array<uint32_t, kMaxEdges> edge_n_started;
   std::array<int, kMaxEdges> picked_visits;
-  std::array<bool, kMaxEdges> picked_is_stop;
-  std::array<bool, kMaxEdges> picked_is_visit_child;
-  std::array<std::optional<EdgeStats>, kMaxEdges> picked_edge_stats;
+  std::array<BatchPickKind, kMaxEdges> picked_kind;
 
-  // Snapshot original tried size before reserving new edges; edges beyond this
-  // index start with visits == 0 and util == fpu in descending prior order.
-  const size_t initial_tried_count = initial_tried.size();
-  const size_t scan_limit =
-      min_visits_required > 0 ? initial_tried_count : edge_count;
+  // Edges beyond `tried_count` start with visits == 0 and util == fpu in
+  // descending prior order.
+  const size_t scan_limit = min_visits_required > 0 ? tried_count : edge_count;
 
   int cache_filled_index = -1;
   int highest_picked_index = -1;
@@ -325,10 +343,9 @@ void PuctPolicy<Self>::PickEdgesForBatch(
     for (size_t i = 0; i < scan_limit; ++i) {
       if (static_cast<int>(i) > cache_filled_index) {
         const float prior = static_cast<float>(edges[i].prior);
-        if (i < initial_tried_count) {
-          const auto& tried = node.tried()[i];
-          edge_util[i] = edge_utility(tried);
-          edge_n_started[i] = tried.VisitsStarted();
+        if (i < tried_count) {
+          edge_util[i] = edge_utility(tried[i]);
+          edge_n_started[i] = visits_started(tried[i]);
         } else {
           edge_util[i] = fpu;
           edge_n_started[i] = 0;
@@ -337,14 +354,12 @@ void PuctPolicy<Self>::PickEdgesForBatch(
             edge_util[i] +
             puct_mult * prior / (1.0f + static_cast<float>(edge_n_started[i]));
         picked_visits[i] = 0;
-        picked_is_stop[i] = false;
-        picked_is_visit_child[i] = false;
-        picked_edge_stats[i].reset();
+        picked_kind[i] = BatchPickKind::kDescend;
         cache_filled_index = static_cast<int>(i);
       }
 
       if (min_visits_required > 0 && i != protected_best_index &&
-          node.tried()[i].stats.visits < min_visits_required) {
+          tried[i].stats.visits < min_visits_required) {
         continue;
       }
 
@@ -362,7 +377,7 @@ void PuctPolicy<Self>::PickEdgesForBatch(
 
       // Untried edges share `fpu` and are sorted by PreferOnTie; once we have
       // seen two unstarted untried edges, no later edge can beat second_best.
-      if (i >= initial_tried_count && edge_n_started[i] == 0) {
+      if (i >= tried_count && edge_n_started[i] == 0) {
         if (++untried_zero_seen_count >= 2) break;
       }
     }
@@ -392,16 +407,13 @@ void PuctPolicy<Self>::PickEdgesForBatch(
     }
 
     if (is_already_picked) {
-      if (picked_is_stop[best_index]) {
+      if (picked_kind[best_index] != BatchPickKind::kDescend) {
         // Collision on an unvisited edge we already claimed in this loop:
         // absorb all remaining visits rather than spraying weak siblings.
         picked_visits[best_index] += cur_limit;
         cur_limit = 0;
         continue;
       }
-      assert(best_index < node.tried().size());
-      node.tried()[best_index].in_flight += static_cast<uint32_t>(new_visits);
-      node.in_flight += static_cast<uint32_t>(new_visits);
       edge_n_started[best_index] += static_cast<uint32_t>(new_visits);
       edge_score[best_index] =
           edge_util[best_index] +
@@ -410,30 +422,22 @@ void PuctPolicy<Self>::PickEdgesForBatch(
       continue;
     }
 
-    if (best_index >= node.tried().size()) {
-      node.ResizeTried(best_index + 1);
-    }
-    auto& tried = node.tried()[best_index];
-    if (tried.stats.visits > 0) {
-      if (tried.in_flight == 0) {
-        picked_edge_stats[best_index] = tried.stats;
-      }
-      tried.in_flight += static_cast<uint32_t>(new_visits);
-      node.in_flight += static_cast<uint32_t>(new_visits);
+    const bool is_visited =
+        best_index < tried_count && tried[best_index].stats.visits > 0;
+    const bool is_unstarted =
+        best_index >= tried_count || tried[best_index].in_flight() == 0;
+    if (is_visited) {
+      picked_kind[best_index] = BatchPickKind::kDescend;
       edge_n_started[best_index] += static_cast<uint32_t>(new_visits);
       edge_score[best_index] =
           edge_util[best_index] +
           puct_mult * static_cast<float>(edges[best_index].prior) /
               (1.0f + static_cast<float>(edge_n_started[best_index]));
-    } else if (tried.in_flight == 0) {
-      // Unvisited edge, not yet in flight: reserve exactly 1 for the leaf;
+    } else if (is_unstarted) {
+      // Unvisited edge, not yet in flight: GameGraph reserves 1 for the leaf;
       // remaining `new_visits - 1` convert into a collision on ancestors.
-      picked_edge_stats[best_index] = tried.stats;
-      tried.in_flight = 1;
-      node.in_flight += 1;
+      picked_kind[best_index] = BatchPickKind::kVisitUnvisited;
       edge_n_started[best_index] += 1;
-      picked_is_visit_child[best_index] = true;
-      picked_is_stop[best_index] = true;
       edge_score[best_index] =
           edge_util[best_index] +
           puct_mult * static_cast<float>(edges[best_index].prior) /
@@ -442,8 +446,7 @@ void PuctPolicy<Self>::PickEdgesForBatch(
       // Unvisited edge already in flight: absorb all remaining visits as a
       // collision without adding in_flight to this edge.
       picked_visits[best_index] += cur_limit;
-      picked_is_stop[best_index] = true;
-      picked_is_visit_child[best_index] = false;
+      picked_kind[best_index] = BatchPickKind::kCollision;
       cur_limit = 0;
       if (picked_visits[best_index] == initial_limit) {
         max_limit_io = parent_max_limit;
@@ -457,9 +460,7 @@ void PuctPolicy<Self>::PickEdgesForBatch(
           .edge_index = static_cast<uint16_t>(i),
           .move = edges[i].move,
           .visit_count = picked_visits[i],
-          .is_stop_picking = picked_is_stop[i],
-          .is_visit_child = picked_is_visit_child[i],
-          .incoming_edge_stats = picked_edge_stats[i],
+          .kind = picked_kind[i],
       });
     }
   }
@@ -523,6 +524,42 @@ void PuctPolicy<Self>::FillThinkingInfo(const Node<Self>& node,
         bounds.lower == 1 ? (bounds.plies + 1) / 2 : -(bounds.plies / 2);
     info.score.reset();
   }
+}
+
+template <typename Self>
+NodeSummary PuctPolicy<Self>::MakeNodeSummary(const Node<Self>& node,
+                                              const Params& params) {
+  const auto edges = node.edges();
+  const auto tried = node.tried();
+  NodeSummary summary{
+      .materialized = true,
+      .visits = node.stats.visits,
+      .edges = edges.size(),
+      .decided = IsNodeDecided(node, params),
+  };
+  if (edges.empty()) return summary;
+
+  const size_t best_index = GetBestMoveIndex(node, params);
+  summary.best_move = edges[best_index].move;
+  summary.best_edge_visits =
+      best_index < tried.size() ? tried[best_index].stats.visits : 0;
+
+  // Under StickyEndgames, proven-lost edges cannot overtake a non-lost best
+  // move by gaining visits, so exclude them from smart-pruning contention.
+  const auto is_proven_loss = [&](size_t index) {
+    return params.sticky_endgames && index < tried.size() &&
+           tried[index].stats.bounds.Proven() &&
+           tried[index].stats.bounds.lower < 0;
+  };
+  const bool exclude_proven_losses = !is_proven_loss(best_index);
+  for (size_t i = 0; i < tried.size(); ++i) {
+    if (i == best_index || (exclude_proven_losses && is_proven_loss(i))) {
+      continue;
+    }
+    summary.second_edge_visits =
+        std::max<uint64_t>(summary.second_edge_visits, tried[i].stats.visits);
+  }
+  return summary;
 }
 
 template <typename Self>

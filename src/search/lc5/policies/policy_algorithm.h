@@ -34,6 +34,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -47,9 +48,39 @@
 
 namespace lczero::lc5 {
 
+// Contract required of a policy `P` used with `PolicyAlgorithm<P>`.
+template <typename P>
+concept SearchPolicy =
+    GraphPolicy<P> &&
+    requires(const Node<P>& node, const typename P::Params& params,
+             typename P::BackupValue& backup,
+             const typename P::BackupValue& const_backup,
+             const VisitValue& value, bool is_exact, bool is_repetition,
+             float parent_moves_left, ThinkingInfo& info,
+             const OptionsDict& options, const BackendAttributes& backend) {
+      {
+        P::Params::FromOptions(options, backend)
+      } -> std::same_as<typename P::Params>;
+      {
+        P::MakeLeafBackup(value, is_exact, is_repetition)
+      } -> std::same_as<typename P::BackupValue>;
+      {
+        P::MakeSkipBackup(const_backup)
+      } -> std::same_as<typename P::BackupValue>;
+      {
+        P::MakeStaleBackup(const_backup)
+      } -> std::same_as<typename P::BackupValue>;
+      {
+        P::ApplyTwoFoldRepetition(backup, parent_moves_left, params)
+      } -> std::same_as<bool>;
+      { P::GetBestMove(node, params) } -> std::same_as<Move>;
+      { P::FillThinkingInfo(node, params, info) } -> std::same_as<void>;
+      { P::MakeNodeSummary(node, params) } -> std::same_as<NodeSummary>;
+    };
+
 // SearchAlgorithm backed by a GameGraph<P>, delegating node/edge statistics,
 // selection, and backup to policy P (see PuctPolicy in puct.h).
-template <typename P>
+template <SearchPolicy P>
 class PolicyAlgorithm final : public SearchAlgorithm {
  public:
   void Configure(const OptionsDict& options,
@@ -104,7 +135,7 @@ class PolicyAlgorithm final : public SearchAlgorithm {
     PositionHistory history = root.history;
     absl::flat_hash_set<NodeKey> seen{root.key};
     while (node && info.pv.size() < kMaxPvLength &&
-           node->terminal == TerminalKind::kNonTerminal &&
+           node->terminal() == TerminalKind::kNonTerminal &&
            !node->edges().empty()) {
       const Move move = P::GetBestMove(*node, params_);
       Move uci_move = move;
@@ -120,38 +151,7 @@ class PolicyAlgorithm final : public SearchAlgorithm {
 
   NodeSummary GetNodeSummary(NodeKey key) const override {
     const auto node = graph_.SnapshotNode(key);
-    if (!node) return {};
-    const auto edges = node->edges();
-    const auto tried = node->tried();
-    NodeSummary summary{
-        .materialized = true,
-        .visits = node->stats.visits,
-        .edges = edges.size(),
-        .decided = P::IsNodeDecided(*node, params_),
-    };
-    if (edges.empty()) return summary;
-
-    const size_t best_index = P::GetBestMoveIndex(*node, params_);
-    summary.best_move = edges[best_index].move;
-    summary.best_edge_visits =
-        best_index < tried.size() ? tried[best_index].stats.visits : 0;
-
-    // Under StickyEndgames, proven-lost edges cannot overtake a non-lost best
-    // move by gaining visits, so exclude them from smart-pruning contention.
-    const auto is_proven_loss = [&](size_t index) {
-      return params_.sticky_endgames && index < tried.size() &&
-             tried[index].stats.bounds.Proven() &&
-             tried[index].stats.bounds.lower < 0;
-    };
-    const bool exclude_proven_losses = !is_proven_loss(best_index);
-    for (size_t i = 0; i < tried.size(); ++i) {
-      if (i == best_index || (exclude_proven_losses && is_proven_loss(i))) {
-        continue;
-      }
-      summary.second_edge_visits =
-          std::max<uint64_t>(summary.second_edge_visits, tried[i].stats.visits);
-    }
-    return summary;
+    return node ? P::MakeNodeSummary(*node, params_) : NodeSummary{};
   }
 
   size_t GetGraphSize() const override { return graph_.Size(); }
@@ -227,10 +227,10 @@ class PolicyAlgorithm final : public SearchAlgorithm {
     for (size_t step_index = path.size(); step_index-- > 0;) {
       if (two_fold.first_step_index &&
           step_index + 1 == *two_fold.first_step_index &&
-          !(params_.sticky_endgames && backup.bounds.Proven())) {
+          P::ApplyTwoFoldRepetition(
+              backup, static_cast<float>(two_fold.cycle_plies) + 1.0f,
+              params_)) {
         metrics.two_fold_visits.fetch_add(1, std::memory_order_relaxed);
-        backup = P::MakeRepetitionBackup(
-            static_cast<float>(two_fold.cycle_plies) + 1.0f);
       }
       const PathStep& step = path[step_index];
       backup =
@@ -274,7 +274,7 @@ class PolicyAlgorithm final : public SearchAlgorithm {
 //
 // `~BatchGatherer()` releases any remaining stack frames and all un-reverted
 // collisions so only queued leaves retain `in_flight == 1` on exit.
-template <typename P>
+template <SearchPolicy P>
 class PolicyAlgorithm<P>::BatchGatherer {
  public:
   BatchGatherer(PolicyAlgorithm& algorithm, const VisitOrigin& root,
@@ -596,26 +596,27 @@ class PolicyAlgorithm<P>::BatchGatherer {
     // first.
     for (auto it = picked_edges_.rbegin(); it != picked_edges_.rend(); ++it) {
       const auto& pick = *it;
-      if (pick.is_stop_picking && !pick.is_visit_child) {
-        RecordDepth(full_path_.size() + 1);
-        RecordCollision(
-            full_path_, pick.visit_count,
-            UpsizeLimit(pick.visit_count, node_max_limit, round_limit));
-        continue;
-      }
-
       int child_visit_count = pick.visit_count;
       int child_max_limit = node_max_limit;
-      if (pick.is_stop_picking) {
-        // Unvisited edge: PickEdgesForBatch reserved only 1 in_flight on
-        // `pick.edge_index`. Peel extra visits onto `full_path_` and cap
-        // `max_limit` at 1 so this edge can never be upsized above 1.
-        assert(pick.is_visit_child);
-        if (pick.visit_count > 1) {
-          RecordCollision(full_path_, pick.visit_count - 1);
-        }
-        child_visit_count = 1;
-        child_max_limit = 1;
+      switch (pick.kind) {
+        case BatchPickKind::kCollision:
+          RecordDepth(full_path_.size() + 1);
+          RecordCollision(
+              full_path_, pick.visit_count,
+              UpsizeLimit(pick.visit_count, node_max_limit, round_limit));
+          continue;
+        case BatchPickKind::kVisitUnvisited:
+          // Unvisited edge: GameGraph reserved only 1 in_flight on
+          // `pick.edge_index`. Peel extra visits onto `full_path_` and cap
+          // `max_limit` at 1 so this edge can never be upsized above 1.
+          if (pick.visit_count > 1) {
+            RecordCollision(full_path_, pick.visit_count - 1);
+          }
+          child_visit_count = 1;
+          child_max_limit = 1;
+          break;
+        case BatchPickKind::kDescend:
+          break;
       }
 
       dfs_stack_.push_back(DfsFrame{
@@ -654,7 +655,7 @@ class PolicyAlgorithm<P>::BatchGatherer {
   bool is_stopped_ = false;
 };
 
-template <typename P>
+template <SearchPolicy P>
 BatchGatherStats PolicyAlgorithm<P>::GatherBatch(
     const VisitOrigin& root, const BatchGatherConfig& config,
     PositionHistory& scratch_history, LeafSink& leaf_sink, Metrics& metrics) {

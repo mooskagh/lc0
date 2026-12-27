@@ -64,7 +64,7 @@ LegalEdge MakeEdge(File file, float prior) {
 }
 
 Tried MakeTried(uint32_t visits, float q = 0.0f, float m = 0.0f) {
-  return {.stats = {.visits = visits, .q = q, .m = m}};
+  return Tried(ValueStats{.visits = visits, .q = q, .m = m});
 }
 
 Node MakeNode(ValueStats stats, std::initializer_list<LegalEdge> edges,
@@ -74,7 +74,7 @@ Node MakeNode(ValueStats stats, std::initializer_list<LegalEdge> edges,
   auto edge_span = node.AllocateEdges(edges.size());
   std::copy(edges.begin(), edges.end(), edge_span.begin());
   if (tried.size() > 0) {
-    node.ResizeTried(tried.size());
+    node.GrowTried(tried.size());
     std::copy(tried.begin(), tried.end(), node.tried().begin());
   }
   return node;
@@ -126,7 +126,7 @@ VisitOrigin StartOrigin() {
 }
 
 size_t PickOneEdge(
-    Node node, const PuctParams& params,
+    const Node& node, const PuctParams& params,
     uint64_t remaining_playouts = std::numeric_limits<uint64_t>::max()) {
   std::vector<TestPolicy::BatchEdgePick> picks;
   int max_limit = std::numeric_limits<int>::max();
@@ -275,18 +275,19 @@ TEST(Lc5PuctTest, FirstUntriedEdgeCompetesWithTriedOnes) {
 }
 
 TEST(Lc5PuctTest, InFlightEdgeLosesUrgency) {
-  const Node node =
-      MakeNode({.visits = 1}, {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.3f)},
-               {Tried{.in_flight = 1}});
+  Node node =
+      MakeNode({.visits = 1}, {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.3f)});
+  node.GrowTried(1);
+  node.ReserveEdge(0, 1);
   // Edge A scores 0.5 / 2 with one visit in flight; edge B scores 0.3.
   EXPECT_EQ(PickOneEdge(node, TestParams()), 1u);
 }
 
 TEST(Lc5PuctTest, CompletedVisitsOnlyCountInPuctTotals) {
-  Tried tried = MakeTried(1, 0.25f);
-  tried.in_flight = 3;
-  const Node node = MakeNode(
-      {.visits = 2}, {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.3f)}, {tried});
+  Node node =
+      MakeNode({.visits = 2}, {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.3f)},
+               {MakeTried(1, 0.25f)});
+  node.ReserveEdge(0, 3);
   // Completed-visit totals (matching dag_classic): sqrt(N) = 1, edge A scores
   // 0.25 + 0.5 * 1 / 5 = 0.35 and edge B 0.3 * 1 = 0.30.
   EXPECT_EQ(PickOneEdge(node, TestParams()), 0u);
@@ -327,7 +328,7 @@ Node MakeBoundedNode(size_t edges, std::vector<GameResultBounds> bounds) {
   for (size_t i = 0; i < edges; ++i) {
     edge_span[i] = MakeEdge(File::FromIdx(i), 1.0f / edges);
   }
-  node.ResizeTried(bounds.size());
+  node.GrowTried(bounds.size());
   auto tried_span = node.tried();
   for (size_t i = 0; i < bounds.size(); ++i) {
     tried_span[i] = MakeTried(1, bounds[i].lower);
@@ -347,12 +348,12 @@ GameResultBounds WithPlies(GameResultBounds bounds, uint8_t plies) {
 TEST(Lc5PuctTest, TerminalLossProvesParentWin) {
   // The child is checkmated: its install leaf is exact.
   Node child;
-  child.terminal = TerminalKind::kCheckmate;
-  TestPolicy::InitNodeStats(child,
-                            {.terminal = TerminalKind::kCheckmate,
-                             .leaf = TerminalValue(TerminalKind::kCheckmate),
-                             .moves = {},
-                             .priors = {}});
+  child.set_terminal(TerminalKind::kCheckmate);
+  child.stats = TestPolicy::MakeNodeStats(
+      {.terminal = TerminalKind::kCheckmate,
+       .leaf = TerminalValue(TerminalKind::kCheckmate),
+       .moves = {},
+       .priors = {}});
   EXPECT_EQ(child.stats.visits, 1u);
   EXPECT_EQ(child.stats.bounds, kLoss);
   const GameResultBounds from_child = child.stats.bounds.Parent();
@@ -472,14 +473,12 @@ TEST(Lc5PuctTest, GetBestMoveRanksVisitsThenQThenPrior) {
                             MakeEdge(kFileC, 0.2f)});
   // With no visits yet, falls back to the highest-prior edge.
   EXPECT_EQ(TestPolicy::GetBestMove(node, TestParams()), node.edges()[0].move);
-  node.ResizeTried(1);
-  node.tried()[0] = Tried{.in_flight = 1};
+  node.GrowTried(1);
+  node.ReserveEdge(0, 1);
   EXPECT_EQ(TestPolicy::GetBestMove(node, TestParams()), node.edges()[0].move);
 
   // Tried edges without a visit don't beat a visited edge.
-  node.ResizeTried(3);
-  node.tried()[0] = Tried{.in_flight = 1};
-  node.tried()[1] = Tried{};
+  node.GrowTried(3);
   node.tried()[2] = MakeTried(1, -0.9f);
   EXPECT_EQ(TestPolicy::GetBestMove(node, TestParams()), node.edges()[2].move);
 
@@ -1148,9 +1147,9 @@ TEST(Lc5PuctTest, PickEdgesForBatchCapsUnvisitedInFlightAndUsesCompletedStats) {
                        {MakeEdge(kFileA, 0.90f), MakeEdge(kFileB, 0.05f),
                         MakeEdge(kFileC, 0.05f)});
 
-  // Round 1: distributing 20 visits claims edge 0 with in_flight == 1 and
-  // absorbs all 20 visits onto edge 0 (1 leaf + 19 collisions) without
-  // spraying into weak siblings 1 or 2.
+  // Round 1: distributing 20 visits selects edge 0 as an unvisited first claim
+  // (1 leaf + 19 collisions) without mutating `node` or spraying into weak
+  // siblings 1 or 2.
   std::vector<TestPolicy::BatchEdgePick> picks;
   int max_limit = 500;
   TestPolicy::PickEdgesForBatch(node, params, /*visits_to_distribute=*/20,
@@ -1159,10 +1158,16 @@ TEST(Lc5PuctTest, PickEdgesForBatchCapsUnvisitedInFlightAndUsesCompletedStats) {
   ASSERT_EQ(picks.size(), 1u);
   EXPECT_EQ(picks[0].edge_index, 0u);
   EXPECT_EQ(picks[0].visit_count, 20);
-  EXPECT_TRUE(picks[0].is_stop_picking);
-  EXPECT_TRUE(picks[0].is_visit_child);
-  EXPECT_EQ(node.tried()[0].in_flight, 1u);
-  EXPECT_EQ(node.in_flight, 1u);
+  EXPECT_EQ(picks[0].kind, BatchPickKind::kVisitUnvisited);
+  EXPECT_EQ(picks[0].ReservedVisitsCount(), 1u);
+  EXPECT_EQ(node.in_flight(), 0u);
+  EXPECT_TRUE(node.tried().empty());
+
+  // Apply the graph-side reservation for Round 1.
+  node.GrowTried(1);
+  node.ReserveEdge(0, picks[0].ReservedVisitsCount());
+  EXPECT_EQ(node.tried()[0].in_flight(), 1u);
+  EXPECT_EQ(node.in_flight(), 1u);
 
   // Round 2: edge 0 already has in_flight == 1 (unvisited). All 20 visits
   // become a pure collision (in_flight stays 1), and max_limit is restored to
@@ -1174,10 +1179,10 @@ TEST(Lc5PuctTest, PickEdgesForBatchCapsUnvisitedInFlightAndUsesCompletedStats) {
   ASSERT_EQ(picks.size(), 1u);
   EXPECT_EQ(picks[0].edge_index, 0u);
   EXPECT_EQ(picks[0].visit_count, 20);
-  EXPECT_TRUE(picks[0].is_stop_picking);
-  EXPECT_FALSE(picks[0].is_visit_child);
-  EXPECT_EQ(node.tried()[0].in_flight, 1u);
-  EXPECT_EQ(node.in_flight, 1u);
+  EXPECT_EQ(picks[0].kind, BatchPickKind::kCollision);
+  EXPECT_EQ(picks[0].ReservedVisitsCount(), 0u);
+  EXPECT_EQ(node.tried()[0].in_flight(), 1u);
+  EXPECT_EQ(node.in_flight(), 1u);
   EXPECT_EQ(max_limit, 500);
 }
 

@@ -38,9 +38,6 @@
 
 namespace lczero::lc5 {
 
-template <typename P>
-class PolicyAlgorithm;
-
 // A singleton that keeps every registered lc5 policy. Policies register
 // themselves with REGISTER_LC5_POLICY; the one with the highest priority is
 // the default.
@@ -58,14 +55,13 @@ class PolicyRegistry {
   // Sorted by priority (highest first), then by name.
   const std::vector<Entry>& entries() const { return entries_; }
 
-  template <typename P>
+  template <typename P, typename Algorithm>
   struct Register {
     explicit Register(int priority) {
-      PolicyRegistry::Get()->Add(
-          {P::kName, priority, &P::Params::Populate,
-           []() -> std::unique_ptr<SearchAlgorithm> {
-             return std::make_unique<PolicyAlgorithm<P>>();
-           }});
+      PolicyRegistry::Get()->Add({P::kName, priority, &P::Params::Populate,
+                                  []() -> std::unique_ptr<SearchAlgorithm> {
+                                    return std::make_unique<Algorithm>();
+                                  }});
     }
   };
 
@@ -77,10 +73,10 @@ class PolicyRegistry {
 
 // Registers policy P (with P::kName and P::Params::Populate) as an Lc5Policy
 // choice. The registering file must include policy_algorithm.h.
-#define REGISTER_LC5_POLICY(P, priority)                             \
-  namespace {                                                        \
-  [[maybe_unused]] static ::lczero::lc5::PolicyRegistry::Register<P> \
-      reg_lc5_policy_##P(priority);                                  \
+#define REGISTER_LC5_POLICY(P, priority)                                  \
+  namespace {                                                             \
+  [[maybe_unused]] static ::lczero::lc5::PolicyRegistry::Register<        \
+      P, ::lczero::lc5::PolicyAlgorithm<P>> reg_lc5_policy_##P(priority); \
   }
 
 // Adds the Lc5Policy option and every policy's own options.

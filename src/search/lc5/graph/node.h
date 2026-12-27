@@ -50,16 +50,27 @@ struct LegalEdge {
 };
 static_assert(sizeof(LegalEdge) == 4);
 
+template <typename P>
+struct Node;
+
 // Statistics and active reservations of an edge tried at least once.
+// Policy `P` owns `stats`; `Node<P>` owns `in_flight_` so node and edge
+// reservation totals always stay in sync.
 template <typename P>
 struct TriedEdge {
+  TriedEdge() = default;
+  explicit TriedEdge(typename P::EdgeStats stats) : stats(std::move(stats)) {}
+
+  uint32_t in_flight() const { return in_flight_; }
+
   typename P::EdgeStats stats{};
+
+ private:
+  friend struct Node<P>;
   // Virtual loss (real in-flight leaves plus temporary gather-time collision
   // visits, which can reach MaxCollisionVisits). Fits in existing 4-byte
   // padding of TriedEdge<PuctDag> (sizeof remains 24).
-  uint32_t in_flight = 0;
-
-  uint32_t VisitsStarted() const { return stats.visits + in_flight; }
+  uint32_t in_flight_ = 0;
 };
 
 // Tie-break order for edges: descending prior, then ascending move encoding.
@@ -69,6 +80,8 @@ inline bool PreferOnTie(const LegalEdge& a, const LegalEdge& b) {
 }
 
 // Compact 56-byte node so `pair<const NodeKey, Node<P>>` fits in 64 bytes.
+// Policy `P` owns `stats`; all structural and reservation fields are private
+// and mutated only through invariant-preserving methods.
 template <typename P>
 struct Node {
   Node() = default;
@@ -77,10 +90,10 @@ struct Node {
   Node& operator=(const Node& other) {
     if (this == &other) return *this;
     stats = other.stats;
-    in_flight = other.in_flight;
-    reachability_fp = other.reachability_fp;
-    wave_clock = other.wave_clock;
-    terminal = other.terminal;
+    in_flight_ = other.in_flight_;
+    reachability_fp_ = other.reachability_fp_;
+    wave_clock_ = other.wave_clock_;
+    terminal_ = other.terminal_;
     if (auto dst = AllocateEdges(other.edges_count_); !dst.empty()) {
       std::copy_n(other.edges_data_.get(), dst.size(), dst.data());
     }
@@ -96,10 +109,10 @@ struct Node {
   Node& operator=(Node&& other) noexcept {
     if (this == &other) return *this;
     stats = other.stats;
-    in_flight = other.in_flight;
-    reachability_fp = other.reachability_fp;
-    wave_clock = other.wave_clock;
-    terminal = other.terminal;
+    in_flight_ = std::exchange(other.in_flight_, 0);
+    reachability_fp_ = other.reachability_fp_;
+    wave_clock_ = other.wave_clock_;
+    terminal_ = other.terminal_;
     edges_count_ = std::exchange(other.edges_count_, 0);
     tried_count_ = std::exchange(other.tried_count_, 0);
     tried_capacity_ = std::exchange(other.tried_capacity_, 0);
@@ -107,6 +120,17 @@ struct Node {
     tried_data_ = std::move(other.tried_data_);
     return *this;
   }
+
+  uint32_t in_flight() const { return in_flight_; }
+  uint64_t reachability_fp() const { return reachability_fp_; }
+  uint16_t wave_clock() const { return wave_clock_; }
+  TerminalKind terminal() const { return terminal_; }
+
+  void set_reachability_fp(uint64_t reachability_fp) {
+    reachability_fp_ = reachability_fp;
+  }
+  void set_wave_clock(uint16_t wave_clock) { wave_clock_ = wave_clock; }
+  void set_terminal(TerminalKind terminal) { terminal_ = terminal; }
 
   std::span<LegalEdge> edges() { return {edges_data_.get(), edges_count_}; }
   std::span<const LegalEdge> edges() const {
@@ -124,35 +148,56 @@ struct Node {
     return edges();
   }
 
-  void ResizeTried(size_t new_count) {
-    assert(new_count <= std::numeric_limits<uint8_t>::max());
-    if (new_count > tried_capacity_) {
-      const size_t new_cap = std::min<size_t>(
-          std::numeric_limits<uint8_t>::max(),
-          std::max(new_count, tried_capacity_ == 0
-                                  ? size_t{2}
-                                  : size_t{tried_capacity_} * 2));
-      auto next = std::make_unique<TriedEdge<P>[]>(new_cap);
+  // Monotonically grows `tried_` to at least `min_count` (<= edges().size()),
+  // zero-initializing newly exposed slots.
+  void GrowTried(size_t min_count) {
+    assert(min_count <= edges_count_);
+    if (min_count <= tried_count_) return;
+    if (min_count > tried_capacity_) {
+      const size_t new_capacity = std::min<size_t>(
+          edges_count_, std::max(min_count, tried_capacity_ == 0
+                                                ? size_t{2}
+                                                : size_t{tried_capacity_} * 2));
+      auto next = std::make_unique<TriedEdge<P>[]>(new_capacity);
       if (tried_count_ > 0) {
         std::copy_n(tried_data_.get(), tried_count_, next.get());
       }
       tried_data_ = std::move(next);
-      tried_capacity_ = static_cast<uint8_t>(new_cap);
+      tried_capacity_ = static_cast<uint8_t>(new_capacity);
     }
-    if (new_count > tried_count_) {
-      std::fill_n(tried_data_.get() + tried_count_, new_count - tried_count_,
-                  TriedEdge<P>{});
-    }
-    tried_count_ = static_cast<uint8_t>(new_count);
+    std::fill_n(tried_data_.get() + tried_count_, min_count - tried_count_,
+                TriedEdge<P>{});
+    tried_count_ = static_cast<uint8_t>(min_count);
+  }
+
+  // Adds `delta` in-flight reservations to `edge_index`, maintaining
+  // `in_flight_ == sum(tried_[i].in_flight_)`.
+  void ReserveEdge(size_t edge_index, uint32_t delta) {
+    assert(edge_index < tried_count_);
+    assert(tried_data_[edge_index].in_flight_ <=
+           std::numeric_limits<uint32_t>::max() - delta);
+    assert(in_flight_ <= std::numeric_limits<uint32_t>::max() - delta);
+    tried_data_[edge_index].in_flight_ += delta;
+    in_flight_ += delta;
+  }
+
+  // Releases `delta` in-flight reservations from `edge_index`, maintaining
+  // `in_flight_ == sum(tried_[i].in_flight_)`.
+  void ReleaseEdge(size_t edge_index, uint32_t delta) {
+    assert(edge_index < tried_count_);
+    assert(tried_data_[edge_index].in_flight_ >= delta);
+    assert(in_flight_ >= delta);
+    tried_data_[edge_index].in_flight_ -= delta;
+    in_flight_ -= delta;
   }
 
   typename P::NodeStats stats{};
-  uint32_t in_flight = 0;  // Total active reservations across `tried`.
-  uint64_t reachability_fp = kWildcardReachabilityFp;
-  uint16_t wave_clock = 0;  // Search wave when last inserted or touched.
-  TerminalKind terminal = TerminalKind::kNonTerminal;
 
  private:
+  uint32_t in_flight_ = 0;  // Total active reservations across `tried_`.
+  uint64_t reachability_fp_ = kWildcardReachabilityFp;
+  uint16_t wave_clock_ = 0;  // Search wave when last inserted or touched.
+  TerminalKind terminal_ = TerminalKind::kNonTerminal;
   uint8_t edges_count_ = 0;
   uint8_t tried_count_ = 0;
   uint8_t tried_capacity_ = 0;
