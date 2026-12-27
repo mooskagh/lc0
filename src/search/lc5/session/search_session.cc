@@ -248,42 +248,37 @@ void SearchSession::Wait() {
 
 void SearchSession::RunControllerWorkerBlocking() {
   auto next_info = steady_clock::now() + kInfoInterval;
-  bool is_responded = false;
   for (;;) {
     const uint64_t generation = controller_signal_.generation();
+    if (IsStopping()) break;
+
     const auto now = steady_clock::now();
     if (!first_visit_time_ && metrics_.visits_completed.load() > 0) {
       first_visit_time_ = now;
     }
-
-    if (!IsStopping()) {
-      if (is_stop_requested_.load(std::memory_order_acquire) ||
-          time_budget_.ShouldStop(now)) {
-        CapNodeLimit(1);
-      }
-      const auto remaining_visits =
-          first_visit_time_
-              ? time_budget_.EstimateRemainingVisits(
-                    metrics_.visits_completed.load(), *first_visit_time_, now)
-              : std::nullopt;
-      const NodeSummary root = algorithm_->GetNodeSummary(root_.key);
-      if (ShouldStop(root, now, remaining_visits)) {
-        RequestStop();
-      } else {
-        estimated_remaining_playouts_.store(
-            remaining_visits.value_or(kUnlimitedPlayouts),
-            std::memory_order_relaxed);
-        MaybeOutputInfo(root, now, next_info);
-      }
+    if (is_stop_requested_.load(std::memory_order_acquire) ||
+        time_budget_.ShouldStop(now)) {
+      CapNodeLimit(1);
     }
-    if (IsStopping() && !is_responded) {
-      RespondBestMove();
-      is_responded = true;
+    const auto remaining_visits =
+        first_visit_time_
+            ? time_budget_.EstimateRemainingVisits(
+                  metrics_.visits_completed.load(), *first_visit_time_, now)
+            : std::nullopt;
+    const NodeSummary root = algorithm_->GetNodeSummary(root_.key);
+    if (ShouldStop(root, now, remaining_visits)) {
+      RequestStop();
+      break;
     }
-    if (is_responded && IsFullyDrained()) break;
+    estimated_remaining_playouts_.store(
+        remaining_visits.value_or(kUnlimitedPlayouts),
+        std::memory_order_relaxed);
+    MaybeOutputInfo(root, now, next_info);
 
     controller_signal_.WaitUntil(generation, NextWakeup(now, next_info));
   }
+
+  RespondBestMove();
 
   // Join all worker threads before exiting.
   if (gatherer_thread_.joinable()) gatherer_thread_.join();
@@ -331,7 +326,6 @@ bool SearchSession::ShouldStop(const NodeSummary& root,
 
 steady_clock::time_point SearchSession::NextWakeup(
     steady_clock::time_point now, steady_clock::time_point next_info) const {
-  if (IsStopping()) return steady_clock::time_point::max();
   auto wake_at = std::min(next_info, now + kControllerInterval);
   if (const auto deadline = time_budget_.deadline();
       deadline && *deadline > now) {
@@ -352,10 +346,6 @@ void SearchSession::RespondBestMove() {
     responder_->OutputThinkingInfo(&infos);
     responder_->OutputBestMove(&best);
   }
-}
-
-bool SearchSession::IsFullyDrained() const {
-  return is_gatherer_drained_.load(std::memory_order_acquire);
 }
 
 ThinkingInfo SearchSession::BuildThinkingInfo(bool is_final) const {
@@ -483,8 +473,6 @@ void SearchSession::RunGathererLoopBlocking() {
   assert(batches_in_flight_count_ == 0);
   assert(leaves_in_flight_count_.load() == 0);
   assert(in_flight_keys_.empty());
-  is_gatherer_drained_.store(true, std::memory_order_release);
-  controller_signal_.Notify();
 }
 
 void SearchSession::DrainCompletedBatches(bool is_blocking) {

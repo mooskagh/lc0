@@ -100,7 +100,6 @@ class SearchSession {
       std::chrono::steady_clock::time_point now,
       std::chrono::steady_clock::time_point next_info) const;
   void RespondBestMove();
-  bool IsFullyDrained() const;
   ThinkingInfo BuildThinkingInfo(bool is_final) const;
 
   // Configuration, fixed for the session (constructor only).
@@ -118,7 +117,6 @@ class SearchSession {
   std::atomic<bool> is_stopping_{false};
   std::atomic<bool> is_stop_requested_{false};
   std::atomic<bool> is_aborted_{false};
-  std::atomic<bool> is_gatherer_drained_{false};
   std::atomic<uint64_t> node_limit_{0};
   std::atomic<uint64_t> estimated_remaining_playouts_{kUnlimitedPlayouts};
   ControllerSignal controller_signal_;
