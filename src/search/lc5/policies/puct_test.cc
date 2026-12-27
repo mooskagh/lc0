@@ -50,7 +50,7 @@ namespace lczero::lc5 {
 namespace {
 
 struct TestPolicy : PuctPolicy<TestPolicy> {
-  using PuctPolicy::UpdateEdgeBounds;
+  using PuctPolicy::TightenEdgeBounds;
 };
 
 using Node = lc5::Node<TestPolicy>;
@@ -359,7 +359,7 @@ TEST(Lc5PuctTest, TerminalLossProvesParentWin) {
 
   // A parent with an untried edge left is still proven by one win.
   Node parent = MakeBoundedNode(2, {GameResultBounds{}});
-  TestPolicy::UpdateEdgeBounds(parent, parent.tried()[0], from_child);
+  TestPolicy::TightenEdgeBounds(parent, parent.tried()[0], from_child);
   EXPECT_EQ(parent.tried()[0].stats.bounds, WithPlies(kWin, 1));
   EXPECT_EQ(parent.stats.bounds, WithPlies(kWin, 1));
   EXPECT_EQ(parent.stats.bounds.Parent(), WithPlies(kLoss, 2));
@@ -372,7 +372,7 @@ TEST(Lc5PuctTest, NodeProvesBoundsFromItsEdges) {
     auto& last_edge = node.tried().back();
     const GameResultBounds last = last_edge.stats.bounds;
     last_edge.stats.bounds = {};
-    TestPolicy::UpdateEdgeBounds(node, last_edge, last);
+    TestPolicy::TightenEdgeBounds(node, last_edge, last);
     return node.stats.bounds;
   };
   // All edges lose: the node loses, by the longest one.
@@ -389,6 +389,25 @@ TEST(Lc5PuctTest, NodeProvesBoundsFromItsEdges) {
             kDraw);
   EXPECT_EQ(prove(2, {GameResultBounds{}, kDraw}),
             (GameResultBounds{.lower = 0, .upper = 1}));
+}
+
+TEST(Lc5PuctTest, TightenEdgeBoundsIsMonotonic) {
+  Node node = MakeBoundedNode(2, {GameResultBounds{}});
+  auto& edge = node.tried()[0];
+  TestPolicy::TightenEdgeBounds(node, edge, WithPlies(kWin, 3));
+  EXPECT_EQ(edge.stats.bounds, WithPlies(kWin, 3));
+  EXPECT_EQ(node.stats.bounds, WithPlies(kWin, 3));
+
+  // Unproven bounds and longer mates do not loosen an existing proof.
+  TestPolicy::TightenEdgeBounds(node, edge, GameResultBounds{});
+  TestPolicy::TightenEdgeBounds(node, edge, WithPlies(kWin, 5));
+  EXPECT_EQ(edge.stats.bounds, WithPlies(kWin, 3));
+  EXPECT_EQ(node.stats.bounds, WithPlies(kWin, 3));
+
+  // A shorter mate still tightens the proof.
+  TestPolicy::TightenEdgeBounds(node, edge, WithPlies(kWin, 1));
+  EXPECT_EQ(edge.stats.bounds, WithPlies(kWin, 1));
+  EXPECT_EQ(node.stats.bounds, WithPlies(kWin, 1));
 }
 
 TEST(Lc5PuctTest, StaleDropsBoundsAndSkipKeepsThem) {
@@ -732,6 +751,57 @@ TEST(Lc5PuctTest, BothPoliciesProveWinFromCheckmateChild) {
     ThinkingInfo info;
     engine->FillThinkingInfo(root, info);
     EXPECT_EQ(info.mate, 1);
+  }
+}
+
+TEST(Lc5PuctTest, BothPoliciesKeepProvenBoundsAcrossLooserBackups) {
+  const VisitOrigin root = StartOrigin();
+  const Move move_a = M(kFileA, kFileA);
+  const Move move_b = M(kFileB, kFileB);
+  VisitOrigin child = root;
+  child.history.Append(move_a);
+  child.key = MakeNodeKey(child.history, 7);
+  const Move reply = child.history.Last().GetBoard().GenerateLegalMoves()[0];
+  const uint64_t root_fp =
+      MakeReachabilityFingerprint(root.history.Last().GetBoard());
+  const uint64_t child_fp =
+      MakeReachabilityFingerprint(child.history.Last().GetBoard());
+  Metrics metrics;
+
+  for (const std::string_view name : {"puct", "puct-dag"}) {
+    SCOPED_TRACE(name);
+    auto engine = MakeConfiguredEngine(name, /*sticky_endgames=*/true);
+    ASSERT_TRUE(engine->InsertNode(
+        root.key, {.moves = {move_a, move_b}, .priors = {0.5f, 0.5f}}));
+    ASSERT_TRUE(
+        engine->InsertNode(child.key,
+                           {.terminal = TerminalKind::kCheckmate,
+                            .leaf = TerminalValue(TerminalKind::kCheckmate),
+                            .moves = {},
+                            .priors = {}},
+                           root_fp));
+
+    const auto prove = GatherOne(*engine, root, metrics);
+    ASSERT_TRUE(prove.leaves.empty());
+    ASSERT_TRUE(engine->GetNodeSummary(root.key).decided);
+
+    // Evict and re-materialize `child` as unproven, then send both repetition
+    // and non-terminal (unproven) backups through the proven edge.
+    const std::atomic<bool> is_stopping{false};
+    ASSERT_EQ(engine->EvictUnreachable(root.key, child_fp, is_stopping), 1u);
+    ASSERT_TRUE(engine->InsertNode(
+        child.key, {.leaf = {.q = 0.0f}, .moves = {reply}, .priors = {1.0f}}));
+
+    for (const TerminalKind terminal :
+         {TerminalKind::kRepetition, TerminalKind::kNonTerminal}) {
+      const auto batch = GatherOne(*engine, root, metrics);
+      ASSERT_EQ(batch.leaves.size(), 1u);
+      BackupLeaf(*engine, batch.leaves[0], {.q = 0.0f}, metrics, terminal);
+      EXPECT_TRUE(engine->GetNodeSummary(root.key).decided);
+      ThinkingInfo info;
+      engine->FillThinkingInfo(root, info);
+      EXPECT_EQ(info.mate, 1);
+    }
   }
 }
 

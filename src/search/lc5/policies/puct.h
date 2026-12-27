@@ -210,20 +210,23 @@ struct PuctPolicy {
 
  protected:
   // Adds a leaf visit directly to `node` (no outgoing edge). A terminal node
-  // takes the leaf's bounds; a non-terminal node keeps the bounds from its
-  // edges.
+  // tightens its bounds from the leaf; a non-terminal node keeps the bounds
+  // from its edges.
   static void BackupLeafNode(Node<Self>& node, const BackupValue& backup) {
     node.stats.Add(backup.value);
-    if (node.edges().empty()) node.stats.bounds = backup.bounds;
+    if (node.edges().empty()) {
+      node.stats.bounds = node.stats.bounds.Tighten(backup.bounds);
+    }
   }
 
-  // Updates `edge`'s bounds and, if they changed, recomputes `node`'s bounds
-  // from its edges.
-  static void UpdateEdgeBounds(Node<Self>& node, TriedEdge<Self>& edge,
-                               const GameResultBounds& bounds) {
+  // Tightens `edge`'s bounds with `bounds` and, if they changed, recomputes
+  // `node`'s bounds from its edges.
+  static void TightenEdgeBounds(Node<Self>& node, TriedEdge<Self>& edge,
+                                const GameResultBounds& bounds) {
     assert(!node.edges().empty());
-    if (edge.stats.bounds != bounds) {
-      edge.stats.bounds = bounds;
+    const GameResultBounds tightened = edge.stats.bounds.Tighten(bounds);
+    if (edge.stats.bounds != tightened) {
+      edge.stats.bounds = tightened;
       node.stats.bounds = ComputeBoundsFromEdges(node);
     }
   }

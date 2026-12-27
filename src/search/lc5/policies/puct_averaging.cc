@@ -53,7 +53,7 @@ struct PuctAveraging : PuctPolicy<PuctAveraging> {
                                        const BackupValue& backup) {
     node.stats.Add(backup.value);
     edge.stats.Add(backup.value);
-    UpdateEdgeBounds(node, edge, backup.bounds);
+    TightenEdgeBounds(node, edge, backup.bounds);
     return {backup.value.Parent(), node.stats.bounds.Parent()};
   }
 };

@@ -120,25 +120,24 @@ struct PuctDag : PuctPolicy<PuctDag> {
          backup.child_visits <= std::max<uint32_t>(1, edge.stats.visits / 2))) {
       node.stats.Add(backup.value);
       edge.stats.Add(backup.value);
-      UpdateEdgeBounds(node, edge, edge.stats.bounds.Tighten(backup.bounds));
-      return MakeCurrentBackup(node);
+    } else {
+      ValueStats& stats = node.stats;
+      ValueStats& edge_stats = edge.stats;
+      const VisitValue& value = backup.value;
+      const float n = static_cast<float>(edge_stats.visits++);
+      const float total = static_cast<float>(++stats.visits);
+      stats.q += ((n + 1.0f) * value.q - n * edge_stats.q - stats.q) / total;
+      stats.d += ((n + 1.0f) * value.d - n * edge_stats.d - stats.d) / total;
+      stats.m += ((n + 1.0f) * value.m - n * edge_stats.m - stats.m) / total;
+      // Against float drift.
+      stats.q = std::clamp(stats.q, -1.0f, 1.0f);
+      stats.d = std::clamp(stats.d, 0.0f, 1.0f);
+      stats.m = std::max(0.0f, stats.m);
+      edge_stats.q = value.q;
+      edge_stats.d = value.d;
+      edge_stats.m = value.m;
     }
-    ValueStats& stats = node.stats;
-    ValueStats& edge_stats = edge.stats;
-    const VisitValue& value = backup.value;
-    const float n = static_cast<float>(edge_stats.visits++);
-    const float total = static_cast<float>(++stats.visits);
-    stats.q += ((n + 1.0f) * value.q - n * edge_stats.q - stats.q) / total;
-    stats.d += ((n + 1.0f) * value.d - n * edge_stats.d - stats.d) / total;
-    stats.m += ((n + 1.0f) * value.m - n * edge_stats.m - stats.m) / total;
-    // Against float drift.
-    stats.q = std::clamp(stats.q, -1.0f, 1.0f);
-    stats.d = std::clamp(stats.d, 0.0f, 1.0f);
-    stats.m = std::max(0.0f, stats.m);
-    edge_stats.q = value.q;
-    edge_stats.d = value.d;
-    edge_stats.m = value.m;
-    UpdateEdgeBounds(node, edge, edge_stats.bounds.Tighten(backup.bounds));
+    TightenEdgeBounds(node, edge, backup.bounds);
     return MakeCurrentBackup(node);
   }
 };
