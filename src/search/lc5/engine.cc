@@ -27,6 +27,7 @@
 
 #include "search/lc5/engine.h"
 
+#include <cstdint>
 #include <string>
 #include <utility>
 
@@ -38,30 +39,29 @@
 
 namespace lczero::lc5 {
 
-// ~SearchSession aborts and waits, and session_ is destroyed before what it
-// uses.
+// Member destruction order stops session_, then joins eviction_worker_, then
+// destroys algorithm_.
 Lc5Engine::~Lc5Engine() = default;
 
-void Lc5Engine::AbortAndWait() {
-  if (!session_) return;
-  session_->Abort();
-  session_->Wait();
+void Lc5Engine::StopSessionAndEviction() {
+  session_.reset();
+  eviction_worker_.Pause();
 }
 
 void Lc5Engine::ClearGraph() {
   session_.reset();
+  eviction_worker_.Reset();
   if (algorithm_) algorithm_->Clear();
 }
 
 void Lc5Engine::SetBackend(Backend* backend) {
   if (backend_ == backend) return;
-  AbortAndWait();
-  backend_ = backend;
   ClearGraph();
+  backend_ = backend;
 }
 
 void Lc5Engine::SetPosition(const GameState& state) {
-  AbortAndWait();
+  StopSessionAndEviction();
   // The graph and saved time survive position changes within the same game.
   if (game_start_ != state.startpos) NewGame();
   game_start_ = state.startpos;
@@ -71,8 +71,6 @@ void Lc5Engine::SetPosition(const GameState& state) {
 }
 
 void Lc5Engine::NewGame() {
-  AbortAndWait();
-  session_.reset();
   ClearGraph();
   game_start_.reset();
   root_history_.reset();
@@ -84,8 +82,7 @@ void Lc5Engine::StartClock() {
 }
 
 void Lc5Engine::StartSearch(const GoParams& params) {
-  AbortAndWait();
-  session_.reset();
+  StopSessionAndEviction();
   if (!backend_) throw Exception("Lc5 requires a backend");
   if (!root_history_) throw Exception("Lc5 position was not set");
   if (params.depth || params.mate || !params.searchmoves.empty()) {
@@ -95,6 +92,7 @@ void Lc5Engine::StartSearch(const GoParams& params) {
   // A different policy keeps different statistics, so it starts a new graph.
   const std::string policy = PolicyName(*options_);
   if (!algorithm_ || algorithm_policy_ != policy) {
+    eviction_worker_.Reset();
     algorithm_ = MakeSearchAlgorithm(policy);
     algorithm_policy_ = policy;
   }
@@ -105,14 +103,19 @@ void Lc5Engine::StartSearch(const GoParams& params) {
   VisitOrigin root{
       .key = MakeNodeKey(*root_history_, settings.history_key_length()),
       .history = *root_history_};
+  const uint64_t root_fp =
+      MakeReachabilityFingerprint(root.history.Last().GetBoard());
   const auto start = clock_start_.value_or(std::chrono::steady_clock::now());
   clock_start_.reset();
   auto time_budget = time_manager_.StartMove(
       settings.time_management(), params, root.history.Last().IsBlackToMove(),
       root.history.Last().GetGamePly(), algorithm_->GetGraphSize() == 0, start);
+  const NodeKey root_key = root.key;
   session_ = std::make_unique<SearchSession>(
       algorithm_.get(), backend_, uci_responder_, resolved,
       std::move(time_budget), std::move(root), params, start);
+  eviction_worker_.SetTarget(
+      {.algorithm = algorithm_.get(), .keep = root_key, .root_fp = root_fp});
   session_->Start();
 }
 

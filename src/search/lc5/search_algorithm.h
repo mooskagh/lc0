@@ -102,23 +102,17 @@ class SearchAlgorithm {
 
   // Graph node lifecycle and eviction.
   virtual size_t GetGraphSize() const = 0;
-  // Drops `root` if it is an unexpanded draw-by-rule stub and advances the
-  // search wave when the root changes; called while idle.
+  // Drops `root` if it is an unexpanded draw-by-rule stub; called while idle.
   virtual void PrepareRoot(NodeKey root) = 0;
   // Inserts a node from `eval` (counting `eval.leaf` as its first visit).
   // Returns false if already present.
   virtual bool InsertNode(
       NodeKey key, const NodeEval& eval,
       uint64_t reachability_fp = kWildcardReachabilityFp) = 0;
-  // Evicts up to `max` unreserved nodes (never `keep`), dropping nodes
-  // unreachable from `root_fp` first. `metrics` may be null.
-  virtual size_t Evict(size_t max, NodeKey keep, uint64_t root_fp,
-                       Metrics* metrics) = 0;
   // Globally sweeps unreserved non-`keep` nodes provably unreachable from
   // `root_fp` and compacts sparse shards. Stops promptly if `is_stopping`
   // becomes true.
-  virtual size_t EvictUnreachable(size_t max, NodeKey keep, uint64_t root_fp,
-                                  Metrics* metrics,
+  virtual size_t EvictUnreachable(NodeKey keep, uint64_t root_fp,
                                   const std::atomic<bool>& is_stopping) = 0;
 };
 

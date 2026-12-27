@@ -63,8 +63,6 @@ struct Metrics {
   // waited on its materialization instead of starting one.
   std::atomic<uint64_t> materialization_waiters{0};
   std::atomic<uint64_t> maximum_waiters_per_materialization{0};
-  // Nodes evicted from the graph.
-  std::atomic<uint64_t> nodes_evicted{0};
   std::atomic<uint64_t> graph_nodes_created{0};
   std::atomic<uint64_t> graph_size_high_water{0};
   std::atomic<uint64_t> eval_requests{0};

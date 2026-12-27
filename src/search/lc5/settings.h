@@ -27,8 +27,6 @@
 
 #pragma once
 
-#include <cstddef>
-
 #include "neural/backend.h"
 #include "search/lc5/time_manager.h"
 #include "utils/optionsdict.h"
@@ -48,8 +46,6 @@ class Settings {
     int max_collision_visits_scaling_end;
     float max_collision_visits_scaling_power;
     float max_out_of_order_evals_factor;
-    // Graph nodes kept in RAM; 0 means unlimited.
-    size_t graph_node_limit;
   };
 
   explicit Settings(const OptionsDict& options);

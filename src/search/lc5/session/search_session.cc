@@ -177,15 +177,7 @@ SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
       eval_workers_({.settings = settings_,
                      .is_stopping = is_stopping_,
                      .metrics = metrics_,
-                     .completed_batches = completed_batches_}),
-      eviction_worker_({
-          .algorithm = algorithm_,
-          .keep = root_.key,
-          .root_fp =
-              MakeReachabilityFingerprint(root_.history.Last().GetBoard()),
-          .max_graph_size = settings_.graph_node_limit,
-          .metrics = &metrics_,
-      }) {
+                     .completed_batches = completed_batches_}) {
   algorithm_->PrepareRoot(root_.key);
   const NodeSummary root_summary = algorithm_->GetNodeSummary(root_.key);
   root_visits_at_start_ = root_summary.visits;
@@ -206,7 +198,6 @@ void SearchSession::Start() {
     Stop();
   }
   if (!IsStopping()) {
-    eviction_worker_.StartActiveSearchEviction();
     eval_workers_.Start();
   }
   gatherer_thread_ = std::thread(&SearchSession::RunGathererLoopBlocking, this);
@@ -289,14 +280,9 @@ void SearchSession::RunControllerWorkerBlocking() {
     controller_signal_.WaitUntil(generation, NextWakeup(now, next_info));
   }
 
-  // Join all worker threads before stopping/switching eviction.
+  // Join all worker threads before exiting.
   if (gatherer_thread_.joinable()) gatherer_thread_.join();
   eval_workers_.Join();
-  if (is_aborted_.load(std::memory_order_acquire)) {
-    eviction_worker_.Stop();
-  } else {
-    eviction_worker_.StartIdleEviction();
-  }
 }
 
 void SearchSession::MaybeOutputInfo(const NodeSummary& root,
@@ -464,7 +450,6 @@ void SearchSession::RunGathererLoopBlocking() {
 
     if (gather_stats.out_of_order_completed_count > 0) {
       RecordCompletedVisits(gather_stats.out_of_order_completed_count);
-      MaybeRequestEviction();
     }
 
     if (batch->leaves.empty()) {
@@ -544,7 +529,6 @@ void SearchSession::FinishCompletedBatch(std::unique_ptr<GatheredBatch> batch) {
   if (is_root_materialized) controller_signal_.Notify();
   if (completed_count > 0) {
     RecordCompletedVisits(completed_count);
-    MaybeRequestEviction();
   }
 }
 
@@ -568,13 +552,6 @@ void SearchSession::RecordCompletedVisits(uint64_t delta_count) {
     controller_signal_.Notify();
   } else if (prev == 0) {
     controller_signal_.Notify();
-  }
-}
-
-void SearchSession::MaybeRequestEviction() {
-  if (settings_.graph_node_limit > 0 &&
-      algorithm_->GetGraphSize() > settings_.graph_node_limit) {
-    eviction_worker_.Notify();
   }
 }
 

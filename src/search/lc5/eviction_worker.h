@@ -27,62 +27,58 @@
 
 #pragma once
 
+#include <absl/base/thread_annotations.h>
 #include <absl/synchronization/mutex.h>
 
 #include <atomic>
-#include <cstddef>
+#include <cstdint>
 #include <thread>
 
 #include "search/lc5/graph/key.h"
-#include "search/lc5/metrics.h"
 #include "search/lc5/search_algorithm.h"
 
 namespace lczero::lc5 {
 
-// Background worker that evicts nodes for one search lifecycle: enforces
-// `max_graph_size` in active mode, or runs between-moves unreachable-node and
-// size cleanup in idle mode.
+// Persistent background worker that sweeps provably unreachable nodes from the
+// search graph whenever the search root's reachability fingerprint advances.
 class EvictionWorker {
  public:
   struct Target {
     SearchAlgorithm* algorithm = nullptr;
     NodeKey keep{};                              // Protected root key.
     uint64_t root_fp = kWildcardReachabilityFp;  // Root reachability FP.
-    size_t max_graph_size = 0;   // Max nodes kept in the graph; 0 disables.
-    Metrics* metrics = nullptr;  // Optional; only updated during active mode.
+
+    bool operator==(const Target&) const = default;
   };
 
-  explicit EvictionWorker(Target target);
+  EvictionWorker();
   ~EvictionWorker();
 
   EvictionWorker(const EvictionWorker&) = delete;
   EvictionWorker& operator=(const EvictionWorker&) = delete;
 
-  // Starts active-search eviction (enforcing `max_graph_size`). Stops any
-  // previously running mode first.
-  void StartActiveSearchEviction();
-  // Stops active-search eviction (so `metrics` is no longer accessed) and
-  // starts between-moves unreachable-node and size cleanup.
-  void StartIdleEviction();
-  // Stops background eviction and waits for it to finish.
-  void Stop();
-  // Wakes active-search eviction to recheck the graph size. Safe and cheap to
-  // call from search threads whenever the graph may exceed `max_graph_size`.
-  void Notify();
+  // Sets the active eviction target. If `target` differs from the current
+  // target, interrupts and waits for any in-progress sweep before returning.
+  void SetTarget(Target target);
+  // Clears the active target and waits for any in-progress sweep to finish,
+  // preserving the record of the last completed sweep.
+  void Pause();
+  // Like Pause(), and also forgets the last completed sweep (call before
+  // clearing or replacing the graph).
+  void Reset();
 
  private:
-  void RunActiveLoop();
-  void RunIdleEviction();
-
-  const Target target_;
+  bool HasPendingWorkLocked() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  void PauseLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  void RunLoopBlocking();
 
   absl::Mutex mutex_;
-  bool notified_ ABSL_GUARDED_BY(mutex_) = false;
-
-  // Written under mutex_ so Await conditions wake reliably; read lock-free by
-  // idle eviction and shard scans.
-  std::atomic<bool> is_stopping_{false};
-  std::atomic<bool> is_waiting_{false};
+  Target target_ ABSL_GUARDED_BY(mutex_){};
+  SearchAlgorithm* swept_algorithm_ ABSL_GUARDED_BY(mutex_) = nullptr;
+  uint64_t swept_root_fp_ ABSL_GUARDED_BY(mutex_) = kWildcardReachabilityFp;
+  bool is_sweeping_ ABSL_GUARDED_BY(mutex_) = false;
+  bool is_stopping_ ABSL_GUARDED_BY(mutex_) = false;
+  std::atomic<bool> is_interrupt_requested_{false};
   std::thread thread_;
 };
 

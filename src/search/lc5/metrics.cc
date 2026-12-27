@@ -37,7 +37,6 @@ std::string Metrics::Format(size_t graph_size, size_t active,
   out << "lc5 eps_evals=" << nn_evaluations.load()
       << " batches=" << evaluation_batches.load()
       << " cache=" << cache_hits.load()
-      << " evicted=" << nodes_evicted.load()
       << " suspended=" << visits_suspended.load()
       << " reselected=" << visits_reselected.load()
       << " proven=" << proven_visits.load()

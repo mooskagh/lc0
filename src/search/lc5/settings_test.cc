@@ -52,27 +52,7 @@ TEST(Lc5SettingsTest, DefaultsResolveAgainstBackend) {
   EXPECT_EQ(resolved.max_collision_visits_scaling_end, 145000);
   EXPECT_FLOAT_EQ(resolved.max_collision_visits_scaling_power, 1.25f);
   EXPECT_FLOAT_EQ(resolved.max_out_of_order_evals_factor, 2.4f);
-  EXPECT_EQ(resolved.graph_node_limit, 10'000'000u);
   EXPECT_EQ(settings.history_key_length(), 0);
-}
-
-TEST(Lc5SettingsTest, ParsesEvictionSettings) {
-  OptionsParser parser;
-  Settings::Populate(&parser);
-  parser.SetUciOption("Lc5GraphNodeLimit", "5000");
-  Settings settings(parser.GetOptionsDict());
-  BackendAttributes attrs{.has_mlh = true,
-                          .has_wdl = true,
-                          .runs_on_cpu = false,
-                          .suggested_num_search_threads = 1,
-                          .recommended_batch_size = 32,
-                          .maximum_batch_size = 64};
-  auto resolved = settings.Resolve(attrs);
-  EXPECT_EQ(resolved.graph_node_limit, 5000u);
-
-  parser.SetUciOption("Lc5GraphNodeLimit", "0");
-  resolved = Settings(parser.GetOptionsDict()).Resolve(attrs);
-  EXPECT_EQ(resolved.graph_node_limit, 0u);
 }
 
 TEST(Lc5SettingsTest, DefaultGpuEvalThreadsOverlap) {

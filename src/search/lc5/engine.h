@@ -33,6 +33,7 @@
 #include <string>
 
 #include "chess/gamestate.h"
+#include "search/lc5/eviction_worker.h"
 #include "search/lc5/policies/registry.h"
 #include "search/lc5/search_algorithm.h"
 #include "search/lc5/session/search_session.h"
@@ -57,7 +58,7 @@ class Lc5Engine final : public SearchBase {
   void NewGame() override;
 
  private:
-  void AbortAndWait();
+  void StopSessionAndEviction();
   // Drops the graph.
   void ClearGraph();
 
@@ -66,9 +67,12 @@ class Lc5Engine final : public SearchBase {
   // Owns the graph, kept for the whole game; recreated when Lc5Policy changes.
   std::unique_ptr<SearchAlgorithm> algorithm_;
   std::string algorithm_policy_;
+  // Persistent background unreachable-node sweeper; destroyed before
+  // algorithm_.
+  EvictionWorker eviction_worker_;
   // Game-scoped time manager; kept across moves and reset on NewGame.
   TimeManager time_manager_;
-  // The current search, or the last one until the next go.
+  // The current search, or the last one until the next position/newgame/go.
   std::unique_ptr<SearchSession> session_;
   // The start position the graph belongs to.
   std::optional<Position> game_start_;

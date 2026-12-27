@@ -94,12 +94,7 @@ class PolicyAlgorithm final : public SearchAlgorithm {
     }
   }
 
-  void Clear() override {
-    graph_.Clear();
-    wave_clock_.store(0, std::memory_order_relaxed);
-    wave_visits_count_.store(0, std::memory_order_relaxed);
-    last_root_key_.reset();
-  }
+  void Clear() override { graph_.Clear(); }
 
   BatchGatherStats GatherBatch(const VisitOrigin& root,
                                const BatchGatherConfig& config,
@@ -175,45 +170,17 @@ class PolicyAlgorithm final : public SearchAlgorithm {
 
   size_t GetGraphSize() const override { return graph_.Size(); }
 
-  void PrepareRoot(NodeKey root) override {
-    graph_.EraseDrawByRuleNode(root);
-    if (last_root_key_ && *last_root_key_ != root) {
-      wave_clock_.fetch_add(1, std::memory_order_relaxed);
-      wave_visits_count_.store(0, std::memory_order_relaxed);
-    }
-    last_root_key_ = root;
-    graph_.TouchNode(root, wave_clock_.load(std::memory_order_relaxed));
-  }
+  void PrepareRoot(NodeKey root) override { graph_.EraseDrawByRuleNode(root); }
 
   bool InsertNode(NodeKey key, const NodeEval& eval,
                   uint64_t reachability_fp = kWildcardReachabilityFp) override {
-    return graph_.InsertNode(key, eval,
-                             wave_clock_.load(std::memory_order_relaxed),
-                             reachability_fp);
+    return graph_.InsertNode(key, eval, reachability_fp);
   }
 
-  size_t Evict(size_t max, NodeKey keep, uint64_t root_fp,
-               Metrics* metrics) override {
-    const size_t size = graph_.Size();
-    if (size == 0 || max == 0) return 0;
-    constexpr double kMinEvictFraction = 0.02;
-    const double fraction =
-        std::clamp(static_cast<double>(max) / size, kMinEvictFraction, 1.0);
-    const size_t evicted = graph_.EvictNodes(
-        max, fraction, wave_clock_.load(std::memory_order_relaxed), root_fp,
-        keep);
-    if (metrics && evicted > 0) metrics->nodes_evicted.fetch_add(evicted);
-    return evicted;
-  }
-
-  size_t EvictUnreachable(size_t max, NodeKey keep, uint64_t root_fp,
-                          Metrics* metrics,
+  size_t EvictUnreachable(NodeKey keep, uint64_t root_fp,
                           const std::atomic<bool>& is_stopping) override {
-    if (graph_.Size() == 0 || max == 0) return 0;
-    const size_t evicted =
-        graph_.EvictUnreachableNodes(max, root_fp, keep, is_stopping);
-    if (metrics && evicted > 0) metrics->nodes_evicted.fetch_add(evicted);
-    return evicted;
+    if (graph_.Size() == 0) return 0;
+    return graph_.EvictUnreachableNodes(keep, root_fp, is_stopping);
   }
 
  private:
@@ -226,15 +193,6 @@ class PolicyAlgorithm final : public SearchAlgorithm {
   static constexpr size_t kMaxPvLength = 256;
   static constexpr uint64_t kUnlimitedPlayouts =
       std::numeric_limits<uint64_t>::max();
-  static constexpr uint64_t kWaveVisitInterval = 32'768;
-
-  void TickWaveVisit() {
-    if ((wave_visits_count_.fetch_add(1, std::memory_order_relaxed) + 1) %
-            kWaveVisitInterval ==
-        0) {
-      wave_clock_.fetch_add(1, std::memory_order_relaxed);
-    }
-  }
 
   void BackupPathSteps(absl::Span<const PathStep> path,
                        typename P::BackupValue backup, size_t leaf_steps_count,
@@ -242,7 +200,6 @@ class PolicyAlgorithm final : public SearchAlgorithm {
     RaiseHighWater(metrics.max_depth, path.size() + 1);
     metrics.backup_node_steps.fetch_add(path.size() + leaf_steps_count,
                                         std::memory_order_relaxed);
-    TickWaveVisit();
     for (size_t step_index = path.size(); step_index-- > 0;) {
       if (two_fold.first_step_index &&
           step_index + 1 == *two_fold.first_step_index &&
@@ -275,9 +232,6 @@ class PolicyAlgorithm final : public SearchAlgorithm {
   GameGraph<P> graph_;
   typename P::Params params_{};
   int history_key_length_ = 0;  // Preceding positions hashed into a NodeKey.
-  std::atomic<uint16_t> wave_clock_{0};
-  std::atomic<uint64_t> wave_visits_count_{0};
-  std::optional<NodeKey> last_root_key_;
 };
 
 // Single-batch multivisit DFS gatherer.
@@ -514,7 +468,6 @@ class PolicyAlgorithm<P>::BatchGatherer {
     int node_max_limit = frame.max_limit;
     const auto selection = algorithm_.graph_.SelectEdgesForBatch(
         node_key, algorithm_.params_, /*is_stop_at_proven=*/!is_root,
-        algorithm_.wave_clock_.load(std::memory_order_relaxed),
         incoming_edge_stats,
         is_root ? config_.remaining_playouts : kUnlimitedPlayouts,
         frame.visit_count, node_max_limit, picked_edges_);

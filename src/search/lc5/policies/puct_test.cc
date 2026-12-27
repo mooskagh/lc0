@@ -30,6 +30,7 @@
 #include <absl/container/flat_hash_set.h>
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -751,10 +752,15 @@ TEST(Lc5PuctTest, PuctDagEvictedChildBlendsIncrementallyUntilCaughtUp) {
 
   auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/false,
                                      /*history_key_length=*/0);
+  const uint64_t root_fp =
+      MakeReachabilityFingerprint(root.history.Last().GetBoard());
+  const uint64_t child_fp =
+      MakeReachabilityFingerprint(child.history.Last().GetBoard());
   ASSERT_TRUE(engine->InsertNode(
       root.key, {.leaf = {.q = 0.8f}, .moves = {move_a}, .priors = {1.0f}}));
   ASSERT_TRUE(engine->InsertNode(
-      child.key, {.leaf = {.q = -0.8f}, .moves = {reply}, .priors = {1.0f}}));
+      child.key, {.leaf = {.q = -0.8f}, .moves = {reply}, .priors = {1.0f}},
+      root_fp));
   // Build 10 visits at +0.8 for root.
   for (int i = 0; i < 10; ++i) {
     const auto batch = GatherOne(*engine, root, metrics);
@@ -769,7 +775,8 @@ TEST(Lc5PuctTest, PuctDagEvictedChildBlendsIncrementallyUntilCaughtUp) {
   // Evict child, then re-materialize it with an extreme opposite raw eval (+0.9
   // -> -0.9 for root). Both visit #1 (insert) and visit #2 (child_visits=2 <=
   // edge_visits=11) must blend incrementally, keeping root score strongly > 0.
-  ASSERT_EQ(engine->Evict(10, root.key, kWildcardReachabilityFp, nullptr), 1u);
+  const std::atomic<bool> is_stopping{false};
+  ASSERT_EQ(engine->EvictUnreachable(root.key, child_fp, is_stopping), 1u);
   const auto b1 = GatherOne(*engine, root, metrics);
   ASSERT_EQ(b1.leaves.size(), 1u);
   ASSERT_TRUE(engine->InsertNode(
@@ -980,15 +987,21 @@ TEST(Lc5PuctTest, PuctDagEvictedChildWithLooserBoundsDoesNotSpinOrClearProof) {
 
   auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/true,
                                      /*history_key_length=*/0);
+  const uint64_t root_fp =
+      MakeReachabilityFingerprint(root.history.Last().GetBoard());
+  const uint64_t child_fp =
+      MakeReachabilityFingerprint(child.history.Last().GetBoard());
   ASSERT_TRUE(
       engine->InsertNode(root.key, {.moves = {move_a}, .priors = {1.0f}}));
-  ASSERT_TRUE(
-      engine->InsertNode(child.key, {.moves = {reply}, .priors = {1.0f}}));
   ASSERT_TRUE(engine->InsertNode(
-      mate_leaf.key, {.terminal = TerminalKind::kCheckmate,
-                      .leaf = TerminalValue(TerminalKind::kCheckmate),
-                      .moves = {},
-                      .priors = {}}));
+      child.key, {.moves = {reply}, .priors = {1.0f}}, root_fp));
+  ASSERT_TRUE(
+      engine->InsertNode(mate_leaf.key,
+                         {.terminal = TerminalKind::kCheckmate,
+                          .leaf = TerminalValue(TerminalKind::kCheckmate),
+                          .moves = {},
+                          .priors = {}},
+                         root_fp));
 
   const auto sync = GatherOne(*engine, root, metrics);
   ASSERT_TRUE(sync.leaves.empty());
@@ -997,7 +1010,8 @@ TEST(Lc5PuctTest, PuctDagEvictedChildWithLooserBoundsDoesNotSpinOrClearProof) {
   ASSERT_TRUE(engine->GetNodeSummary(root.key).decided);
 
   // Evict `child` and `mate_leaf`, then re-materialize `child` as unproven.
-  ASSERT_EQ(engine->Evict(10, root.key, kWildcardReachabilityFp, nullptr), 2u);
+  const std::atomic<bool> is_stopping{false};
+  ASSERT_EQ(engine->EvictUnreachable(root.key, child_fp, is_stopping), 2u);
   ASSERT_TRUE(engine->InsertNode(
       child.key, {.leaf = {.q = 0.0f}, .moves = {reply}, .priors = {1.0f}}));
 
@@ -1246,11 +1260,12 @@ TEST(Lc5PuctTest, GatherBatchUpsizesAncestorCollisionsAndCancelsBeforeReturn) {
 
   // Gather-time collisions were already released before GatherBatch returned,
   // so cancelling only the 2 real leaves must leave zero leaked in_flight
-  // reservations (allowing child_a to be evicted cleanly).
+  // reservations (verified by `GameGraph::Clear()`).
   for (const auto& leaf : sink.leaves) {
     engine->CancelPath(leaf.path);
   }
-  EXPECT_EQ(engine->Evict(10, root.key, kWildcardReachabilityFp, nullptr), 1u);
+  EXPECT_EQ(engine->GetGraphSize(), 2u);
+  engine->Clear();
 }
 
 TEST(Lc5PuctTest, GatherBatchRespectsOutOfOrderEvalCap) {
@@ -1641,7 +1656,8 @@ TEST(Lc5PuctTest,
   EXPECT_EQ(metrics.two_fold_visits.load(), 2u);
   EXPECT_EQ(engine->GetNodeSummary(leaf1.key).visits, 2u);
   EXPECT_EQ(engine->GetNodeSummary(leaf1.key).best_edge_visits, 1u);
-  EXPECT_EQ(engine->Evict(10, root.key, kWildcardReachabilityFp, nullptr), 4u);
+  EXPECT_EQ(engine->GetGraphSize(), 5u);
+  engine->Clear();
 }
 
 TEST(Lc5PuctTest, GetNodeSummaryIgnoresProvenLostEdgeUnderStickyEndgames) {
@@ -1862,8 +1878,8 @@ TEST(Lc5PuctTest, GatherBatchInlineCacheHitSortsPriorsAndBacksUpOutOfOrder) {
   EXPECT_EQ(child.best_move, sink.highest_prior_move);
   EXPECT_EQ(engine->GetNodeSummary(root.key).visits, 2u);
   // Zero leaked in_flight reservations across root and child.
-  EXPECT_EQ(engine->Evict(10, NodeKey{0}, kWildcardReachabilityFp, nullptr),
-            2u);
+  EXPECT_EQ(engine->GetGraphSize(), 2u);
+  engine->Clear();
 }
 
 TEST(Lc5PuctTest, GatherBatchInlineInsertRejectionCancelsPathWithoutSpinning) {
@@ -1921,8 +1937,8 @@ TEST(Lc5PuctTest, GatherBatchInlineInsertRejectionCancelsPathWithoutSpinning) {
   EXPECT_EQ(engine->GetNodeSummary(root.key).visits, 1u);
   EXPECT_EQ(engine->GetNodeSummary(child_key).visits, 1u);
   // CancelPath released the reservation cleanly on both root and child.
-  EXPECT_EQ(engine->Evict(10, NodeKey{0}, kWildcardReachabilityFp, nullptr),
-            2u);
+  EXPECT_EQ(engine->GetGraphSize(), 2u);
+  engine->Clear();
 }
 
 TEST(Lc5PuctTest, GatherBatchMidRoundStopReleasesRemainingStackFrames) {
@@ -1980,8 +1996,8 @@ TEST(Lc5PuctTest, GatherBatchMidRoundStopReleasesRemainingStackFrames) {
   EXPECT_EQ(stats.collision_events_count, 0u);
   EXPECT_EQ(stats.collision_visits_count, 0u);
   // Every node (root + both materialized children) must have in_flight == 0.
-  EXPECT_EQ(engine->Evict(10, NodeKey{0}, kWildcardReachabilityFp, nullptr),
-            3u);
+  EXPECT_EQ(engine->GetGraphSize(), 3u);
+  engine->Clear();
 }
 
 TEST(Lc5PuctTest,
@@ -2071,8 +2087,8 @@ TEST(Lc5PuctTest,
   EXPECT_EQ(sink.leaves[0].path[0].move, move_b);
 
   engine->CancelPath(sink.leaves[0].path);
-  EXPECT_EQ(engine->Evict(10, NodeKey{0}, kWildcardReachabilityFp, nullptr),
-            3u);
+  EXPECT_EQ(engine->GetGraphSize(), 3u);
+  engine->Clear();
 }
 
 }  // namespace

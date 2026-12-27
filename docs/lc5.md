@@ -11,10 +11,10 @@ gathering, and evaluation. Code is in `src/search/lc5/`.
   position (plus `HistoryKeyLength` preceding ones, default 0), so
   transpositions share a node.
 - **Kept for the whole game.** The graph survives from move to move. On a new
-  `position` the root is simply looked up again; nothing is promoted or pruned.
-  It is cleared on `ucinewgame`, a different start position, or a backend
-  change. By default `Lc5GraphNodeLimit` caps the graph at 10M nodes and
-  `EvictionWorker` proactively trims stale or low-visit nodes (see "Eviction").
+  `position` the root is simply looked up again; nothing is promoted or pruned
+  synchronously. It is cleared on `ucinewgame`, a different start position, or a
+  backend change. A persistent engine-owned `EvictionWorker` sweeps provably
+  unreachable nodes in the background as the root advances (see "Eviction").
 - **Statistics on edges.** Each edge records its own visits and value. Under
   the default `puct-dag` policy, an edge caches the child's current value so
   every parent sees the shared node's full value; with `Lc5Policy=puct`, each
@@ -127,20 +127,19 @@ Collision budget per batch follows `dag_classic`'s power-law curve on
   explicitly forced to `1` (or `Threads=1`), giving full 2-stream H2D/compute/D2H
   overlap.
 - **The controller** (1 thread per search): watches the clock, updates
-  remaining playouts for root smart-pruning, prints `info`, triggers
-  eviction, and handles stopping.
-- **Eviction worker** (`EvictionWorker`): background thread for graph eviction.
+  remaining playouts for root smart-pruning, prints `info`, and handles
+  stopping.
+- **Eviction worker** (`EvictionWorker`, 1 persistent thread in `Lc5Engine`):
+  sweeps provably unreachable nodes in the background whenever the search root's
+  reachability fingerprint advances, sleeping when there is no work.
 
 ## Eviction
 
-Each node stores a 64-bit monotone chess reachability fingerprint and a wave
-clock (incremented on root advance and every 32,768 completed visits). While
-idle, `EvictionWorker` sweeps nodes provably unreachable from the current root
-(and compacts sparse shards) before trimming to 80% of `Lc5GraphNodeLimit`
-(default `10,000,000`; `0` disables the size cap). During active search above
-the cap, rolling shard windows drop provably unreachable nodes first, then
-lowest-utility reachable nodes (1-visit leaves first, wave-decayed visits,
-protecting proven nodes).
+Each node stores a 64-bit monotone chess reachability fingerprint. Whenever a
+search starts at a root with a new reachability fingerprint, `Lc5Engine` updates
+its persistent `EvictionWorker`, which sweeps provably unreachable nodes across
+all shards in the background (and compacts sparse shards). Reachable nodes are
+never evicted.
 
 ## Time management
 
@@ -202,12 +201,12 @@ worker, time manager, and the `SearchAlgorithm` seam between `session/` and
 | `settings.h/.cc` | Machinery options, collision scaling options, and automatic resolution. |
 | `metrics.h/.cc` | Debug counters bumped by both `session/` and `policies/`. |
 | `time_manager.h/.cc` | Per-move deadline, smart pruning's visit estimate, saved time. |
-| `eviction_worker.h/.cc` | Background graph eviction. |
+| `eviction_worker.h/.cc` | Persistent background unreachable-node sweeper owned by `Lc5Engine`. |
 | `session/search_session.h/.cc` | `SearchSession`: controller, early stop, `info`/`bestmove`, double-buffered gather/finish loop. |
 | `session/eval_worker_pool.h/.cc` | `EvalWorkerPool`: runs whole `GatheredBatch`es concurrently across `EvalThreads`. |
 | `session/messages.h` | `NodeEval` terminal/prior helpers shared by session and policies. |
 | `session/work_queue.h` | Closable MPMC queue for batches. |
-| `graph/graph.h` | `GameGraph<P>`: sharded node map, `BatchEdgePick<P>`, `SelectEdgesForBatch` (with generic `PickEdgeToVisit` fallback), O(1) indexed reservations/backup, rolling eviction. |
+| `graph/graph.h` | `GameGraph<P>`: sharded node map, `BatchEdgePick<P>`, `SelectEdgesForBatch` (with generic `PickEdgeToVisit` fallback), O(1) indexed reservations/backup, unreachable-node eviction. |
 | `graph/key.h`, `graph/value.h`, `graph/prior.h` | Node keys; value stats, bounds, perspective flips; fp16 priors. |
 | `graph/node.h`, `graph/node_eval.h` | Node, edge and tried-edge state; node evaluations and terminal kinds. |
 | `policies/policy_algorithm.h` | `PolicyAlgorithm<P>` implements `SearchAlgorithm` on `GameGraph<P>`: multivisit `GatherBatch` DFS, collision upsizing/cancellation, backup, PV walk. |
@@ -231,7 +230,6 @@ worker, time manager, and the `SearchAlgorithm` seam between `session/` and
 | `MoveOverheadMs` | 200 | As classic. |
 | `SmartPruningFactor` | 1.33 | Early stop aggressiveness; `0` disables. |
 | `Lc5Policy` | `puct-dag` | Search policy: `puct-dag` or `puct` (see "Policies"). |
-| `Lc5GraphNodeLimit` | 10000000 | Graph nodes kept in RAM (`0` disables the size cap; unreachable idle sweep still runs). |
 
 Options shared by `puct` and `puct-dag`:
 
@@ -277,6 +275,6 @@ own repetitions (both policies).
 ## Not done yet
 
 - Proving repetition draws, Syzygy, MultiPV, training data output, a
-  memory-based limit (the limit counts nodes), and saving and reloading a graph.
+  memory/size limit, and saving and reloading a graph.
 
 `scripts/benchmark_lc5.py` is a speed benchmark harness.

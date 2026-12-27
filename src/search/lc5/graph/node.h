@@ -97,7 +97,6 @@ struct Node {
     stats = std::move(other.stats);
     in_flight_ = std::exchange(other.in_flight_, 0);
     reachability_fp_ = other.reachability_fp_;
-    wave_clock_ = other.wave_clock_;
     terminal_ = other.terminal_;
     edges_count_ = std::exchange(other.edges_count_, 0);
     tried_count_ = std::exchange(other.tried_count_, 0);
@@ -109,13 +108,11 @@ struct Node {
 
   uint32_t in_flight() const { return in_flight_; }
   uint64_t reachability_fp() const { return reachability_fp_; }
-  uint16_t wave_clock() const { return wave_clock_; }
   TerminalKind terminal() const { return terminal_; }
 
   void set_reachability_fp(uint64_t reachability_fp) {
     reachability_fp_ = reachability_fp;
   }
-  void set_wave_clock(uint16_t wave_clock) { wave_clock_ = wave_clock; }
   void set_terminal(TerminalKind terminal) { terminal_ = terminal; }
 
   std::span<LegalEdge> edges() { return {edges_data_.get(), edges_count_}; }
@@ -182,7 +179,6 @@ struct Node {
  private:
   uint32_t in_flight_ = 0;  // Total active reservations across `tried_`.
   uint64_t reachability_fp_ = kWildcardReachabilityFp;
-  uint16_t wave_clock_ = 0;  // Search wave when last inserted or touched.
   TerminalKind terminal_ = TerminalKind::kNonTerminal;
   uint8_t edges_count_ = 0;
   uint8_t tried_count_ = 0;

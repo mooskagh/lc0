@@ -63,8 +63,7 @@ Settings::Resolved TestSettings() {
           .max_collision_visits_scaling_start = 28,
           .max_collision_visits_scaling_end = 145000,
           .max_collision_visits_scaling_power = 1.25f,
-          .max_out_of_order_evals_factor = 2.4f,
-          .graph_node_limit = 0};
+          .max_out_of_order_evals_factor = 2.4f};
 }
 
 std::unique_ptr<SearchAlgorithm> MakeTestEngine(
@@ -353,18 +352,11 @@ class ControlledBackend final : public Backend {
   bool released_;
 };
 
-// Evicts every node from `engine` (call last: clears the graph). Because
-// Evict skips any node with `in_flight > 0`, evicting the full graph proves
-// every visit either backed up or cancelled its reservations cleanly.
+// Clears the graph (call last). Because GameGraph::Clear() asserts that every
+// node has `in_flight == 0`, clearing proves every visit either backed up or
+// cancelled its reservations cleanly.
 void ExpectNoLeakedReservations(SearchAlgorithm& engine) {
-  const size_t size = engine.GetGraphSize();
-  if (size == 0) return;
-  size_t evicted = 0;
-  while (const size_t n = engine.Evict(size, NodeKey{~0ull},
-                                       kWildcardReachabilityFp, nullptr)) {
-    evicted += n;
-  }
-  EXPECT_EQ(evicted, size);
+  engine.Clear();
   EXPECT_EQ(engine.GetGraphSize(), 0u);
 }
 
@@ -825,9 +817,7 @@ TEST(Lc5SearchTest, TwoFoldDrawBacksUpToRoot) {
     ASSERT_TRUE(info.wdl.has_value());
     EXPECT_EQ(info.wdl->d, 500);
   }
-  EXPECT_EQ(
-      engine->Evict(kNodes, NodeKey{~0ull}, kWildcardReachabilityFp, &metrics),
-      kNodes);
+  ExpectNoLeakedReservations(*engine);
 }
 
 TEST(Lc5SearchTest, TwoFoldDrawsFromRealCyclesDrain) {
@@ -1388,14 +1378,9 @@ TEST(Lc5SearchTest, AbortDuringRespondBestMoveDoesNotMutateTimeManager) {
                     uint64_t reachability_fp) override {
       return inner_->InsertNode(key, eval, reachability_fp);
     }
-    size_t Evict(size_t max, NodeKey keep, uint64_t root_fp,
-                 Metrics* metrics) override {
-      return inner_->Evict(max, keep, root_fp, metrics);
-    }
-    size_t EvictUnreachable(size_t max, NodeKey keep, uint64_t root_fp,
-                            Metrics* metrics,
+    size_t EvictUnreachable(NodeKey keep, uint64_t root_fp,
                             const std::atomic<bool>& is_stopping) override {
-      return inner_->EvictUnreachable(max, keep, root_fp, metrics, is_stopping);
+      return inner_->EvictUnreachable(keep, root_fp, is_stopping);
     }
 
    private:
@@ -1609,64 +1594,7 @@ TEST(Lc5SearchTest, ThinkingInfoEmittedOnDepthSeldepthAndBestMoveChanges) {
   ExpectNoLeakedReservations(*engine);
 }
 
-TEST(Lc5SearchTest, RamOnlyEvictionKeepsGraphBoundedWithoutStore) {
-  auto engine = MakeTestEngine();
-  ControlledBackend backend;
-  RecordingResponder responder;
-  const auto root = Origin();
-  auto settings = TestSettings();
-  settings.graph_node_limit = 16;
-  {
-    SearchSession session(engine.get(), &backend, &responder, settings,
-                          TimeManager::MoveBudget{}, root,
-                          GoParams{.nodes = 3000},
-                          std::chrono::steady_clock::now());
-    session.Start();
-    session.Wait();
-  }
-  ExpectIdleFinalOutput(responder, 3000);
-  const auto& final = responder.thinking.back();
-  EXPECT_GT(CommentMetric(final, "evicted"), 0u);
-  const NodeSummary stats = engine->GetNodeSummary(root.key);
-  ASSERT_TRUE(stats.materialized);
-  EXPECT_EQ(stats.visits, 3000u);
-  EXPECT_LT(engine->GetGraphSize(), 3000u / 4);
-  ExpectNoLeakedReservations(*engine);
-}
-
-TEST(Lc5SearchTest, ActiveEvictionWorkerWakesReliablyOnNotify) {
-  auto engine = MakeTestEngine();
-  const auto root = Origin();
-  NodeEval stub_eval;
-  stub_eval.leaf = {.q = 0.0f, .d = 0.0f, .m = 1.0f};
-  constexpr size_t kMaxGraphSize = 10;
-  ASSERT_TRUE(engine->InsertNode(root.key, stub_eval));
-
-  EvictionWorker worker({.algorithm = engine.get(),
-                         .keep = root.key,
-                         .max_graph_size = kMaxGraphSize});
-  worker.StartActiveSearchEviction();
-
-  uint64_t next_hash = root.key.hash + 1;
-  for (int cycle = 0; cycle < 50; ++cycle) {
-    while (engine->GetGraphSize() <= kMaxGraphSize) {
-      ASSERT_TRUE(engine->InsertNode({.hash = next_hash++}, stub_eval));
-    }
-    worker.Notify();
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (engine->GetGraphSize() > kMaxGraphSize &&
-           std::chrono::steady_clock::now() < deadline) {
-      std::this_thread::yield();
-    }
-    ASSERT_LE(engine->GetGraphSize(), kMaxGraphSize)
-        << "EvictionWorker missed wakeup on cycle " << cycle;
-  }
-  worker.Stop();
-  EXPECT_TRUE(engine->GetNodeSummary(root.key).materialized);
-}
-
-TEST(Lc5SearchTest, MultiMoveUnreachableEvictionAndIdleTrim) {
+TEST(Lc5SearchTest, MultiMoveUnreachableEviction) {
   // 1. Re-searching the same root leaves all nodes reachable; advancing past an
   //    irreversible pawn move makes the old root and unplayed branches provably
   //    unreachable.
@@ -1683,8 +1611,7 @@ TEST(Lc5SearchTest, MultiMoveUnreachableEvictionAndIdleTrim) {
     const uint64_t fp0 =
         MakeReachabilityFingerprint(pos0.history.Last().GetBoard());
     const std::atomic<bool> is_stopping{false};
-    EXPECT_EQ(
-        engine->EvictUnreachable(100, pos0.key, fp0, nullptr, is_stopping), 0u);
+    EXPECT_EQ(engine->EvictUnreachable(pos0.key, fp0, is_stopping), 0u);
 
     const auto pos1 =
         Origin("rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq - 0 1");
@@ -1696,46 +1623,14 @@ TEST(Lc5SearchTest, MultiMoveUnreachableEvictionAndIdleTrim) {
     s1.Wait();
     const uint64_t fp1 =
         MakeReachabilityFingerprint(pos1.history.Last().GetBoard());
-    // Idle sweep or explicit EvictUnreachable drops pos0 and its dead siblings.
-    engine->EvictUnreachable(100, pos1.key, fp1, nullptr, is_stopping);
+    EXPECT_GT(engine->EvictUnreachable(pos1.key, fp1, is_stopping), 0u);
     EXPECT_FALSE(engine->GetNodeSummary(pos0.key).materialized);
     EXPECT_TRUE(engine->GetNodeSummary(pos1.key).materialized);
     ExpectNoLeakedReservations(*engine);
   }
 
-  // 2. Idle EvictionWorker trims > 80% down to 80% without blocking.
-  {
-    auto engine = MakeTestEngine();
-    ControlledBackend backend;
-    RecordingResponder responder;
-    const auto root = Origin();
-    SearchSession session(engine.get(), &backend, &responder, TestSettings(),
-                          TimeManager::MoveBudget{}, root,
-                          GoParams{.nodes = 95},
-                          std::chrono::steady_clock::now());
-    session.Start();
-    session.Wait();
-    const size_t before = engine->GetGraphSize();
-    ASSERT_GT(before, 80u);
-
-    {
-      EvictionWorker worker(
-          {.algorithm = engine.get(), .keep = root.key, .max_graph_size = 100});
-      worker.StartIdleEviction();
-      const auto deadline =
-          std::chrono::steady_clock::now() + std::chrono::seconds(5);
-      while (engine->GetGraphSize() > 80u &&
-             std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-      }
-    }
-    EXPECT_LE(engine->GetGraphSize(), 80u);
-    EXPECT_TRUE(engine->GetNodeSummary(root.key).materialized);
-    ExpectNoLeakedReservations(*engine);
-  }
-
-  // 2b. Idle EvictionWorker sweeps unreachable nodes globally even well below
-  //     max_graph_size.
+  // 2. Persistent EvictionWorker sweeps unreachable nodes globally once
+  //    targeted at a new root fingerprint.
   {
     auto engine = MakeTestEngine();
     ControlledBackend backend;
@@ -1758,18 +1653,18 @@ TEST(Lc5SearchTest, MultiMoveUnreachableEvictionAndIdleTrim) {
     s1.Wait();
 
     {
-      EvictionWorker worker({.algorithm = engine.get(),
-                             .keep = pos1.key,
-                             .root_fp = MakeReachabilityFingerprint(
-                                 pos1.history.Last().GetBoard()),
-                             .max_graph_size = 10'000});
-      worker.StartIdleEviction();
+      EvictionWorker worker;
+      worker.SetTarget({.algorithm = engine.get(),
+                        .keep = pos1.key,
+                        .root_fp = MakeReachabilityFingerprint(
+                            pos1.history.Last().GetBoard())});
       const auto deadline =
           std::chrono::steady_clock::now() + std::chrono::seconds(5);
       while (engine->GetNodeSummary(pos0.key).materialized &&
              std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
       }
+      worker.Pause();
     }
     EXPECT_FALSE(engine->GetNodeSummary(pos0.key).materialized);
     EXPECT_TRUE(engine->GetNodeSummary(pos1.key).materialized);
@@ -1777,14 +1672,14 @@ TEST(Lc5SearchTest, MultiMoveUnreachableEvictionAndIdleTrim) {
     ExpectNoLeakedReservations(*engine);
   }
 
-  // 3. Multi-move Lc5Engine game with eviction and idle pre-eviction:
-  //    dead branches from >= 4 moves ago evict first and idle trims to <= 80%.
+  // 3. Multi-move Lc5Engine game: advancing past irreversible pawn moves and a
+  //    capture causes the engine-owned EvictionWorker to sweep dead subtrees in
+  //    the background.
   {
     OptionsParser parser;
     Settings::Populate(&parser);
     PopulatePolicyOptions(&parser);
     parser.SetUciOption("EvalThreads", "1");
-    parser.SetUciOption("Lc5GraphNodeLimit", "100");
     ControlledBackend backend;
     RecordingResponder responder;
     Lc5Engine engine(&responder, &parser.GetOptionsDict());
@@ -1792,27 +1687,44 @@ TEST(Lc5SearchTest, MultiMoveUnreachableEvictionAndIdleTrim) {
 
     GameState state{.startpos = Position::FromFen(ChessBoard::kStartposFen),
                     .moves = {}};
-    PositionHistory hist;
-    hist.Reset(state.startpos);
-    for (int ply = 0; ply < 6; ++ply) {
-      engine.SetPosition(state);
-      engine.StartClock();
-      engine.StartSearch(GoParams{.nodes = 95});
-      engine.WaitSearch();
-      ASSERT_EQ(responder.bestmoves.size(), static_cast<size_t>(ply + 1));
-      Move played = responder.bestmoves.back().bestmove;
-      if (hist.IsBlackToMove()) played.Flip();
-      state.moves.push_back(played);
-      hist.Append(played);
-    }
-    // Wait briefly for idle pre-eviction to trim >80% -> 80%, then verify via
-    // a 1-node search that the graph stayed bounded around 80%.
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
     engine.SetPosition(state);
     engine.StartClock();
-    engine.StartSearch(GoParams{.nodes = 1});
+    engine.StartSearch(GoParams{.nodes = 200});
     engine.WaitSearch();
-    EXPECT_LE(CommentMetric(responder.thinking.back(), "graph"), 82u);
+    const uint64_t initial_graph_size =
+        CommentMetric(responder.thinking.back(), "graph");
+    ASSERT_GT(initial_graph_size, 100u);
+
+    // Advance past irreversible pawn pushes and a capture: 1. e4 e5 2. d4 exd4.
+    const auto black_move = [](Square from, Square to) {
+      Move move = Move::White(from, to);
+      move.Flip();
+      return move;
+    };
+    state.moves = {
+        Move::White({kFileE, kRank2}, {kFileE, kRank4}),
+        black_move({kFileE, kRank7}, {kFileE, kRank5}),
+        Move::White({kFileD, kRank2}, {kFileD, kRank4}),
+        black_move({kFileE, kRank5}, {kFileD, kRank4}),
+    };
+    engine.SetPosition(state);
+    engine.StartClock();
+    engine.StartSearch(GoParams{.nodes = 10});
+    engine.WaitSearch();
+
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    uint64_t final_graph_size = initial_graph_size;
+    while (std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      engine.SetPosition(state);
+      engine.StartClock();
+      engine.StartSearch(GoParams{.nodes = 1});
+      engine.WaitSearch();
+      final_graph_size = CommentMetric(responder.thinking.back(), "graph");
+      if (final_graph_size < 30u) break;
+    }
+    EXPECT_LT(final_graph_size, 30u);
   }
 }
 

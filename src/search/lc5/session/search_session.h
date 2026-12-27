@@ -42,7 +42,6 @@
 #include "chess/callbacks.h"
 #include "chess/uciloop.h"
 #include "neural/backend.h"
-#include "search/lc5/eviction_worker.h"
 #include "search/lc5/metrics.h"
 #include "search/lc5/search_algorithm.h"
 #include "search/lc5/session/eval_worker_pool.h"
@@ -82,7 +81,6 @@ class SearchSession {
   void FinishCompletedBatch(std::unique_ptr<GatheredBatch> batch);
   void CancelBatchLeaves(GatheredBatch& batch);
   void RecordCompletedVisits(uint64_t delta_count);
-  void MaybeRequestEviction();
 
   // Stop / budget transitions.
   bool IsStopping() const {
@@ -144,7 +142,6 @@ class SearchSession {
   // Queues, workers, and threads.
   BatchCompletionQueue completed_batches_;
   EvalWorkerPool eval_workers_;
-  EvictionWorker eviction_worker_;
   std::thread gatherer_thread_;
   std::thread controller_thread_;
 };
