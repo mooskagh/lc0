@@ -317,6 +317,9 @@ void GameGraph<P>::AddEdgeInFlight(NodeKey key, uint16_t edge_index,
   Node& node = FindOrAssert(shard.nodes, key);
   auto tried = node.tried();
   assert(edge_index < tried.size());
+  assert(tried[edge_index].in_flight <=
+         std::numeric_limits<uint32_t>::max() - delta);
+  assert(node.in_flight <= std::numeric_limits<uint32_t>::max() - delta);
   tried[edge_index].in_flight += delta;
   node.in_flight += delta;
 }

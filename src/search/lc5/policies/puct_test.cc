@@ -474,6 +474,10 @@ TEST(Lc5PuctTest, WdlFromValueInvariantsAndEdgeCases) {
   // Exact .5 ties on both W and L when d == 0 (562.5 + 437.5).
   EXPECT_EQ(check(0.125f, 0.0f), std::tuple(562, 0, 438));
 
+  // CentipawnsFromQ clamps q to [-1, 1] so slight float drift never flips tan.
+  EXPECT_EQ(CentipawnsFromQ(1.01f), CentipawnsFromQ(1.0f));
+  EXPECT_EQ(CentipawnsFromQ(-1.01f), CentipawnsFromQ(-1.0f));
+
   // Out-of-simplex / out-of-range float drift still stays in [0, 1000] and
   // sums to 1000.
   EXPECT_EQ(check(0.003f, 0.999f), std::tuple(2, 998, 0));
@@ -1076,6 +1080,10 @@ TEST(Lc5PuctTest, CalculateCollisionsLeftMatchesDagClassicCurve) {
   // Scaling end == 0 disables scaling and returns max_collision_visits.
   config.max_collision_visits_scaling_end = 0;
   EXPECT_EQ(CalculateCollisionsLeft(1, config), 80000);
+  // Interpolated return still clamps to >= 1 when max_collision_visits == 0.
+  BatchGatherConfig zero_max{};
+  zero_max.max_collision_visits = 0;
+  EXPECT_EQ(CalculateCollisionsLeft(50000, zero_max), 1);
 }
 
 TEST(Lc5PuctTest, PickEdgesForBatchCapsUnvisitedInFlightAndUsesCompletedStats) {

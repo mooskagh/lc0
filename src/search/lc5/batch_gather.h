@@ -96,9 +96,10 @@ inline int CalculateCollisionsLeft(int64_t nodes,
                                   config.max_collision_visits_scaling_start) /
                    span,
                config.max_collision_visits_scaling_power);
-  return static_cast<int>(
-      std::round(1.0f + static_cast<float>(config.max_collision_visits - 1) *
-                            ratio));
+  return std::max(
+      1, static_cast<int>(std::round(
+             1.0f + static_cast<float>(config.max_collision_visits - 1) *
+                        ratio)));
 }
 
 // One unmaterialized leaf gathered for NN evaluation.

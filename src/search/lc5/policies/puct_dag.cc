@@ -134,6 +134,7 @@ struct PuctDag : PuctPolicy<PuctDag> {
     // Against float drift.
     stats.q = std::clamp(stats.q, -1.0f, 1.0f);
     stats.d = std::clamp(stats.d, 0.0f, 1.0f);
+    stats.m = std::max(0.0f, stats.m);
     edge_stats.q = value.q;
     edge_stats.d = value.d;
     edge_stats.m = value.m;

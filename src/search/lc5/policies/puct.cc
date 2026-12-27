@@ -160,7 +160,8 @@ ThinkingInfo::WDL WdlFromValue(float q, float d) {
 }
 
 int CentipawnsFromQ(float q) {
-  return static_cast<int>(90 * std::tan(1.5637541897 * q));
+  return static_cast<int>(90 *
+                          std::tan(1.5637541897 * std::clamp(q, -1.0f, 1.0f)));
 }
 
 }  // namespace lczero::lc5
