@@ -43,10 +43,6 @@
 
 namespace lczero::lc5 {
 
-// Maximum live visits, bounded by TriedEdge::in_flight.
-inline constexpr int kMaxActiveVisitsLimit =
-    std::numeric_limits<uint16_t>::max();
-
 // A legal move and its prior.
 struct LegalEdge {
   Move move;

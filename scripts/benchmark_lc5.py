@@ -15,13 +15,13 @@ import time
 
 def run_search(args, algorithm, warmup=False):
     command = [args.engine, algorithm, f"--backend={args.backend}",
-               f"--threads={args.threads}",
                f"--minibatch-size={args.batch}"]
     if args.weights:
         command.append(f"--weights={args.weights}")
-    if algorithm == "lc5":
-        command += [f"--eval-threads={args.eval_threads}",
-                    f"--max-active-visits={args.max_active_visits}"]
+    if algorithm == "classic":
+        command.append(f"--threads={args.threads}")
+    elif algorithm == "lc5":
+        command.append(f"--eval-threads={args.eval_threads}")
     process = subprocess.Popen(command, stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                text=True, bufsize=1)
@@ -70,7 +70,6 @@ def main():
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--eval-threads", type=int, default=1)
     parser.add_argument("--batch", type=int, default=128)
-    parser.add_argument("--max-active-visits", type=int, default=4096)
     args = parser.parse_args()
 
     results = []

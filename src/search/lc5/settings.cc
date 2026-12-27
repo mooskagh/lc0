@@ -28,30 +28,20 @@
 #include "search/lc5/settings.h"
 
 #include <algorithm>
-#include <thread>
 
-#include "search/lc5/graph/graph.h"
 #include "utils/exception.h"
 
 namespace lczero::lc5 {
 namespace {
 
-const OptionId kThreads{"threads", "Threads", "Lc5 visit worker threads."};
 const OptionId kEvalThreads{"eval-threads", "EvalThreads",
                             "Lc5 concurrent backend evaluators."};
 const OptionId kMinibatchSize{"minibatch-size", "MinibatchSize",
                               "Lc5 neural evaluation batch target."};
-const OptionId kMaxActiveVisits{"max-active-visits", "MaxActiveVisits",
-                                "Hard bound on live Lc5 logical visits."};
 const OptionId kHistoryKeyLength{
     "history-key-length", "HistoryKeyLength",
     "History positions beyond current used in Lc5 keys; shorter keys merge "
     "more histories into the same graph node."};
-const OptionId kMaxBatchDelay{"max-batch-delay-ms", "MaxBatchDelayMs",
-                              "Maximum Lc5 partial-batch delay in ms."};
-const OptionId kActiveVisitsRatio{
-    "active-visits-ratio", "ActiveVisitsRatio",
-    "Legacy option retained for CLI compatibility."};
 const OptionId kMaxCollisionVisits{
     "max-collision-visits", "MaxCollisionVisits",
     "Total allowed node collision visits per gathered batch."};
@@ -84,14 +74,10 @@ const OptionId kSmartPruningFactor{
 }  // namespace
 
 void Settings::Populate(OptionsParser* options) {
-  options->Add<IntOption>(kThreads, 0, 512) = 0;
   options->Add<IntOption>(kEvalThreads, 0, 128) = 0;
   // Backend maximum is only known when a run starts; Resolve validates it.
   options->Add<IntOption>(kMinibatchSize, 0, 1000000) = 0;
-  options->Add<IntOption>(kMaxActiveVisits, 0, kMaxActiveVisitsLimit) = 0;
   options->Add<IntOption>(kHistoryKeyLength, 0, 7) = 0;
-  options->Add<IntOption>(kMaxBatchDelay, 0, 100) = 20;
-  options->Add<FloatOption>(kActiveVisitsRatio, 0.0f, 100.0f) = 0.001f;
   options->Add<IntOption>(kMaxCollisionVisits, 1, 100'000'000) = 80'000;
   options->Add<IntOption>(kMaxCollisionVisitsScalingStart, 1, 100'000) = 28;
   options->Add<IntOption>(kMaxCollisionVisitsScalingEnd, 0, 100'000'000) =
@@ -105,12 +91,8 @@ void Settings::Populate(OptionsParser* options) {
 }
 
 Settings::Settings(const OptionsDict& options)
-    : configured_{.threads = options.Get<int>(kThreads),
-                  .eval_threads = options.Get<int>(kEvalThreads),
+    : configured_{.eval_threads = options.Get<int>(kEvalThreads),
                   .minibatch_size = options.Get<int>(kMinibatchSize),
-                  .max_active_visits = options.Get<int>(kMaxActiveVisits),
-                  .max_batch_delay_ms = options.Get<int>(kMaxBatchDelay),
-                  .active_visits_ratio = options.Get<float>(kActiveVisitsRatio),
                   .max_collision_visits = options.Get<int>(kMaxCollisionVisits),
                   .max_collision_visits_scaling_start =
                       options.Get<int>(kMaxCollisionVisitsScalingStart),
@@ -135,7 +117,7 @@ Settings::Resolved Settings::Resolve(const BackendAttributes& backend) const {
   }
   if (resolved.eval_threads == 0) {
     int default_eval_threads = backend.suggested_num_search_threads;
-    if (!backend.runs_on_cpu && resolved.threads != 1) {
+    if (!backend.runs_on_cpu) {
       // Overlap H2D/D2H/softmax on a second evaluator thread on GPU backends
       // even when single compute stream reports suggested_num_search_threads=1.
       default_eval_threads = std::max(2, default_eval_threads);
@@ -145,24 +127,6 @@ Settings::Resolved Settings::Resolve(const BackendAttributes& backend) const {
   if (resolved.minibatch_size == 0) {
     resolved.minibatch_size =
         std::clamp(backend.recommended_batch_size, 1, backend_max);
-  }
-  if (resolved.threads == 0) {
-    const int hardware = std::max(1u, std::thread::hardware_concurrency());
-    resolved.threads =
-        backend.runs_on_cpu
-            ? std::max(1, backend.suggested_num_search_threads)
-            : std::min(hardware, std::max(2, 4 * resolved.eval_threads));
-  }
-  if (resolved.max_active_visits == 0) {
-    // Visits in flight dilute small searches, so keep only enough to fill
-    // the evaluators.
-    resolved.max_active_visits =
-        std::clamp(3 * resolved.eval_threads * resolved.minibatch_size / 2, 256,
-                   kMaxActiveVisitsLimit);
-  }
-  if (resolved.max_active_visits < resolved.eval_threads) {
-    throw Exception(
-        "Lc5 MaxActiveVisits must allow at least one visit per evaluator");
   }
   return resolved;
 }

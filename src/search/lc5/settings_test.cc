@@ -29,7 +29,6 @@
 
 #include <gtest/gtest.h>
 
-#include "search/lc5/graph/graph.h"
 #include "utils/exception.h"
 
 namespace lczero::lc5 {
@@ -48,8 +47,6 @@ TEST(Lc5SettingsTest, DefaultsResolveAgainstBackend) {
   auto resolved = settings.Resolve(attrs);
   EXPECT_EQ(resolved.eval_threads, 2);
   EXPECT_EQ(resolved.minibatch_size, 64);
-  EXPECT_GE(resolved.max_active_visits, 256);
-  EXPECT_FLOAT_EQ(resolved.active_visits_ratio, 0.001f);
   EXPECT_EQ(resolved.max_collision_visits, 80000);
   EXPECT_EQ(resolved.max_collision_visits_scaling_start, 28);
   EXPECT_EQ(resolved.max_collision_visits_scaling_end, 145000);
@@ -78,7 +75,7 @@ TEST(Lc5SettingsTest, ParsesEvictionSettings) {
   EXPECT_EQ(resolved.graph_node_limit, 0u);
 }
 
-TEST(Lc5SettingsTest, DefaultGpuEvalThreadsOverlapUnlessSingleThreaded) {
+TEST(Lc5SettingsTest, DefaultGpuEvalThreadsOverlap) {
   OptionsParser parser;
   Settings::Populate(&parser);
   BackendAttributes gpu_single_stream{.has_mlh = true,
@@ -87,17 +84,12 @@ TEST(Lc5SettingsTest, DefaultGpuEvalThreadsOverlapUnlessSingleThreaded) {
                                       .suggested_num_search_threads = 1,
                                       .recommended_batch_size = 170,
                                       .maximum_batch_size = 1024};
-  // Default (Threads=0) and OpenBench (Threads=2) overlap 2 GPU eval threads.
+  // Default (EvalThreads=0) overlaps 2 GPU eval threads.
   EXPECT_EQ(
       Settings(parser.GetOptionsDict()).Resolve(gpu_single_stream).eval_threads,
       2);
-  parser.SetUciOption("Threads", "2");
-  EXPECT_EQ(
-      Settings(parser.GetOptionsDict()).Resolve(gpu_single_stream).eval_threads,
-      2);
-  // Explicit Threads=1 stays single-evaluator synchronous unless EvalThreads
-  // set.
-  parser.SetUciOption("Threads", "1");
+  // Explicit EvalThreads=1 stays single-evaluator synchronous.
+  parser.SetUciOption("EvalThreads", "1");
   EXPECT_EQ(
       Settings(parser.GetOptionsDict()).Resolve(gpu_single_stream).eval_threads,
       1);
@@ -105,21 +97,6 @@ TEST(Lc5SettingsTest, DefaultGpuEvalThreadsOverlapUnlessSingleThreaded) {
   EXPECT_EQ(
       Settings(parser.GetOptionsDict()).Resolve(gpu_single_stream).eval_threads,
       2);
-}
-
-TEST(Lc5SettingsTest, CapsDefaultMaxActiveVisits) {
-  OptionsParser parser;
-  Settings::Populate(&parser);
-  parser.SetUciOption("EvalThreads", "128");
-  Settings settings(parser.GetOptionsDict());
-  BackendAttributes attrs{.has_mlh = true,
-                          .has_wdl = true,
-                          .runs_on_cpu = false,
-                          .suggested_num_search_threads = 2,
-                          .recommended_batch_size = 1024,
-                          .maximum_batch_size = 1024};
-  EXPECT_EQ(settings.Resolve(attrs).max_active_visits, kMaxActiveVisitsLimit);
-  EXPECT_EQ(kMaxActiveVisitsLimit, 65535);
 }
 
 TEST(Lc5SettingsTest, RejectsBatchAboveBackendMaximum) {

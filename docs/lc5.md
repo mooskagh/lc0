@@ -220,8 +220,7 @@ worker, time manager, and the `SearchAlgorithm` seam between `session/` and
 
 | Option | Default | Meaning |
 |---|---|---|
-| `Threads` | auto | Controls sync (`1`) vs overlapped search (`0` or `>= 2`). |
-| `EvalThreads` | auto | Concurrent backend evaluators (`max(2, suggested)` on GPU unless `Threads=1`). |
+| `EvalThreads` | auto | Concurrent backend evaluators (`max(2, suggested)` on GPU). |
 | `MinibatchSize` | backend | Target NN batch size (`0` uses backend `recommended_batch_size`). |
 | `MaxCollisionVisits` | 80000 | Maximum collision visits per gathered batch. |
 | `MaxCollisionVisitsScalingStart` | 28 | Tree size where collision visits start ramping up from 1. |
@@ -233,7 +232,6 @@ worker, time manager, and the `SearchAlgorithm` seam between `session/` and
 | `SmartPruningFactor` | 1.33 | Early stop aggressiveness; `0` disables. |
 | `Lc5Policy` | `puct-dag` | Search policy: `puct-dag` or `puct` (see "Policies"). |
 | `Lc5GraphNodeLimit` | 10000000 | Graph nodes kept in RAM (`0` disables the size cap; unreachable idle sweep still runs). |
-| `MaxActiveVisits`, `ActiveVisitsRatio`, `MaxBatchDelayMs` | legacy | Retained for CLI/UCI compatibility. |
 
 Options shared by `puct` and `puct-dag`:
 

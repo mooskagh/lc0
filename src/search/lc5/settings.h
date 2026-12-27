@@ -39,13 +39,8 @@ namespace lczero::lc5 {
 class Settings {
  public:
   struct Resolved {
-    int threads;             // Visit worker threads.
-    int eval_threads;        // Concurrent evaluators.
-    int minibatch_size;      // Target NN batch size.
-    int max_active_visits;   // VisitPool capacity: live visits, hard cap.
-    int max_batch_delay_ms;  // Longest wait to fill a partial batch.
-    // Collision waiters <= 1 + this * max(0, tree visits - 28).
-    float active_visits_ratio;
+    int eval_threads;    // Concurrent evaluators.
+    int minibatch_size;  // Target NN batch size.
     // Bundled BatchGatherer collision scaling and OOO budget (matching
     // dag_classic defaults).
     int max_collision_visits;
