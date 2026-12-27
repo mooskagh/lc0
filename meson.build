@@ -1262,9 +1262,8 @@ if get_option('gtest')
       executable('lc5_time_manager_test',
         'src/search/lc5/time_manager_test.cc',
         'src/search/lc5/time_manager.cc',
-        pb_files,
         include_directories: includes, link_with: lc0_lib,
-        dependencies: [gtest, absl_flat_hash_map_dep, absl_synchronization_dep]),
+        dependencies: gtest),
       args: '--gtest_output=xml:lc5_time_manager_test.xml', timeout: 90)
 
     test('Lc5Settings',
@@ -1273,7 +1272,7 @@ if get_option('gtest')
         'src/search/lc5/settings.cc',
         pb_files,
         include_directories: includes, link_with: lc0_lib,
-        dependencies: [gtest, absl_flat_hash_map_dep, absl_synchronization_dep]),
+        dependencies: gtest),
       args: '--gtest_output=xml:lc5_settings_test.xml', timeout: 90)
 
     test('Lc5Puct',
