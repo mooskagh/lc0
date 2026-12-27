@@ -131,7 +131,7 @@ class SearchSession {
   std::atomic<size_t> leaves_in_flight_count_{0};
 
   // Gatherer-thread-owned state (zero locking required).
-  PositionHistory scratch_history_;
+  std::unique_ptr<BatchGatherer> gatherer_;
   absl::flat_hash_set<NodeKey> in_flight_keys_;
   size_t batches_in_flight_count_ = 0;
   uint64_t visits_completed_local_ = 0;

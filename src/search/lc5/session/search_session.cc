@@ -64,7 +64,7 @@ uint64_t GetNodeLimit(const GoParams& go_params, const NodeSummary& root) {
 constexpr Move kInvalidMove =
     Move::WhitePromotion(kSquareH1, kSquareH1, kQueen);
 
-// Session-owned LeafSink bridging SearchAlgorithm::GatherBatch with Backend,
+// Session-owned LeafSink bridging BatchGatherer::GatherBatch with Backend,
 // lazy BackendComputation creation, in_flight_keys_, stop, and idle-eval state.
 class SessionLeafSink final : public LeafSink {
  public:
@@ -178,7 +178,7 @@ SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
       start_time_(start_time),
       time_budget_(std::move(time_budget)),
       may_stop_early_(!go_params.infinite && !go_params.ponder),
-      scratch_history_(root_.history),
+      gatherer_(algorithm_->CreateBatchGatherer(root_)),
       eval_workers_({.settings = settings_,
                      .is_stopping = is_stopping_,
                      .metrics = metrics_,
@@ -188,7 +188,6 @@ SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
   root_visits_at_start_ = root_summary.visits;
   node_limit_.store(GetNodeLimit(go_params, root_summary),
                     std::memory_order_relaxed);
-  scratch_history_.Reserve(root_.history.GetLength() + 256);
 }
 
 SearchSession::~SearchSession() {
@@ -443,8 +442,8 @@ void SearchSession::RunGathererLoopBlocking() {
         settings_.eval_threads > 1 ? &eval_workers_.active_eval_batches_count()
                                    : nullptr,
         max_leaves_count, metrics_);
-    const BatchGatherStats gather_stats = algorithm_->GatherBatch(
-        root_, gather_config, scratch_history_, leaf_sink, metrics_);
+    const BatchGatherStats gather_stats =
+        gatherer_->GatherBatch(gather_config, leaf_sink, metrics_);
 
     if (gather_stats.out_of_order_completed_count > 0) {
       RecordCompletedVisits(gather_stats.out_of_order_completed_count,

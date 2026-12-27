@@ -38,6 +38,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -96,10 +97,8 @@ class PolicyAlgorithm final : public SearchAlgorithm {
 
   void Clear() override { graph_.Clear(); }
 
-  BatchGatherStats GatherBatch(const VisitOrigin& root,
-                               const BatchGatherConfig& config,
-                               PositionHistory& scratch_history,
-                               LeafSink& leaf_sink, Metrics& metrics) override;
+  std::unique_ptr<BatchGatherer> CreateBatchGatherer(
+      const VisitOrigin& root) override;
 
   void BackupPath(
       absl::Span<const PathStep> path, const VisitValue& value,
@@ -187,7 +186,7 @@ class PolicyAlgorithm final : public SearchAlgorithm {
     std::optional<size_t> first_step_index{};
     int cycle_plies = 0;
   };
-  class BatchGatherer;
+  class PolicyBatchGatherer;
 
   static constexpr size_t kMaxPvLength = 256;
   static constexpr uint64_t kUnlimitedPlayouts =
@@ -232,7 +231,11 @@ class PolicyAlgorithm final : public SearchAlgorithm {
   int history_key_length_ = 0;  // Preceding positions hashed into a NodeKey.
 };
 
-// Single-batch multivisit DFS gatherer.
+// Reusable per-root multivisit DFS batch gatherer.
+//
+// Owns `scratch_history_` and the DFS/collision buffers so steady-state
+// `GatherBatch` calls perform zero heap allocations while retaining capacity
+// across batches for the same search.
 //
 // Uniform Path Reservation Invariant:
 // When any `DfsFrame` is popped and its `incoming_step` (if any) is appended to
@@ -243,112 +246,129 @@ class PolicyAlgorithm final : public SearchAlgorithm {
 //      `full_path_` (capped at 1 once any unvisited edge is traversed so
 //      unvisited edges never exceed `in_flight == 1`).
 //
-// `~BatchGatherer()` releases any remaining stack frames and all un-reverted
-// collisions so only queued leaves retain `in_flight == 1` on exit.
+// On every `GatherBatch` exit path (normal return, early stop, or exception),
+// RAII cleanup releases remaining stack frames and all active collisions,
+// clears the scratch buffers while keeping capacity, trims `scratch_history_`
+// back to `root_history_length_`, and flushes `LocalMetrics`.
 template <SearchPolicy P>
-class PolicyAlgorithm<P>::BatchGatherer {
+class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
  public:
-  BatchGatherer(PolicyAlgorithm& algorithm, const VisitOrigin& root,
-                const BatchGatherConfig& config,
-                PositionHistory& scratch_history, LeafSink& leaf_sink,
-                Metrics& metrics)
+  PolicyBatchGatherer(PolicyAlgorithm& algorithm, const VisitOrigin& root)
       : algorithm_(algorithm),
-        root_(root),
-        config_(config),
-        scratch_history_(scratch_history),
-        leaf_sink_(leaf_sink),
-        local_metrics_(metrics) {
-    dfs_stack_.reserve(128);
-    full_path_.reserve(128);
-    picked_edges_.reserve(32);
-    collision_paths_.reserve(256);
+        root_key_(root.key),
+        root_history_length_(root.history.GetLength()),
+        scratch_history_(root.history) {
+    scratch_history_.Reserve(root_history_length_ + kReservedSearchPlies);
   }
 
-  ~BatchGatherer() {
-    ReleaseRemainingFrames();
-    for (const auto& col : collisions_) {
-      algorithm_.ReleasePathInFlight(CollisionPath(col),
-                                     static_cast<uint32_t>(col.visit_count));
+  BatchGatherStats GatherBatch(const BatchGatherConfig& config,
+                               LeafSink& leaf_sink, Metrics& metrics) override {
+    if (config.target_batch_size == 0 || config.visit_budget_remaining == 0) {
+      return {};
     }
-    scratch_history_.Trim(root_.history.GetLength());
-    local_metrics_.out_of_order_visits_count =
-        stats_.out_of_order_completed_count;
-    local_metrics_.Flush();
-  }
+    assert(dfs_stack_.empty() && full_path_.empty() && picked_edges_.empty() &&
+           collisions_.empty() && collision_paths_.empty());
+    assert(scratch_history_.GetLength() == root_history_length_);
 
-  BatchGatherStats Run() {
+    BatchState state{
+        .config = config,
+        .leaf_sink = leaf_sink,
+        .local_metrics = LocalMetrics(metrics),
+    };
+    absl::Cleanup finish_batch = [&] {
+      ReleaseRemainingFrames();
+      for (const CollisionRecord& collision : collisions_) {
+        algorithm_.ReleasePathInFlight(
+            CollisionPath(collision),
+            static_cast<uint32_t>(collision.visit_count));
+      }
+      dfs_stack_.clear();
+      full_path_.clear();
+      picked_edges_.clear();
+      collisions_.clear();
+      collision_paths_.clear();
+      scratch_history_.Trim(root_history_length_);
+      state.local_metrics.out_of_order_visits_count =
+          state.stats.out_of_order_completed_count;
+    };
+
     const size_t max_leaves_count = static_cast<size_t>(std::min<uint64_t>(
-        config_.target_batch_size, config_.visit_budget_remaining));
+        config.target_batch_size, config.visit_budget_remaining));
     const size_t max_out_of_order_count = static_cast<size_t>(
-        std::min<uint64_t>(std::max<size_t>(1, config_.max_out_of_order_count),
-                           config_.visit_budget_remaining));
-    int collisions_left = std::max(1, config_.max_collision_visits_count);
+        std::min<uint64_t>(std::max<size_t>(1, config.max_out_of_order_count),
+                           config.visit_budget_remaining));
+    int collisions_left_count = std::max(1, config.max_collision_visits_count);
 
-    while (queued_leaves_count_ < max_leaves_count &&
-           stats_.out_of_order_completed_count < max_out_of_order_count &&
-           budget_used_count_ < config_.visit_budget_remaining &&
-           collisions_left > 0 && !is_root_queued_ &&
-           !leaf_sink_.IsInFlight(root_.key) &&
-           !leaf_sink_.ShouldStopGathering()) {
-      const int round_limit = static_cast<int>(std::min<uint64_t>({
-          static_cast<uint64_t>(collisions_left),
-          static_cast<uint64_t>(max_leaves_count - queued_leaves_count_),
+    while (state.queued_leaves_count < max_leaves_count &&
+           state.stats.out_of_order_completed_count < max_out_of_order_count &&
+           state.budget_used_count < config.visit_budget_remaining &&
+           collisions_left_count > 0 && !state.is_root_queued &&
+           !leaf_sink.IsInFlight(root_key_) &&
+           !leaf_sink.ShouldStopGathering()) {
+      state.round_limit = static_cast<int>(std::min<uint64_t>({
+          static_cast<uint64_t>(collisions_left_count),
+          static_cast<uint64_t>(max_leaves_count - state.queued_leaves_count),
           static_cast<uint64_t>(max_out_of_order_count -
-                                stats_.out_of_order_completed_count),
-          config_.visit_budget_remaining - budget_used_count_,
+                                state.stats.out_of_order_completed_count),
+          config.visit_budget_remaining - state.budget_used_count,
       }));
-      if (round_limit <= 0) break;
+      if (state.round_limit <= 0) break;
 
-      const size_t collisions_before = collisions_.size();
-      const size_t paths_before = collision_paths_.size();
-      const size_t ooo_before = stats_.out_of_order_completed_count;
-      round_rejections_count_ = 0;
+      const size_t collisions_before_count = collisions_.size();
+      const size_t ooo_before_count = state.stats.out_of_order_completed_count;
+      state.round_rejections_count = 0;
 
       dfs_stack_.clear();
-      dfs_stack_.push_back(DfsFrame{.visit_count = round_limit});
+      dfs_stack_.push_back(DfsFrame{.visit_count = state.round_limit});
       while (!dfs_stack_.empty()) {
         const DfsFrame frame = dfs_stack_.back();
         dfs_stack_.pop_back();
-        StepFrame(frame, round_limit);
-        if (is_stopped_) {
-          ReleaseRemainingFrames();
-          return stats_;
-        }
+        StepFrame(frame, state);
+        if (state.is_stopped) return state.stats;
       }
 
       // Match dag_classic: if any OOO visit completed, revert this round's
       // collisions so the next round sees the updated tree; otherwise upsize
       // single-path collisions onto ancestor in_flight and deduct from budget.
-      if (stats_.out_of_order_completed_count > ooo_before) {
-        for (size_t i = collisions_before; i < collisions_.size(); ++i) {
+      if (state.stats.out_of_order_completed_count > ooo_before_count) {
+        for (const CollisionRecord& collision :
+             absl::MakeConstSpan(collisions_)
+                 .subspan(collisions_before_count)) {
           algorithm_.ReleasePathInFlight(
-              CollisionPath(collisions_[i]),
-              static_cast<uint32_t>(collisions_[i].visit_count));
+              CollisionPath(collision),
+              static_cast<uint32_t>(collision.visit_count));
         }
-        collisions_.resize(collisions_before);
-        collision_paths_.resize(paths_before);
+        if (collisions_before_count < collisions_.size()) {
+          collision_paths_.resize(
+              collisions_[collisions_before_count].path_offset);
+          collisions_.resize(collisions_before_count);
+        }
       } else {
-        for (size_t i = collisions_before; i < collisions_.size(); ++i) {
-          auto& col = collisions_[i];
-          const int extra =
-              std::min(col.max_visit_count, collisions_left) - col.visit_count;
-          if (extra > 0) {
-            col.visit_count += extra;
-            algorithm_.AddPathInFlight(CollisionPath(col),
-                                       static_cast<uint32_t>(extra));
+        for (CollisionRecord& collision :
+             absl::MakeSpan(collisions_).subspan(collisions_before_count)) {
+          const int extra_visits_count =
+              std::min(collision.max_visit_count, collisions_left_count) -
+              collision.visit_count;
+          if (extra_visits_count > 0) {
+            collision.visit_count += extra_visits_count;
+            algorithm_.AddPathInFlight(
+                CollisionPath(collision),
+                static_cast<uint32_t>(extra_visits_count));
           }
-          ++local_metrics_.collision_events_count;
-          local_metrics_.collision_visits_count +=
-              static_cast<uint64_t>(col.visit_count);
-          collisions_left -= col.visit_count;
+          ++state.local_metrics.collision_events_count;
+          state.local_metrics.collision_visits_count +=
+              static_cast<uint64_t>(collision.visit_count);
+          collisions_left_count -= collision.visit_count;
         }
-        collisions_left -= static_cast<int>(round_rejections_count_);
+        collisions_left_count -= static_cast<int>(state.round_rejections_count);
       }
     }
-    return stats_;
+    return state.stats;
   }
 
  private:
+  static constexpr int kReservedSearchPlies = 256;
+
   struct DfsFrame {
     size_t parent_depth = 0;
     std::optional<PathStep> incoming_step{};
@@ -365,25 +385,41 @@ class PolicyAlgorithm<P>::BatchGatherer {
     int max_visit_count = 0;
   };
 
+  // Stack-local per-batch state; freshly constructed per `GatherBatch` so
+  // counters and flags cannot leak across batches.
+  struct BatchState {
+    const BatchGatherConfig& config;
+    LeafSink& leaf_sink;
+    LocalMetrics local_metrics;
+    BatchGatherStats stats{};
+    int round_limit = 0;
+    size_t queued_leaves_count = 0;
+    uint64_t budget_used_count = 0;
+    size_t round_rejections_count = 0;
+    bool is_root_queued = false;
+    bool is_stopped = false;
+  };
+
   static int UpsizeLimit(int visit_count, int max_limit, int round_limit) {
     return (visit_count == round_limit && max_limit > visit_count) ? max_limit
                                                                    : 0;
   }
 
-  void RecordDepth(size_t path_length) {
-    local_metrics_.RecordSelectedDepth(path_length + 1);
+  static void RecordSelectedDepth(size_t path_length, BatchState& state) {
+    state.local_metrics.RecordSelectedDepth(path_length + 1);
   }
 
-  absl::Span<const PathStep> CollisionPath(const CollisionRecord& col) const {
+  absl::Span<const PathStep> CollisionPath(
+      const CollisionRecord& record) const {
     return absl::MakeConstSpan(collision_paths_)
-        .subspan(col.path_offset, col.path_length);
+        .subspan(record.path_offset, record.path_length);
   }
 
   void RecordCollision(absl::Span<const PathStep> path, int visit_count,
                        int max_visit_count = 0) {
-    const size_t offset = collision_paths_.size();
+    const size_t path_offset = collision_paths_.size();
     collision_paths_.insert(collision_paths_.end(), path.begin(), path.end());
-    collisions_.push_back({.path_offset = offset,
+    collisions_.push_back({.path_offset = path_offset,
                            .path_length = path.size(),
                            .visit_count = visit_count,
                            .max_visit_count = max_visit_count});
@@ -406,20 +442,21 @@ class PolicyAlgorithm<P>::BatchGatherer {
   }
 
   void CompleteOutOfOrder(int visit_count, typename P::BackupValue backup,
-                          size_t leaf_steps_count, TwoFoldContext two_fold) {
-    RecordDepth(full_path_.size());
+                          size_t leaf_steps_count, TwoFoldContext two_fold,
+                          BatchState& state) {
+    RecordSelectedDepth(full_path_.size(), state);
     if (!full_path_.empty() && visit_count > 1) {
       RecordCollision(full_path_, visit_count - 1);
     }
     algorithm_.BackupPathSteps(full_path_, backup, leaf_steps_count, two_fold,
-                               local_metrics_);
-    ++stats_.out_of_order_completed_count;
-    ++budget_used_count_;
+                               state.local_metrics);
+    ++state.stats.out_of_order_completed_count;
+    ++state.budget_used_count;
   }
 
-  void StepFrame(const DfsFrame& frame, int round_limit) {
+  void StepFrame(const DfsFrame& frame, BatchState& state) {
     full_path_.resize(frame.parent_depth);
-    scratch_history_.Trim(root_.history.GetLength() +
+    scratch_history_.Trim(root_history_length_ +
                           static_cast<int>(frame.parent_depth));
     const bool is_root = !frame.incoming_step.has_value();
     if (frame.incoming_step) {
@@ -428,7 +465,7 @@ class PolicyAlgorithm<P>::BatchGatherer {
     }
 
     const NodeKey node_key =
-        is_root ? root_.key
+        is_root ? root_key_
                 : MakeNodeKey(scratch_history_, algorithm_.history_key_length_);
 
     TwoFoldContext two_fold = frame.two_fold;
@@ -449,57 +486,57 @@ class PolicyAlgorithm<P>::BatchGatherer {
       }
     }
 
-    ++local_metrics_.selection_node_steps_count;
+    ++state.local_metrics.selection_node_steps_count;
     int node_max_limit = frame.max_limit;
     const auto selection = algorithm_.graph_.SelectEdgesForBatch(
         node_key, algorithm_.params_, /*is_stop_at_proven=*/!is_root,
         incoming_edge_stats,
-        is_root ? config_.remaining_playouts : kUnlimitedPlayouts,
+        is_root ? state.config.remaining_playouts : kUnlimitedPlayouts,
         frame.visit_count, node_max_limit, picked_edges_);
 
     switch (selection.status) {
       case BatchSelectResult<P>::kNodeMissing:
-        HandleMissingNode(node_key, is_root, frame, round_limit, two_fold);
+        HandleMissingNode(node_key, is_root, frame, two_fold, state);
         return;
       case BatchSelectResult<P>::kNodeTerminal: {
-        ++local_metrics_.terminal_visits_count;
+        ++state.local_metrics.terminal_visits_count;
         const auto leaf = P::MakeLeafBackup(
             TerminalValue(selection.terminal), IsExact(selection.terminal),
             selection.terminal == TerminalKind::kRepetition);
         CompleteOutOfOrder(frame.visit_count,
                            algorithm_.graph_.BackupLeaf(node_key, leaf)
                                .value_or(P::MakeStaleBackup(leaf)),
-                           /*leaf_steps_count=*/1, two_fold);
+                           /*leaf_steps_count=*/1, two_fold, state);
         return;
       }
       case BatchSelectResult<P>::kNodeProven: {
-        ++local_metrics_.proven_visits_count;
+        ++state.local_metrics.proven_visits_count;
         const auto leaf = P::MakeLeafBackup(selection.value, /*exact=*/true);
         CompleteOutOfOrder(frame.visit_count,
                            algorithm_.graph_.BackupLeaf(node_key, leaf)
                                .value_or(P::MakeStaleBackup(leaf)),
-                           /*leaf_steps_count=*/1, two_fold);
+                           /*leaf_steps_count=*/1, two_fold, state);
         return;
       }
       case BatchSelectResult<P>::kNodeDiverged:
         assert(!is_root);
         CompleteOutOfOrder(frame.visit_count, selection.diverged_backup,
-                           /*leaf_steps_count=*/0, two_fold);
+                           /*leaf_steps_count=*/0, two_fold, state);
         return;
       case BatchSelectResult<P>::kEdgesPicked:
-        PushPickedChildren(node_key, node_max_limit, round_limit, two_fold);
+        PushPickedChildren(node_key, node_max_limit, two_fold, state);
         return;
     }
   }
 
   void HandleMissingNode(NodeKey node_key, bool is_root, const DfsFrame& frame,
-                         int round_limit, TwoFoldContext two_fold) {
-    RecordDepth(full_path_.size());
-    if (leaf_sink_.IsInFlight(node_key)) {
+                         TwoFoldContext two_fold, BatchState& state) {
+    RecordSelectedDepth(full_path_.size(), state);
+    if (state.leaf_sink.IsInFlight(node_key)) {
       assert(!is_root);  // Outer loop stops once root is in flight.
       RecordCollision(
           full_path_, frame.visit_count,
-          UpsizeLimit(frame.visit_count, frame.max_limit, round_limit));
+          UpsizeLimit(frame.visit_count, frame.max_limit, state.round_limit));
       return;
     }
     if (!full_path_.empty() && frame.visit_count > 1) {
@@ -519,18 +556,18 @@ class PolicyAlgorithm<P>::BatchGatherer {
       absl::Cleanup release_on_throw = [&] {
         algorithm_.ReleasePathInFlight(full_path_, /*visit_count=*/1);
       };
-      const LeafSubmitResult result = leaf_sink_.SubmitLeaf(pending, eval);
+      const LeafSubmitResult result = state.leaf_sink.SubmitLeaf(pending, eval);
       std::move(release_on_throw).Cancel();
 
       if (result == LeafSubmitResult::kQueued) {
-        ++queued_leaves_count_;
-        ++budget_used_count_;
-        if (is_root) is_root_queued_ = true;
+        ++state.queued_leaves_count;
+        ++state.budget_used_count;
+        if (is_root) state.is_root_queued = true;
         return;
       }
       if (result == LeafSubmitResult::kStopped) {
         algorithm_.ReleasePathInFlight(full_path_, /*visit_count=*/1);
-        is_stopped_ = true;
+        state.is_stopped = true;
         return;
       }
       assert(result == LeafSubmitResult::kCacheHit);
@@ -540,16 +577,16 @@ class PolicyAlgorithm<P>::BatchGatherer {
             algorithm_, node_key, eval,
             MakeReachabilityFingerprint(scratch_history_.Last().GetBoard()),
             full_path_, two_fold.first_step_index, two_fold.cycle_plies,
-            local_metrics_)) {
-      ++stats_.out_of_order_completed_count;
-      ++budget_used_count_;
+            state.local_metrics)) {
+      ++state.stats.out_of_order_completed_count;
+      ++state.budget_used_count;
     } else {
-      ++round_rejections_count_;
+      ++state.round_rejections_count;
     }
   }
 
-  void PushPickedChildren(NodeKey node_key, int node_max_limit, int round_limit,
-                          TwoFoldContext two_fold) {
+  void PushPickedChildren(NodeKey node_key, int node_max_limit,
+                          TwoFoldContext two_fold, BatchState& state) {
     assert(!picked_edges_.empty());
     // Push in reverse so the highest-visit_count pick (index 0) is popped
     // first.
@@ -559,10 +596,10 @@ class PolicyAlgorithm<P>::BatchGatherer {
       int child_max_limit = node_max_limit;
       switch (pick.kind) {
         case BatchPickKind::kCollision:
-          RecordDepth(full_path_.size() + 1);
+          RecordSelectedDepth(full_path_.size() + 1, state);
           RecordCollision(
               full_path_, pick.visit_count,
-              UpsizeLimit(pick.visit_count, node_max_limit, round_limit));
+              UpsizeLimit(pick.visit_count, node_max_limit, state.round_limit));
           continue;
         case BatchPickKind::kVisitUnvisited:
           // Unvisited edge: GameGraph reserved only 1 in_flight on
@@ -592,36 +629,21 @@ class PolicyAlgorithm<P>::BatchGatherer {
   }
 
   PolicyAlgorithm& algorithm_;
-  const VisitOrigin& root_;
-  const BatchGatherConfig& config_;
-  PositionHistory& scratch_history_;
-  LeafSink& leaf_sink_;
-  LocalMetrics local_metrics_;
+  const NodeKey root_key_;
+  const int root_history_length_;
+  PositionHistory scratch_history_;
 
   std::vector<DfsFrame> dfs_stack_;
   std::vector<PathStep> full_path_;
   std::vector<BatchEdgePick<P>> picked_edges_;
   std::vector<CollisionRecord> collisions_;
   std::vector<PathStep> collision_paths_;
-
-  BatchGatherStats stats_{};
-  size_t queued_leaves_count_ = 0;
-  uint64_t budget_used_count_ = 0;
-  size_t round_rejections_count_ = 0;
-  bool is_root_queued_ = false;
-  bool is_stopped_ = false;
 };
 
 template <SearchPolicy P>
-BatchGatherStats PolicyAlgorithm<P>::GatherBatch(
-    const VisitOrigin& root, const BatchGatherConfig& config,
-    PositionHistory& scratch_history, LeafSink& leaf_sink, Metrics& metrics) {
-  if (config.target_batch_size == 0 || config.visit_budget_remaining == 0) {
-    return {};
-  }
-  BatchGatherer gatherer(*this, root, config, scratch_history, leaf_sink,
-                         metrics);
-  return gatherer.Run();
+std::unique_ptr<BatchGatherer> PolicyAlgorithm<P>::CreateBatchGatherer(
+    const VisitOrigin& root) {
+  return std::make_unique<PolicyBatchGatherer>(*this, root);
 }
 
 }  // namespace lczero::lc5

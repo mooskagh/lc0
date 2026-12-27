@@ -34,6 +34,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
 
 #include "chess/callbacks.h"
@@ -75,7 +76,7 @@ struct NodeSummary {
   absl::InlinedVector<RootEdgeSummary, 64> tried_edges{};
 };
 
-// Resolved per-batch budgets controlling a single SearchAlgorithm::GatherBatch
+// Resolved per-batch budgets controlling a single BatchGatherer::GatherBatch
 // pass.
 struct BatchGatherConfig {
   size_t target_batch_size = 1;
@@ -93,12 +94,12 @@ struct BatchGatherConfig {
   int max_collision_visits_count = 1;
 };
 
-// Summary counters returned by SearchAlgorithm::GatherBatch.
+// Summary counters returned by BatchGatherer::GatherBatch.
 struct BatchGatherStats {
   size_t out_of_order_completed_count = 0;
 };
 
-// Unmaterialized non-terminal leaf handed from SearchAlgorithm::GatherBatch to
+// Unmaterialized non-terminal leaf handed from BatchGatherer::GatherBatch to
 // LeafSink::SubmitLeaf. Views (`path`, `history`) are valid only for the
 // duration of the SubmitLeaf call.
 struct PendingLeaf {
@@ -118,7 +119,7 @@ enum class LeafSubmitResult : uint8_t {
   kStopped,   // Caller is stopping; leaf was not enqueued.
 };
 
-// Session-owned boundary called by SearchAlgorithm::GatherBatch to coordinate
+// Session-owned boundary called by BatchGatherer::GatherBatch to coordinate
 // early stopping, cross-batch in-flight keys, and leaf evaluation/batching
 // without exposing Backend or EvalWorkerPool to SearchAlgorithm.
 class LeafSink {
@@ -141,6 +142,23 @@ class LeafSink {
                                       NodeEval& eval) = 0;
 };
 
+// Reusable move-scoped batch gatherer created by
+// SearchAlgorithm::CreateBatchGatherer for a fixed search root. Reuses internal
+// DFS and history scratch across GatherBatch() calls.
+class BatchGatherer {
+ public:
+  virtual ~BatchGatherer() = default;
+
+  // Gathers up to `config.target_batch_size` unmaterialized non-terminal leaves
+  // into `leaf_sink` using multivisit DFS with ancestor collision upsizing,
+  // inline out-of-order completions, and batch-scoped collision cancellation
+  // before returning. Single-threaded, non-reentrant; must not outlive the
+  // creating SearchAlgorithm.
+  virtual BatchGatherStats GatherBatch(const BatchGatherConfig& config,
+                                       LeafSink& leaf_sink,
+                                       Metrics& metrics) = 0;
+};
+
 // The search-algorithm side of a visit: everything that reads or writes node
 // and edge statistics, and owns the graph. SearchSession owns batching and
 // evaluators. Implementations must be thread-safe; each call locks at most one
@@ -155,15 +173,10 @@ class SearchAlgorithm {
   // Drops the whole graph; called while idle.
   virtual void Clear() = 0;
 
-  // Gathers up to `config.target_batch_size` unmaterialized non-terminal leaves
-  // into `leaf_sink` using multivisit DFS with ancestor collision upsizing,
-  // inline out-of-order completions, and batch-scoped collision cancellation
-  // before returning. `scratch_history` is reused across calls via Trim().
-  virtual BatchGatherStats GatherBatch(const VisitOrigin& root,
-                                       const BatchGatherConfig& config,
-                                       PositionHistory& scratch_history,
-                                       LeafSink& leaf_sink,
-                                       Metrics& metrics) = 0;
+  // Creates a reusable gatherer bound to `root`. Distinct gatherers on the same
+  // SearchAlgorithm may run concurrently.
+  virtual std::unique_ptr<BatchGatherer> CreateBatchGatherer(
+      const VisitOrigin& root) = 0;
   // Backs up `value` along `path` after InsertNode (O(1) per ply via
   // edge_index), releasing all edge reservations. When
   // `first_two_fold_step_index` is set, real values back up below that ply and

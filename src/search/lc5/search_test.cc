@@ -803,7 +803,6 @@ TEST(Lc5SearchTest, TwoFoldDrawBacksUpToRoot) {
   };
 
   Metrics metrics;
-  PositionHistory scratch = origins.front().history;
   RecordingLeafSink leaf_sink;
   const BatchGatherConfig config{
       .target_batch_size = 1,
@@ -811,7 +810,8 @@ TEST(Lc5SearchTest, TwoFoldDrawBacksUpToRoot) {
       .visit_budget_remaining = 1,
       .remaining_playouts = 100,
   };
-  engine->GatherBatch(origins.front(), config, scratch, leaf_sink, metrics);
+  engine->CreateBatchGatherer(origins.front())
+      ->GatherBatch(config, leaf_sink, metrics);
   ASSERT_EQ(leaf_sink.leaves.size(), 1u);
   const auto& leaf = leaf_sink.leaves[0];
   ASSERT_EQ(leaf.path.size(), kNodes);
@@ -1338,13 +1338,9 @@ TEST(Lc5SearchTest, AbortDuringRespondBestMoveDoesNotMutateTimeManager) {
       inner_->Configure(options, backend);
     }
     void Clear() override { inner_->Clear(); }
-    BatchGatherStats GatherBatch(const VisitOrigin& root,
-                                 const BatchGatherConfig& config,
-                                 PositionHistory& scratch_history,
-                                 LeafSink& leaf_sink,
-                                 Metrics& metrics) override {
-      return inner_->GatherBatch(root, config, scratch_history, leaf_sink,
-                                 metrics);
+    std::unique_ptr<BatchGatherer> CreateBatchGatherer(
+        const VisitOrigin& root) override {
+      return inner_->CreateBatchGatherer(root);
     }
     void BackupPath(absl::Span<const PathStep> path, const VisitValue& value,
                     LocalMetrics& metrics, TerminalKind terminal,
@@ -1725,10 +1721,9 @@ TEST(Lc5SearchTest, EvictionWorkerSkipsEmptyAndDuplicateTargetsAndInvalidates) {
    public:
     void Configure(const OptionsDict&, const BackendAttributes&) override {}
     void Clear() override {}
-    BatchGatherStats GatherBatch(const VisitOrigin&, const BatchGatherConfig&,
-                                 PositionHistory&, LeafSink&,
-                                 Metrics&) override {
-      return {};
+    std::unique_ptr<BatchGatherer> CreateBatchGatherer(
+        const VisitOrigin&) override {
+      return nullptr;
     }
     void BackupPath(absl::Span<const PathStep>, const VisitValue&,
                     LocalMetrics&, TerminalKind, std::optional<size_t>,
