@@ -27,6 +27,8 @@
 
 #pragma once
 
+#include <absl/algorithm/container.h>
+
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
@@ -34,6 +36,7 @@
 #include <limits>
 #include <memory>
 #include <span>
+#include <type_traits>
 #include <utility>
 
 #include "chess/types.h"
@@ -83,16 +86,40 @@ inline bool PreferOnTie(const LegalEdge& a, const LegalEdge& b) {
 }
 
 // Compact 56-byte node so `pair<const NodeKey, Node<P>>` fits in 64 bytes.
-// Policy `P` owns `stats`; all structural and reservation fields are private
-// and mutated only through invariant-preserving methods.
+// Policy `P` owns `stats`; structural fields (`terminal`, `reachability_fp`,
+// sorted `edges`) are immutable after construction, and reservation fields are
+// mutated only through invariant-preserving methods.
 template <typename P>
 struct Node {
-  Node() = default;
+  explicit Node(const NodeEval& eval,
+                uint64_t reachability_fp = kWildcardReachabilityFp)
+      : stats(P::MakeNodeStats(eval)),
+        reachability_fp_(reachability_fp),
+        terminal_(eval.terminal) {
+    assert(eval.moves.size() == eval.priors.size());
+    assert((eval.terminal == TerminalKind::kNonTerminal) ==
+           !eval.moves.empty());
+    assert(eval.moves.size() <= kMaxEdges);
+    if (!eval.moves.empty()) {
+      edges_count_ = static_cast<uint8_t>(eval.moves.size());
+      edges_data_ = std::make_unique<LegalEdge[]>(edges_count_);
+      std::span<LegalEdge> edges(edges_data_.get(), edges_count_);
+      for (size_t i = 0; i < edges.size(); ++i) {
+        edges[i] = {.move = eval.moves[i], .prior = eval.priors[i]};
+      }
+      absl::c_sort(edges, PreferOnTie);
+    }
+  }
   ~Node() = default;
   Node(const Node&) = delete;
   Node& operator=(const Node&) = delete;
-  Node(Node&& other) noexcept { *this = std::move(other); }
-  Node& operator=(Node&& other) noexcept {
+  Node(Node&& other) noexcept(
+      std::is_nothrow_default_constructible_v<typename P::NodeStats> &&
+      std::is_nothrow_move_assignable_v<typename P::NodeStats>) {
+    *this = std::move(other);
+  }
+  Node& operator=(Node&& other) noexcept(
+      std::is_nothrow_move_assignable_v<typename P::NodeStats>) {
     if (this == &other) return *this;
     stats = std::move(other.stats);
     in_flight_ = std::exchange(other.in_flight_, 0);
@@ -110,25 +137,12 @@ struct Node {
   uint64_t reachability_fp() const { return reachability_fp_; }
   TerminalKind terminal() const { return terminal_; }
 
-  void set_reachability_fp(uint64_t reachability_fp) {
-    reachability_fp_ = reachability_fp;
-  }
-  void set_terminal(TerminalKind terminal) { terminal_ = terminal; }
-
-  std::span<LegalEdge> edges() { return {edges_data_.get(), edges_count_}; }
   std::span<const LegalEdge> edges() const {
     return {edges_data_.get(), edges_count_};
   }
   std::span<TriedEdge<P>> tried() { return {tried_data_.get(), tried_count_}; }
   std::span<const TriedEdge<P>> tried() const {
     return {tried_data_.get(), tried_count_};
-  }
-
-  std::span<LegalEdge> AllocateEdges(size_t count) {
-    assert(count <= kMaxEdges);
-    edges_data_ = count ? std::make_unique<LegalEdge[]>(count) : nullptr;
-    edges_count_ = static_cast<uint8_t>(count);
-    return edges();
   }
 
   // Monotonically grows `tried_` to at least `min_count` (<= edges().size()),

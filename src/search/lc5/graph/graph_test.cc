@@ -70,6 +70,7 @@ static_assert(std::is_trivially_copyable_v<TriedEdge<TestPolicy>>);
 static_assert(sizeof(TriedEdge<TestPolicy>) == 24);
 static_assert(sizeof(Node<TestPolicy>) == 56);
 static_assert(sizeof(std::pair<const NodeKey, Node<TestPolicy>>) == 64);
+static_assert(!std::is_default_constructible_v<Node<TestPolicy>>);
 static_assert(!std::is_copy_constructible_v<Node<TestPolicy>>);
 static_assert(!std::is_copy_assignable_v<Node<TestPolicy>>);
 static_assert(std::is_nothrow_move_constructible_v<Node<TestPolicy>>);

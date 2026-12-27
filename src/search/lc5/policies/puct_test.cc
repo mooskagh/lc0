@@ -70,10 +70,15 @@ Tried MakeTried(uint32_t visits, float q = 0.0f, float m = 0.0f) {
 
 Node MakeNode(ValueStats stats, std::initializer_list<LegalEdge> edges,
               std::initializer_list<Tried> tried = {}) {
-  Node node;
+  NodeEval eval;
+  eval.moves.reserve(edges.size());
+  eval.priors.reserve(edges.size());
+  for (const LegalEdge& edge : edges) {
+    eval.moves.push_back(edge.move);
+    eval.priors.push_back(edge.prior);
+  }
+  Node node(eval);
   node.stats = stats;
-  auto edge_span = node.AllocateEdges(edges.size());
-  std::copy(edges.begin(), edges.end(), edge_span.begin());
   if (tried.size() > 0) {
     node.GrowTried(tried.size());
     std::copy(tried.begin(), tried.end(), node.tried().begin());
@@ -319,13 +324,17 @@ TEST(Lc5PuctTest, MovesLeftPrefersShorterWinsAndLongerLosses) {
 
 // A node with `edges` edges, of which the first ones are tried with one visit
 // each and `bounds`, in the node's frame.
-Node MakeBoundedNode(size_t edges, std::vector<GameResultBounds> bounds) {
-  Node node;
-  node.stats.visits = 1 + static_cast<uint32_t>(bounds.size());
-  auto edge_span = node.AllocateEdges(edges);
+Node MakeBoundedNode(size_t edges, std::vector<GameResultBounds> bounds,
+                     std::initializer_list<float> priors = {}) {
+  NodeEval eval;
+  eval.moves.reserve(edges);
+  eval.priors.reserve(edges);
   for (size_t i = 0; i < edges; ++i) {
-    edge_span[i] = MakeEdge(File::FromIdx(i), 1.0f / edges);
+    eval.moves.push_back(M(File::FromIdx(i), File::FromIdx(i)));
+    eval.priors.push_back(priors.size() > i ? priors.begin()[i] : 1.0f / edges);
   }
+  Node node(eval);
+  node.stats.visits = 1 + static_cast<uint32_t>(bounds.size());
   node.GrowTried(bounds.size());
   auto tried_span = node.tried();
   for (size_t i = 0; i < bounds.size(); ++i) {
@@ -345,13 +354,10 @@ GameResultBounds WithPlies(GameResultBounds bounds, uint8_t plies) {
 
 TEST(Lc5PuctTest, TerminalLossProvesParentWin) {
   // The child is checkmated: its install leaf is exact.
-  Node child;
-  child.set_terminal(TerminalKind::kCheckmate);
-  child.stats = TestPolicy::MakeNodeStats(
-      {.terminal = TerminalKind::kCheckmate,
-       .leaf = TerminalValue(TerminalKind::kCheckmate),
-       .moves = {},
-       .priors = {}});
+  const Node child(NodeEval{.terminal = TerminalKind::kCheckmate,
+                            .leaf = TerminalValue(TerminalKind::kCheckmate),
+                            .moves = {},
+                            .priors = {}});
   EXPECT_EQ(child.stats.visits, 1u);
   EXPECT_EQ(child.stats.bounds, kLoss);
   const GameResultBounds from_child = child.stats.bounds.Parent();
@@ -424,9 +430,7 @@ TEST(Lc5PuctTest, StaleDropsBoundsAndSkipKeepsThem) {
 TEST(Lc5PuctTest, StickySelectionUsesBounds) {
   auto params = TestParams();
   // Edge A has the higher prior and Q but is a proven loss.
-  Node node = MakeBoundedNode(2, {kLoss, GameResultBounds{}});
-  node.edges()[0].prior = 0.9f;
-  node.edges()[1].prior = 0.1f;
+  Node node = MakeBoundedNode(2, {kLoss, GameResultBounds{}}, {0.9f, 0.1f});
   node.tried()[0].stats.q = 0.5f;
   node.tried()[1].stats.q = 0.0f;
   EXPECT_EQ(PickOneEdge(node, params), 0u);

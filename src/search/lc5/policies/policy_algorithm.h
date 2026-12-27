@@ -126,8 +126,7 @@ class PolicyAlgorithm final : public SearchAlgorithm {
     info.pv.clear();
     const auto best_move_if_expandable =
         [&](const Node<P>& node) -> std::optional<Move> {
-      if (node.terminal() != TerminalKind::kNonTerminal ||
-          node.edges().empty()) {
+      if (node.terminal() != TerminalKind::kNonTerminal) {
         return std::nullopt;
       }
       return P::GetBestMove(node, params_);

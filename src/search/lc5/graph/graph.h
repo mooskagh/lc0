@@ -283,22 +283,11 @@ void GameGraph<P>::Clear() {
 template <GraphPolicy P>
 bool GameGraph<P>::InsertNode(NodeKey key, const NodeEval& eval,
                               uint64_t reachability_fp) {
-  assert(eval.moves.size() == eval.priors.size());
-  assert(eval.terminal == TerminalKind::kNonTerminal || eval.moves.empty());
+  Node node(eval, reachability_fp);
   auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
-  auto [it, inserted] = shard.nodes.try_emplace(key);
-  if (!inserted) return false;
+  if (!shard.nodes.try_emplace(key, std::move(node)).second) return false;
   size_.fetch_add(1, std::memory_order_relaxed);
-  Node& node = it->second;
-  node.set_terminal(eval.terminal);
-  node.set_reachability_fp(reachability_fp);
-  auto edges = node.AllocateEdges(eval.moves.size());
-  for (size_t i = 0; i < edges.size(); ++i) {
-    edges[i] = {.move = eval.moves[i], .prior = eval.priors[i]};
-  }
-  absl::c_sort(edges, PreferOnTie);
-  node.stats = P::MakeNodeStats(eval);
   return true;
 }
 
@@ -322,7 +311,7 @@ BatchSelectResult<P> GameGraph<P>::SelectEdgesForBatch(
   absl::MutexLock lock(shard.mutex);
   Node* node = FindOrNull(shard.nodes, key);
   if (!node) return {.status = BatchSelectResult<P>::kNodeMissing};
-  if (node->terminal() != TerminalKind::kNonTerminal || node->edges().empty()) {
+  if (node->terminal() != TerminalKind::kNonTerminal) {
     return {.status = BatchSelectResult<P>::kNodeTerminal,
             .terminal = node->terminal()};
   }
