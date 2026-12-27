@@ -427,15 +427,41 @@ TEST(Lc5PuctTest, TightenEdgeBoundsIsMonotonic) {
   EXPECT_EQ(node.stats.bounds, WithPlies(kWin, 1));
 }
 
-TEST(Lc5PuctTest, StaleDropsBoundsAndSkipKeepsThem) {
-  const TestPolicy::BackupValue backup{.value = {.q = -1.0f}, .bounds = kLoss};
-  EXPECT_EQ(TestPolicy::MakeSkipBackup(backup).bounds, WithPlies(kWin, 1));
-  EXPECT_EQ(TestPolicy::MakeStaleBackup(backup).bounds, GameResultBounds{});
-  EXPECT_FLOAT_EQ(TestPolicy::MakeStaleBackup(backup).value.q, 1.0f);
-  // Only exact leaves are proven.
-  EXPECT_EQ(TestPolicy::MakeLeafBackup({.d = 1.0f}, true).bounds, kDraw);
-  EXPECT_EQ(TestPolicy::MakeLeafBackup({.d = 1.0f}, false).bounds,
-            GameResultBounds{});
+TEST(Lc5PuctTest, MakeInsertedLeafBackupBuildsParentFrameForAllTerminals) {
+  const auto non_terminal = TestPolicy::MakeInsertedLeafBackup(
+      {.q = 0.25f, .d = 0.5f, .m = 4.0f}, TerminalKind::kNonTerminal);
+  EXPECT_FLOAT_EQ(non_terminal.value.q, -0.25f);
+  EXPECT_FLOAT_EQ(non_terminal.value.d, 0.5f);
+  EXPECT_FLOAT_EQ(non_terminal.value.m, 5.0f);
+  EXPECT_EQ(non_terminal.bounds, GameResultBounds{});
+  EXPECT_EQ(non_terminal.child_visits, 1u);
+  EXPECT_FALSE(non_terminal.is_repetition);
+
+  const auto checkmate = TestPolicy::MakeInsertedLeafBackup(
+      TerminalValue(TerminalKind::kCheckmate), TerminalKind::kCheckmate);
+  EXPECT_FLOAT_EQ(checkmate.value.q, 1.0f);
+  EXPECT_FLOAT_EQ(checkmate.value.d, 0.0f);
+  EXPECT_FLOAT_EQ(checkmate.value.m, 1.0f);
+  EXPECT_EQ(checkmate.bounds, WithPlies(kWin, 1));
+  EXPECT_EQ(checkmate.child_visits, 1u);
+  EXPECT_FALSE(checkmate.is_repetition);
+
+  const auto stalemate = TestPolicy::MakeInsertedLeafBackup(
+      TerminalValue(TerminalKind::kStalemate), TerminalKind::kStalemate);
+  EXPECT_FLOAT_EQ(stalemate.value.q, 0.0f);
+  EXPECT_FLOAT_EQ(stalemate.value.d, 1.0f);
+  EXPECT_FLOAT_EQ(stalemate.value.m, 1.0f);
+  EXPECT_EQ(stalemate.bounds, WithPlies(kDraw, 1));
+  EXPECT_FALSE(stalemate.is_repetition);
+
+  const auto repetition = TestPolicy::MakeInsertedLeafBackup(
+      TerminalValue(TerminalKind::kRepetition), TerminalKind::kRepetition);
+  EXPECT_FLOAT_EQ(repetition.value.q, 0.0f);
+  EXPECT_FLOAT_EQ(repetition.value.d, 1.0f);
+  EXPECT_FLOAT_EQ(repetition.value.m, 1.0f);
+  EXPECT_EQ(repetition.bounds, GameResultBounds{});
+  EXPECT_EQ(repetition.child_visits, 1u);
+  EXPECT_TRUE(repetition.is_repetition);
 }
 
 TEST(Lc5PuctTest, StickySelectionUsesBounds) {

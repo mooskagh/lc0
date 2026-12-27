@@ -54,22 +54,14 @@ template <typename P>
 concept SearchPolicy =
     GraphPolicy<P> &&
     requires(const Node<P>& node, const typename P::Params& params,
-             typename P::BackupValue& backup,
-             const typename P::BackupValue& const_backup,
-             const VisitValue& value, bool is_exact, bool is_repetition,
-             float parent_moves_left, ThinkingInfo& info,
+             typename P::BackupValue& backup, const VisitValue& value,
+             TerminalKind terminal, float parent_moves_left, ThinkingInfo& info,
              const OptionsDict& options, const BackendAttributes& backend) {
       {
         P::Params::FromOptions(options, backend)
       } -> std::same_as<typename P::Params>;
       {
-        P::MakeLeafBackup(value, is_exact, is_repetition)
-      } -> std::same_as<typename P::BackupValue>;
-      {
-        P::MakeSkipBackup(const_backup)
-      } -> std::same_as<typename P::BackupValue>;
-      {
-        P::MakeStaleBackup(const_backup)
+        P::MakeInsertedLeafBackup(value, terminal)
       } -> std::same_as<typename P::BackupValue>;
       {
         P::ApplyTwoFoldRepetition(backup, parent_moves_left, params)
@@ -108,9 +100,8 @@ class PolicyAlgorithm final : public SearchAlgorithm {
     if (terminal != TerminalKind::kNonTerminal) {
       ++metrics.terminal_visits_count;
     }
-    const bool is_repetition = terminal == TerminalKind::kRepetition;
-    const auto leaf = P::MakeLeafBackup(value, IsExact(terminal), is_repetition);
-    BackupPathSteps(path, P::MakeSkipBackup(leaf), /*leaf_steps_count=*/0,
+    BackupPathSteps(path, P::MakeInsertedLeafBackup(value, terminal),
+                    /*leaf_steps_count=*/0,
                     {.first_step_index = first_two_fold_step_index,
                      .cycle_plies = two_fold_cycle_plies},
                     metrics);
@@ -505,7 +496,7 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
 
     ++state.local_metrics.selection_node_steps_count;
     int node_max_limit = frame.max_limit;
-    const auto selection = algorithm_.graph_.SelectEdgesForBatch(
+    auto selection = algorithm_.graph_.SelectEdgesForBatch(
         node_key, algorithm_.params_, /*is_stop_at_proven=*/!is_root,
         incoming_edge_stats,
         is_root ? state.config.remaining_playouts : kUnlimitedPlayouts,
@@ -515,29 +506,19 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
       case BatchSelectResult<P>::kNodeMissing:
         HandleMissingNode(node_key, is_root, frame, two_fold, state);
         return;
-      case BatchSelectResult<P>::kNodeTerminal: {
+      case BatchSelectResult<P>::kNodeTerminal:
         ++state.local_metrics.terminal_visits_count;
-        const auto leaf = P::MakeLeafBackup(
-            TerminalValue(selection.terminal), IsExact(selection.terminal),
-            selection.terminal == TerminalKind::kRepetition);
-        CompleteOutOfOrder(frame.visit_count,
-                           algorithm_.graph_.BackupLeaf(node_key, leaf)
-                               .value_or(P::MakeStaleBackup(leaf)),
+        CompleteOutOfOrder(frame.visit_count, std::move(selection.backup),
                            /*leaf_steps_count=*/1, two_fold, state);
         return;
-      }
-      case BatchSelectResult<P>::kNodeProven: {
+      case BatchSelectResult<P>::kNodeProven:
         ++state.local_metrics.proven_visits_count;
-        const auto leaf = P::MakeLeafBackup(selection.value, /*exact=*/true);
-        CompleteOutOfOrder(frame.visit_count,
-                           algorithm_.graph_.BackupLeaf(node_key, leaf)
-                               .value_or(P::MakeStaleBackup(leaf)),
+        CompleteOutOfOrder(frame.visit_count, std::move(selection.backup),
                            /*leaf_steps_count=*/1, two_fold, state);
         return;
-      }
       case BatchSelectResult<P>::kNodeDiverged:
         assert(!is_root);
-        CompleteOutOfOrder(frame.visit_count, selection.diverged_backup,
+        CompleteOutOfOrder(frame.visit_count, std::move(selection.backup),
                            /*leaf_steps_count=*/0, two_fold, state);
         return;
       case BatchSelectResult<P>::kEdgesPicked:

@@ -98,10 +98,10 @@ struct PuctDag : PuctPolicy<PuctDag> {
     return std::nullopt;
   }
 
-  static BackupValue BackupLeaf(Node<PuctDag>& node,
-                                const BackupValue& backup) {
-    BackupLeafNode(node, backup);
-    return MakeCurrentBackup(node, backup.is_repetition);
+  static BackupValue MakeLeafParentBackup(const Node<PuctDag>& node,
+                                          const VisitValue& /*value*/,
+                                          bool is_repetition) {
+    return MakeCurrentBackup(node, is_repetition);
   }
 
   // Folds `backup` into the node and the edge the visit took, and returns the

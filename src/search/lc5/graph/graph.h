@@ -84,7 +84,7 @@ struct BatchEdgePick {
 
 template <typename P>
 struct BatchSelectResult {
-  enum class Status {
+  enum class Status : uint8_t {
     kEdgesPicked,
     kNodeMissing,
     kNodeTerminal,
@@ -98,9 +98,9 @@ struct BatchSelectResult {
   static constexpr Status kNodeDiverged = Status::kNodeDiverged;
 
   Status status = kNodeMissing;
-  TerminalKind terminal = TerminalKind::kNonTerminal;
-  VisitValue value{};
-  typename P::BackupValue diverged_backup{};
+  // Parent-frame backup populated for `kNodeTerminal`, `kNodeProven`, and
+  // `kNodeDiverged`.
+  typename P::BackupValue backup{};
 };
 
 // Contract required of a policy `P` used with `GameGraph<P>`.
@@ -121,13 +121,10 @@ concept GraphPolicy =
         const NodeEval& eval, int visits_to_distribute, int& max_limit_io,
         uint64_t remaining_playouts, std::vector<BatchEdgePick<P>>& picks_out) {
       { P::MakeNodeStats(eval) } -> std::same_as<typename P::NodeStats>;
-      { P::BackupLeaf(node, backup) } -> std::same_as<typename P::BackupValue>;
+      { P::BackupTerminal(node) } -> std::same_as<typename P::BackupValue>;
       {
-        P::BackupThroughEdge(node, edge, backup)
-      } -> std::same_as<typename P::BackupValue>;
-      {
-        P::GetProvenNodeValue(const_node, params)
-      } -> std::same_as<std::optional<VisitValue>>;
+        P::TryBackupProven(node, params)
+      } -> std::same_as<std::optional<typename P::BackupValue>>;
       {
         P::GetDivergentChildBackup(const_node, edge_stats, params)
       } -> std::same_as<std::optional<typename P::BackupValue>>;
@@ -135,6 +132,9 @@ concept GraphPolicy =
         P::PickEdgesForBatch(const_node, params, visits_to_distribute,
                              max_limit_io, remaining_playouts, picks_out)
       } -> std::same_as<void>;
+      {
+        P::BackupThroughEdge(node, edge, backup)
+      } -> std::same_as<typename P::BackupValue>;
     };
 
 // Sharded map from NodeKey to materialized node search state and outgoing
@@ -194,13 +194,10 @@ class GameGraph {
   bool InsertNode(NodeKey key, const NodeEval& eval,
                   uint64_t reachability_fp = kWildcardReachabilityFp);
 
-  // Updates a leaf node (no outgoing edge reservation); returns the backup
-  // value for the parent, or nullopt if the node is absent.
-  std::optional<BackupValue> BackupLeaf(NodeKey key, BackupValue backup);
-
-  // Multivisit batch selection under a single shard lock: checks node state
-  // (missing/terminal/proven/diverged), delegates read-only selection to
-  // `P::PickEdgesForBatch`, and applies `tried_` growth and `in_flight`
+  // Multivisit batch selection under a single shard lock: resolves
+  // missing/terminal/proven/diverged nodes (updating leaf stats in place for
+  // terminal and proven nodes), or delegates read-only selection to
+  // `P::PickEdgesForBatch` and applies `tried_` growth and `in_flight`
   // reservations.
   BatchSelectResult<P> SelectEdgesForBatch(
       NodeKey key, const typename P::Params& params, bool is_stop_at_proven,
@@ -301,16 +298,6 @@ bool GameGraph<P>::InsertNode(NodeKey key, const NodeEval& eval,
 }
 
 template <GraphPolicy P>
-std::optional<typename P::BackupValue> GameGraph<P>::BackupLeaf(
-    NodeKey key, BackupValue backup) {
-  auto& shard = ShardFor(key);
-  absl::MutexLock lock(shard.mutex);
-  Node* node = FindOrNull(shard.nodes, key);
-  if (!node) return std::nullopt;
-  return P::BackupLeaf(*node, backup);
-}
-
-template <GraphPolicy P>
 BatchSelectResult<P> GameGraph<P>::SelectEdgesForBatch(
     NodeKey key, const typename P::Params& params, bool is_stop_at_proven,
     const std::optional<typename P::EdgeStats>& incoming_edge_stats,
@@ -322,18 +309,19 @@ BatchSelectResult<P> GameGraph<P>::SelectEdgesForBatch(
   if (!node) return {.status = BatchSelectResult<P>::kNodeMissing};
   if (node->terminal() != TerminalKind::kNonTerminal) {
     return {.status = BatchSelectResult<P>::kNodeTerminal,
-            .terminal = node->terminal()};
+            .backup = P::BackupTerminal(*node)};
   }
   if (is_stop_at_proven) {
-    if (const auto value = P::GetProvenNodeValue(*node, params)) {
-      return {.status = BatchSelectResult<P>::kNodeProven, .value = *value};
+    if (auto backup = P::TryBackupProven(*node, params)) {
+      return {.status = BatchSelectResult<P>::kNodeProven,
+              .backup = std::move(*backup)};
     }
   }
   if (incoming_edge_stats) {
-    if (const auto diverged_backup =
-            P::GetDivergentChildBackup(*node, *incoming_edge_stats, params)) {
+    if (auto backup = P::GetDivergentChildBackup(
+            std::as_const(*node), *incoming_edge_stats, params)) {
       return {.status = BatchSelectResult<P>::kNodeDiverged,
-              .diverged_backup = *diverged_backup};
+              .backup = std::move(*backup)};
     }
   }
   P::PickEdgesForBatch(std::as_const(*node), params, visits_to_distribute,

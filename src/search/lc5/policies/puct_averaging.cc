@@ -40,10 +40,10 @@ namespace {
 struct PuctAveraging : PuctPolicy<PuctAveraging> {
   static constexpr std::string_view kName = "puct";
 
-  static BackupValue BackupLeaf(Node<PuctAveraging>& node,
-                                const BackupValue& backup) {
-    BackupLeafNode(node, backup);
-    return {backup.value.Parent(), node.stats.bounds.Parent()};
+  static BackupValue MakeLeafParentBackup(const Node<PuctAveraging>& node,
+                                          const VisitValue& value,
+                                          bool /*is_repetition*/) {
+    return {.value = value.Parent(), .bounds = node.stats.bounds.Parent()};
   }
 
   // Folds `backup` into the node and the edge the visit took, and returns what

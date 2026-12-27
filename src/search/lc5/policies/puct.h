@@ -97,10 +97,11 @@ ThinkingInfo::WDL WdlFromValue(float q, float d);
 int CentipawnsFromQ(float q);
 
 // PUCT selection, move choice, bounds and reporting over ValueStats nodes and
-// edges. `Self` supplies kName, BackupLeaf and BackupThroughEdge: how a backup
-// updates a leaf node or a node and the edge it came through, and what the
-// parent receives. Nodes and edges keep value means and bounds, and BackupValue
-// holds a value and bounds from the side to move at the node.
+// edges. `Self` supplies kName, MakeLeafParentBackup (what the parent receives
+// after a leaf visit updates the node) and BackupThroughEdge (how a backup
+// updates a node and the edge it came through). Nodes and edges keep value
+// means and bounds, and BackupValue always holds a value and bounds in the
+// receiving parent's frame.
 template <typename Self>
 struct PuctPolicy {
   using Params = PuctParams;
@@ -127,32 +128,34 @@ struct PuctPolicy {
     return stats;
   }
 
-  // Starts backprop from a leaf; `exact` (non-repetition terminals, proven
-  // nodes) sets proven bounds. `is_repetition` marks a path-dependent
-  // repetition draw so DAG policies do not overwrite shared edge stats.
-  static BackupValue MakeLeafBackup(const VisitValue& value, bool exact,
-                                    bool is_repetition = false) {
-    return {.value = value,
-            .bounds = exact ? GameResultBounds::Exact(value.q, value.m)
-                            : GameResultBounds{},
+  // Parent-frame backup for a newly inserted leaf whose first visit was already
+  // counted by MakeNodeStats. Exact terminals set proven bounds; repetition
+  // draws mark `is_repetition` so DAG policies blend incrementally.
+  static BackupValue MakeInsertedLeafBackup(const VisitValue& value,
+                                            TerminalKind terminal) {
+    return {.value = value.Parent(),
+            .bounds = IsExact(terminal)
+                          ? GameResultBounds::Exact(value.q, value.m).Parent()
+                          : GameResultBounds{},
             .child_visits = 1,
-            .is_repetition = is_repetition};
+            .is_repetition = terminal == TerminalKind::kRepetition};
   }
-  // Sent to the parent during backprop when skipping a node update (e.g. a
-  // leaf already counted at install).
-  static BackupValue MakeSkipBackup(const BackupValue& backup) {
-    return {.value = backup.value.Parent(),
-            .bounds = backup.bounds.Parent(),
-            .child_visits = backup.child_visits,
-            .is_repetition = backup.is_repetition};
+  // Updates a materialized terminal node with one visit and returns the
+  // parent-frame backup.
+  static BackupValue BackupTerminal(Node<Self>& node) {
+    const TerminalKind terminal = node.terminal();
+    const VisitValue value = TerminalValue(terminal);
+    assert(!IsExact(terminal) ||
+           node.stats.bounds == GameResultBounds::Exact(value.q, value.m));
+    return BackupLeaf(node, value, terminal == TerminalKind::kRepetition);
   }
-  // Sent to the parent during backprop when a node is missing from the graph
-  // (evicted before backup): forwards the flipped value without bounds.
-  static BackupValue MakeStaleBackup(const BackupValue& backup) {
-    return {.value = backup.value.Parent(),
-            .bounds = GameResultBounds{},
-            .child_visits = 0,
-            .is_repetition = backup.is_repetition};
+  // If `node` is proven under StickyEndgames, updates it with one visit of its
+  // proven value and returns the parent-frame backup.
+  static std::optional<BackupValue> TryBackupProven(Node<Self>& node,
+                                                    const Params& params) {
+    const auto value = GetProvenNodeValue(node, params);
+    if (!value) return std::nullopt;
+    return BackupLeaf(node, *value, /*is_repetition=*/false);
   }
   // Substitutes a parent-frame repetition draw when stepping past an in-search
   // two-fold repetition, unless `backup` is already proven under
@@ -209,16 +212,6 @@ struct PuctPolicy {
                                      const Params& params);
 
  protected:
-  // Adds a leaf visit directly to `node` (no outgoing edge). A terminal node
-  // tightens its bounds from the leaf; a non-terminal node keeps the bounds
-  // from its edges.
-  static void BackupLeafNode(Node<Self>& node, const BackupValue& backup) {
-    node.stats.Add(backup.value);
-    if (node.edges().empty()) {
-      node.stats.bounds = node.stats.bounds.Tighten(backup.bounds);
-    }
-  }
-
   // Tightens `edge`'s bounds with `bounds` and, if they changed, recomputes
   // `node`'s bounds from its edges.
   static void TightenEdgeBounds(Node<Self>& node, TriedEdge<Self>& edge,
@@ -232,6 +225,16 @@ struct PuctPolicy {
   }
 
  private:
+  // Adds a leaf visit directly to `node` (no outgoing edge) and returns what
+  // the parent receives. Exact terminal bounds are already set by
+  // MakeNodeStats at insertion, and non-terminal nodes keep the bounds from
+  // their edges.
+  static BackupValue BackupLeaf(Node<Self>& node, const VisitValue& value,
+                                bool is_repetition) {
+    node.stats.Add(value);
+    return Self::MakeLeafParentBackup(std::as_const(node), value,
+                                      is_repetition);
+  }
   // Clamps `stats.Q()` to `[bounds.lower, bounds.upper]` when StickyEndgames is
   // enabled (for proven nodes `lower == upper`, returning the exact outcome).
   static float StickyQ(const ValueStats& stats, const Params& params) {
