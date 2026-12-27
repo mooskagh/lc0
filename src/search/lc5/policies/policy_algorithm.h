@@ -61,7 +61,6 @@ class PolicyAlgorithm final : public SearchAlgorithm {
     wave_clock_.store(0, std::memory_order_relaxed);
     wave_visits_count_.store(0, std::memory_order_relaxed);
     last_root_key_.reset();
-    remaining_playouts_.store(kUnlimitedPlayouts, std::memory_order_relaxed);
   }
 
   void GatherBatch(const VisitOrigin& root, const BatchGatherConfig& config,
@@ -77,15 +76,9 @@ class PolicyAlgorithm final : public SearchAlgorithm {
   void FillThinkingInfo(const VisitOrigin& root,
                         ThinkingInfo& info) const override;
   NodeSummary GetNodeSummary(NodeKey key) const override;
-  void SetRemainingPlayouts(
-      std::optional<uint64_t> remaining_playouts) override {
-    remaining_playouts_.store(remaining_playouts.value_or(kUnlimitedPlayouts),
-                              std::memory_order_relaxed);
-  }
 
   size_t GetGraphSize() const override { return graph_.Size(); }
   void PrepareRoot(NodeKey root) override {
-    remaining_playouts_.store(kUnlimitedPlayouts, std::memory_order_relaxed);
     graph_.EraseDrawByRuleNode(root);
     if (last_root_key_ && *last_root_key_ != root) {
       wave_clock_.fetch_add(1, std::memory_order_relaxed);
@@ -132,7 +125,6 @@ class PolicyAlgorithm final : public SearchAlgorithm {
   std::atomic<uint16_t> wave_clock_{0};
   std::atomic<uint64_t> wave_visits_count_{0};
   std::optional<NodeKey> last_root_key_;
-  std::atomic<uint64_t> remaining_playouts_{kUnlimitedPlayouts};
 };
 
 template <typename P>
@@ -239,9 +231,6 @@ void PolicyAlgorithm<P>::GatherBatch(
       std::min<uint64_t>(root_visits, config.remaining_playouts);
   int collisions_left =
       CalculateCollisionsLeft(static_cast<int64_t>(effective_nodes), config);
-  const uint64_t root_remaining_playouts =
-      std::min(config.remaining_playouts,
-               remaining_playouts_.load(std::memory_order_relaxed));
 
   // Reusable DFS workspace across gather rounds. Each frame stores the parent's
   // path depth and incoming step so `full_path` and `scratch_history` stay
@@ -563,7 +552,7 @@ void PolicyAlgorithm<P>::GatherBatch(
       const auto selection = graph_.SelectEdgesForBatch(
           node_key, params_, /*is_stop_at_proven=*/!is_root_node,
           wave_clock_.load(std::memory_order_relaxed), incoming_edge_stats,
-          is_root_node ? root_remaining_playouts : kUnlimitedPlayouts,
+          is_root_node ? config.remaining_playouts : kUnlimitedPlayouts,
           frame.visit_count, node_max_limit, picked_edges);
 
       switch (selection.status) {

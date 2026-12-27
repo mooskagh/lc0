@@ -180,7 +180,6 @@ void SearchSession::RunControllerWorkerBlocking() {
       if (ShouldStop(now, remaining_visits)) {
         RequestStop();
       } else {
-        algorithm_->SetRemainingPlayouts(remaining_visits);
         estimated_remaining_playouts_.store(
             remaining_visits.value_or(kUnlimitedPlayouts),
             std::memory_order_relaxed);

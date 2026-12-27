@@ -101,11 +101,6 @@ class SearchAlgorithm {
                                 ThinkingInfo& info) const = 0;
   virtual NodeSummary GetNodeSummary(NodeKey key) const = 0;
 
-  // Sets the estimated remaining playouts for per-edge root smart pruning.
-  // Passing nullopt disables root edge pruning (e.g. infinite/ponder search).
-  virtual void SetRemainingPlayouts(
-      std::optional<uint64_t> remaining_playouts) = 0;
-
   // Graph node lifecycle and eviction.
   virtual size_t GetGraphSize() const = 0;
   // Drops `root` if it is an unexpanded draw-by-rule stub and advances the
