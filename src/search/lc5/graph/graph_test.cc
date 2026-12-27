@@ -887,10 +887,6 @@ TEST(Lc5GraphTest, EvictUnreachableNodesErasesInPlaceAndProtectsKeep) {
 }
 
 TEST(Lc5GraphTest, ReachabilityFingerprintZeroFalseNegativesAndPrecision) {
-  auto fp_of = [](std::string_view fen) {
-    return MakeReachabilityFingerprint(Position::FromFen(fen).GetBoard());
-  };
-
   // Zero false negatives across all legal moves (normal, castling, en passant,
   // promotions/underpromotions, captures, pawnless, Black-to-move, Chess960).
   const std::vector<std::string_view> fens = {
@@ -924,9 +920,9 @@ TEST(Lc5GraphTest, ReachabilityFingerprintZeroFalseNegativesAndPrecision) {
 
   // Cross-mode soundness: pawn-having root can reach pawnless promoted child;
   // pawnless root cannot reach pawn-having node.
-  const uint64_t pawn_fp = fp_of("4k3/P7/8/8/8/8/8/4K3 w - - 0 1");
-  const uint64_t promo_q = fp_of("Q3k3/8/8/8/8/8/8/4K3 b - - 0 1");
-  const uint64_t promo_b = fp_of("B3k3/8/8/8/8/8/8/4K3 b - - 0 1");
+  const uint64_t pawn_fp = FpOf("4k3/P7/8/8/8/8/8/4K3 w - - 0 1");
+  const uint64_t promo_q = FpOf("Q3k3/8/8/8/8/8/8/4K3 b - - 0 1");
+  const uint64_t promo_b = FpOf("B3k3/8/8/8/8/8/8/4K3 b - - 0 1");
   EXPECT_TRUE(MayReach(pawn_fp, promo_q));
   EXPECT_TRUE(MayReach(pawn_fp, promo_b));
   EXPECT_FALSE(MayReach(promo_q, pawn_fp));
@@ -935,45 +931,45 @@ TEST(Lc5GraphTest, ReachabilityFingerprintZeroFalseNegativesAndPrecision) {
   // 1. Opening home-rank pawns (`1. e4` vs `1. d4`, and `1. e4...2. d4` vs
   // `c4`).
   const uint64_t e4 =
-      fp_of("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1");
+      FpOf("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1");
   const uint64_t d4 =
-      fp_of("rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq - 0 1");
+      FpOf("rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq - 0 1");
   const uint64_t e4_d4 =
-      fp_of("rnbqkbnr/pppp1ppp/8/4p3/3PP3/8/PPP2PPP/RNBQKBNR b KQkq - 0 2");
+      FpOf("rnbqkbnr/pppp1ppp/8/4p3/3PP3/8/PPP2PPP/RNBQKBNR b KQkq - 0 2");
   const uint64_t c4 =
-      fp_of("rnbqkbnr/pppppppp/8/8/2P5/8/PP1PPPPP/RNBQKBNR b KQkq - 0 1");
+      FpOf("rnbqkbnr/pppppppp/8/8/2P5/8/PP1PPPPP/RNBQKBNR b KQkq - 0 1");
   EXPECT_FALSE(MayReach(e4, d4));
   EXPECT_FALSE(MayReach(d4, e4));
   EXPECT_FALSE(MayReach(e4_d4, c4));
 
   // 2. Late-game rank-3..6 pawn push tie-breaker (`e4-e5` vs `a4-a5`).
-  const uint64_t e5_push = fp_of("4k3/8/8/4P3/P7/8/8/4K3 b - - 0 1");
-  const uint64_t a5_push = fp_of("4k3/8/8/P7/4P3/8/8/4K3 b - - 0 1");
+  const uint64_t e5_push = FpOf("4k3/8/8/4P3/P7/8/8/4K3 b - - 0 1");
+  const uint64_t a5_push = FpOf("4k3/8/8/P7/4P3/8/8/4K3 b - - 0 1");
   EXPECT_FALSE(MayReach(e5_push, a5_push));
 
   // 3. Cross-move major-vs-minor trade separation (`w_majors`).
   const uint64_t lost_q_and_pushed =
-      fp_of("4k3/8/8/8/P7/8/1PPPPPPP/RNB1KBNR b KQ - 0 1");
-  const uint64_t lost_n = fp_of("4k3/8/8/8/8/8/PPPPPPPP/R1BQKBNR b KQ - 0 1");
+      FpOf("4k3/8/8/8/P7/8/1PPPPPPP/RNB1KBNR b KQ - 0 1");
+  const uint64_t lost_n = FpOf("4k3/8/8/8/8/8/PPPPPPPP/R1BQKBNR b KQ - 0 1");
   EXPECT_FALSE(MayReach(lost_q_and_pushed, lost_n));
 
   // 4. Pawnless unary piece-type separation (light vs dark bishop, B vs N).
-  const uint64_t pl_bl = fp_of("4k3/8/8/8/8/8/8/3RKB2 w - - 0 1");
-  const uint64_t pl_bd = fp_of("4k3/8/8/8/8/8/8/2B1KR2 w - - 0 1");
-  const uint64_t pl_n = fp_of("4k3/8/8/8/8/8/8/3RKN2 w - - 0 1");
+  const uint64_t pl_bl = FpOf("4k3/8/8/8/8/8/8/3RKB2 w - - 0 1");
+  const uint64_t pl_bd = FpOf("4k3/8/8/8/8/8/8/2B1KR2 w - - 0 1");
+  const uint64_t pl_n = FpOf("4k3/8/8/8/8/8/8/3RKN2 w - - 0 1");
   EXPECT_FALSE(MayReach(pl_bl, pl_bd));
   EXPECT_FALSE(MayReach(pl_bl, pl_n));
-  EXPECT_TRUE(MayReach(pl_bl, fp_of("4k3/8/8/8/8/8/8/4KB2 w - - 0 1")));
+  EXPECT_TRUE(MayReach(pl_bl, FpOf("4k3/8/8/8/8/8/8/4KB2 w - - 0 1")));
 
   // 5. Castling rights loss.
-  const uint64_t no_castle = fp_of("4k3/8/8/8/8/8/8/R3K2R w - - 0 1");
-  const uint64_t has_castle = fp_of("4k3/8/8/8/8/8/8/R3K2R w KQ - 0 1");
+  const uint64_t no_castle = FpOf("4k3/8/8/8/8/8/8/R3K2R w - - 0 1");
+  const uint64_t has_castle = FpOf("4k3/8/8/8/8/8/8/R3K2R w KQ - 0 1");
   EXPECT_FALSE(MayReach(no_castle, has_castle));
   EXPECT_TRUE(MayReach(has_castle, no_castle));
 
   // 6. Custom FEN exceeding 8 pawns returns wildcard (conservatively
   // reachable).
-  const uint64_t custom_9p = fp_of("4k3/8/8/8/8/P7/PPPPPPPP/4K3 w - - 0 1");
+  const uint64_t custom_9p = FpOf("4k3/8/8/8/8/P7/PPPPPPPP/4K3 w - - 0 1");
   EXPECT_EQ(custom_9p, kWildcardReachabilityFp);
   EXPECT_TRUE(MayReach(e4, custom_9p));
   EXPECT_TRUE(MayReach(custom_9p, e4));

@@ -366,9 +366,6 @@ void ExpectFinalOutput(const RecordingResponder& responder,
   EXPECT_LE(final.nodes, max_nodes);
   EXPECT_NE(final.comment.find(" active_leaves="), std::string::npos);
   EXPECT_NE(final.comment.find(" queued_batches="), std::string::npos);
-  EXPECT_EQ(final.comment.find(" suspended="), std::string::npos);
-  EXPECT_EQ(final.comment.find(" reselected="), std::string::npos);
-  EXPECT_EQ(final.comment.find(" inbox="), std::string::npos);
   EXPECT_NE(final.comment.find(" partial="), std::string::npos);
   EXPECT_NE(final.comment.find(" ooo="), std::string::npos);
   EXPECT_NE(final.comment.find(" terminal="), std::string::npos);

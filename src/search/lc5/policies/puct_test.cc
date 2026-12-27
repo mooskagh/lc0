@@ -106,20 +106,31 @@ PuctParams TestParams() {
           .fpu_value = 0.0f};
 }
 
-std::unique_ptr<SearchAlgorithm> MakeConfiguredEngine(
-    std::string_view name, bool sticky_endgames = false,
-    int history_key_length = 7) {
+OptionsParser MakeOptionsParser(
+    std::initializer_list<std::pair<std::string_view, std::string_view>>
+        overrides = {}) {
   OptionsParser parser;
   Settings::Populate(&parser);
   PopulatePolicyOptions(&parser);
-  parser.SetUciOption("CPuct", "1");
-  parser.SetUciOption("CPuctBase", "100");
-  parser.SetUciOption("CPuctFactor", "0");
-  parser.SetUciOption("FpuStrategy", "absolute");
-  parser.SetUciOption("FpuValue", "0");
-  parser.SetUciOption("MovesLeft", "false");
-  parser.SetUciOption("StickyEndgames", sticky_endgames ? "true" : "false");
-  parser.SetUciOption("HistoryKeyLength", std::to_string(history_key_length));
+  for (const auto& [name, value] : overrides) {
+    parser.SetUciOption(std::string(name), std::string(value));
+  }
+  return parser;
+}
+
+std::unique_ptr<SearchAlgorithm> MakeConfiguredEngine(
+    std::string_view name, bool sticky_endgames = false,
+    int history_key_length = 7) {
+  const std::string history_len_str = std::to_string(history_key_length);
+  OptionsParser parser = MakeOptionsParser(
+      {{"CPuct", "1"},
+       {"CPuctBase", "100"},
+       {"CPuctFactor", "0"},
+       {"FpuStrategy", "absolute"},
+       {"FpuValue", "0"},
+       {"MovesLeft", "false"},
+       {"StickyEndgames", sticky_endgames ? "true" : "false"},
+       {"HistoryKeyLength", history_len_str}});
   auto engine = MakeSearchAlgorithm(name);
   engine->Configure(parser.GetOptionsDict(), kMlh);
   return engine;
@@ -683,7 +694,7 @@ TEST(Lc5PuctTest, PuctAveragesWhileDagReplacesEdgeValue) {
         BackupLeaf(*engine, batch.leaves[0], {.q = 0.8f}, metrics);
       }
     }
-    // Shift child_a independently (transposition work) to +0.2 -> -0.2 for
+    // Shift child_a independently (transposition work) to -0.05 -> +0.05 for
     // root.
     for (int i = 0; i < 5; ++i) {
       const auto batch = GatherOne(*engine, child_a, metrics);
@@ -869,7 +880,7 @@ TEST(Lc5PuctTest, PuctDagEvictedChildBlendsIncrementallyUntilCaughtUp) {
 
   // Evict child, then re-materialize it with an extreme opposite raw eval (+0.9
   // -> -0.9 for root). Both visit #1 (insert) and visit #2 (child_visits=2 <=
-  // edge_visits=11) must blend incrementally, keeping root score strongly > 0.
+  // edge_visits/2=5) must blend incrementally, keeping root score strongly > 0.
   const std::atomic<bool> is_stopping{false};
   ASSERT_EQ(engine->EvictUnreachable(root.key, child_fp, is_stopping), 1u);
   const auto b1 = GatherOne(*engine, root, metrics);
@@ -1630,17 +1641,8 @@ TEST(Lc5PuctTest, PuctDagRepetitionBackupDoesNotOverwriteSharedEdge) {
 
 TEST(Lc5PuctTest,
      GatherBatchDescendsThroughTwoFoldWithoutStoppingAndBlendsRepetition) {
-  OptionsParser parser;
-  Settings::Populate(&parser);
-  PopulatePolicyOptions(&parser);
-  parser.SetUciOption("CPuct", "1");
-  parser.SetUciOption("CPuctBase", "100");
-  parser.SetUciOption("CPuctFactor", "0");
-  parser.SetUciOption("FpuStrategy", "absolute");
-  parser.SetUciOption("FpuValue", "0");
-  parser.SetUciOption("HistoryKeyLength", "0");
-  auto engine = MakeSearchAlgorithm("puct-dag");
-  engine->Configure(parser.GetOptionsDict(), kMlh);
+  auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/false,
+                                     /*history_key_length=*/0);
 
   PositionHistory h;
   h.Reset(Position::FromFen(ChessBoard::kStartposFen));
@@ -1736,11 +1738,8 @@ TEST(Lc5PuctTest,
 }
 
 TEST(Lc5PuctTest, GetNodeSummaryIgnoresProvenLostEdgeUnderStickyEndgames) {
-  OptionsParser parser;
-  Settings::Populate(&parser);
-  PopulatePolicyOptions(&parser);
-  parser.SetUciOption("StickyEndgames", "true");
-  parser.SetUciOption("HistoryKeyLength", "0");
+  OptionsParser parser = MakeOptionsParser(
+      {{"StickyEndgames", "true"}, {"HistoryKeyLength", "0"}});
   auto engine = MakeSearchAlgorithm("puct");
   engine->Configure(parser.GetOptionsDict(), kMlh);
 
@@ -1832,12 +1831,8 @@ TEST(Lc5PuctTest, GetNodeSummaryIgnoresProvenLostEdgeUnderStickyEndgames) {
 }
 
 TEST(Lc5PuctTest, GatherBatchAccountsAllCollisionsWhenRoundExhaustsBudget) {
-  OptionsParser parser;
-  Settings::Populate(&parser);
-  PopulatePolicyOptions(&parser);
-  parser.SetUciOption("HistoryKeyLength", "0");
-  auto engine = MakeSearchAlgorithm("puct");
-  engine->Configure(parser.GetOptionsDict(), kMlh);
+  auto engine = MakeConfiguredEngine("puct", /*sticky_endgames=*/false,
+                                     /*history_key_length=*/0);
 
   PositionHistory root_history;
   root_history.Reset(Position::FromFen(ChessBoard::kStartposFen));
@@ -1877,12 +1872,8 @@ TEST(Lc5PuctTest, GatherBatchAccountsAllCollisionsWhenRoundExhaustsBudget) {
 
 TEST(Lc5PuctTest,
      GatherBatchStopsAfterQueueingUnmaterializedRootWithoutInflatingCollisions) {
-  OptionsParser parser;
-  Settings::Populate(&parser);
-  PopulatePolicyOptions(&parser);
-  parser.SetUciOption("HistoryKeyLength", "0");
-  auto engine = MakeSearchAlgorithm("puct");
-  engine->Configure(parser.GetOptionsDict(), kMlh);
+  auto engine = MakeConfiguredEngine("puct", /*sticky_endgames=*/false,
+                                     /*history_key_length=*/0);
 
   PositionHistory root_history;
   root_history.Reset(Position::FromFen(ChessBoard::kStartposFen));
