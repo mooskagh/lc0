@@ -62,6 +62,7 @@ void EvalWorkerPool::EvaluateBatch(std::unique_ptr<GatheredBatch> batch) {
   if (!IsStopping() && batch->computation) {
     const size_t used = batch->computation->UsedBatchSize();
     if (used > 0) {
+      batch->computation->ComputeBlocking();
       if (used < static_cast<size_t>(context_.settings.minibatch_size)) {
         context_.metrics.partial_batches_count.fetch_add(
             1, std::memory_order_relaxed);
@@ -70,7 +71,6 @@ void EvalWorkerPool::EvaluateBatch(std::unique_ptr<GatheredBatch> batch) {
                                                     std::memory_order_relaxed);
       context_.metrics.nn_evaluations.fetch_add(used,
                                                 std::memory_order_relaxed);
-      batch->computation->ComputeBlocking();
       batch->is_evaluated = true;
     }
   }

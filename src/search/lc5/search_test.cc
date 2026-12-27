@@ -1224,6 +1224,12 @@ TEST(Lc5SearchTest, AuthorizedEvaluationsBackUpToRootAfterStop) {
   EXPECT_EQ(stats.visits, 5u);
   EXPECT_GE(stats.best_edge_visits, 1u);
   ExpectFinalOutput(responder, 21);
+  // Final info was emitted while the batch was still inside ComputeBlocking(),
+  // so evaluation counters must not count the unfinished batch.
+  const auto& final = responder.thinking.back();
+  EXPECT_EQ(CommentMetric(final, "eps_evals"), 0u);
+  EXPECT_EQ(CommentMetric(final, "batches"), 0u);
+  EXPECT_EQ(CommentMetric(final, "partial"), 0u);
   ExpectNoLeakedReservations(*engine);
 }
 
