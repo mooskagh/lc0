@@ -276,6 +276,10 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
         .local_metrics = LocalMetrics(metrics),
     };
     absl::Cleanup finish_batch = [&] {
+      if (state.active_visits_count > 0) {
+        algorithm_.ReleasePathInFlight(
+            full_path_, static_cast<uint32_t>(state.active_visits_count));
+      }
       ReleaseRemainingFrames();
       for (const CollisionRecord& collision : collisions_) {
         algorithm_.ReleasePathInFlight(
@@ -322,9 +326,25 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
       dfs_stack_.push_back(DfsFrame{.visit_count = state.round_limit});
       while (!dfs_stack_.empty()) {
         const DfsFrame frame = dfs_stack_.back();
+        full_path_.resize(frame.parent_depth);
+        scratch_history_.Trim(root_history_length_ +
+                              static_cast<int>(frame.parent_depth));
+        if (frame.incoming_step) {
+          // Pre-reserve before popping so a bad_alloc leaves `frame` on
+          // `dfs_stack_` for ReleaseRemainingFrames().
+          full_path_.reserve(frame.parent_depth + 1);
+          scratch_history_.Reserve(root_history_length_ +
+                                   static_cast<int>(frame.parent_depth) + 1);
+        }
         dfs_stack_.pop_back();
+        if (frame.incoming_step) {
+          full_path_.push_back(*frame.incoming_step);
+          scratch_history_.Append(frame.incoming_step->move);
+        }
+        state.active_visits_count = frame.visit_count;
         StepFrame(frame, state);
         if (state.is_stopped) return state.stats;
+        assert(state.active_visits_count == 0);
       }
 
       // Match dag_classic: if any OOO visit completed, revert this round's
@@ -393,6 +413,7 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
     LocalMetrics local_metrics;
     BatchGatherStats stats{};
     int round_limit = 0;
+    int active_visits_count = 0;  // Uncommitted reservations on `full_path_`.
     size_t queued_leaves_count = 0;
     uint64_t budget_used_count = 0;
     size_t round_rejections_count = 0;
@@ -417,6 +438,8 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
 
   void RecordCollision(absl::Span<const PathStep> path, int visit_count,
                        int max_visit_count = 0) {
+    collision_paths_.reserve(collision_paths_.size() + path.size());
+    collisions_.reserve(collisions_.size() + 1);
     const size_t path_offset = collision_paths_.size();
     collision_paths_.insert(collision_paths_.end(), path.begin(), path.end());
     collisions_.push_back({.path_offset = path_offset,
@@ -447,23 +470,17 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
     RecordSelectedDepth(full_path_.size(), state);
     if (!full_path_.empty() && visit_count > 1) {
       RecordCollision(full_path_, visit_count - 1);
+      state.active_visits_count = 1;
     }
     algorithm_.BackupPathSteps(full_path_, backup, leaf_steps_count, two_fold,
                                state.local_metrics);
+    state.active_visits_count = 0;
     ++state.stats.out_of_order_completed_count;
     ++state.budget_used_count;
   }
 
   void StepFrame(const DfsFrame& frame, BatchState& state) {
-    full_path_.resize(frame.parent_depth);
-    scratch_history_.Trim(root_history_length_ +
-                          static_cast<int>(frame.parent_depth));
     const bool is_root = !frame.incoming_step.has_value();
-    if (frame.incoming_step) {
-      full_path_.push_back(*frame.incoming_step);
-      scratch_history_.Append(frame.incoming_step->move);
-    }
-
     const NodeKey node_key =
         is_root ? root_key_
                 : MakeNodeKey(scratch_history_, algorithm_.history_key_length_);
@@ -533,14 +550,22 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
                          TwoFoldContext two_fold, BatchState& state) {
     RecordSelectedDepth(full_path_.size(), state);
     if (state.leaf_sink.IsInFlight(node_key)) {
-      assert(!is_root);  // Outer loop stops once root is in flight.
+      if (is_root) {
+        // Concurrent gatherers sharing a LeafSink may race on an unmaterialized
+        // root: stop cleanly without recording a phantom collision.
+        state.is_root_queued = true;
+        state.active_visits_count = 0;
+        return;
+      }
       RecordCollision(
           full_path_, frame.visit_count,
           UpsizeLimit(frame.visit_count, frame.max_limit, state.round_limit));
+      state.active_visits_count = 0;
       return;
     }
     if (!full_path_.empty() && frame.visit_count > 1) {
       RecordCollision(full_path_, frame.visit_count - 1);
+      state.active_visits_count = 1;
     }
 
     NodeEval eval = DetectTerminal(scratch_history_.Last(), is_root);
@@ -553,31 +578,29 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
           .first_two_fold_step_index = two_fold.first_step_index,
           .two_fold_cycle_plies = two_fold.cycle_plies,
       };
-      absl::Cleanup release_on_throw = [&] {
-        algorithm_.ReleasePathInFlight(full_path_, /*visit_count=*/1);
-      };
       const LeafSubmitResult result = state.leaf_sink.SubmitLeaf(pending, eval);
-      std::move(release_on_throw).Cancel();
 
       if (result == LeafSubmitResult::kQueued) {
+        state.active_visits_count = 0;
         ++state.queued_leaves_count;
         ++state.budget_used_count;
         if (is_root) state.is_root_queued = true;
         return;
       }
       if (result == LeafSubmitResult::kStopped) {
-        algorithm_.ReleasePathInFlight(full_path_, /*visit_count=*/1);
         state.is_stopped = true;
         return;
       }
       assert(result == LeafSubmitResult::kCacheHit);
     }
 
-    if (PublishEvaluatedLeaf(
-            algorithm_, node_key, eval,
-            MakeReachabilityFingerprint(scratch_history_.Last().GetBoard()),
-            full_path_, two_fold.first_step_index, two_fold.cycle_plies,
-            state.local_metrics)) {
+    const bool is_published = PublishEvaluatedLeaf(
+        algorithm_, node_key, eval,
+        MakeReachabilityFingerprint(scratch_history_.Last().GetBoard()),
+        full_path_, two_fold.first_step_index, two_fold.cycle_plies,
+        state.local_metrics);
+    state.active_visits_count = 0;
+    if (is_published) {
       ++state.stats.out_of_order_completed_count;
       ++state.budget_used_count;
     } else {
@@ -588,6 +611,34 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
   void PushPickedChildren(NodeKey node_key, int node_max_limit,
                           TwoFoldContext two_fold, BatchState& state) {
     assert(!picked_edges_.empty());
+    size_t extra_frames_count = 0;
+    size_t extra_collisions_count = 0;
+    for (const auto& pick : picked_edges_) {
+      if (pick.kind == BatchPickKind::kCollision) {
+        ++extra_collisions_count;
+      } else {
+        ++extra_frames_count;
+        if (pick.kind == BatchPickKind::kVisitUnvisited &&
+            pick.visit_count > 1) {
+          ++extra_collisions_count;
+        }
+      }
+    }
+    // Pre-reserve before transferring ownership so an allocation failure cannot
+    // leak child edge reservations committed by SelectEdgesForBatch.
+    absl::Cleanup release_child_edges_on_throw = [&] {
+      for (const auto& pick : picked_edges_) {
+        algorithm_.graph_.ReleaseEdgeInFlight(node_key, pick.edge_index,
+                                              pick.ReservedVisitsCount());
+      }
+    };
+    dfs_stack_.reserve(dfs_stack_.size() + extra_frames_count);
+    collisions_.reserve(collisions_.size() + extra_collisions_count);
+    collision_paths_.reserve(collision_paths_.size() +
+                             extra_collisions_count * full_path_.size());
+    std::move(release_child_edges_on_throw).Cancel();
+    state.active_visits_count = 0;
+
     // Push in reverse so the highest-visit_count pick (index 0) is popped
     // first.
     for (auto it = picked_edges_.rbegin(); it != picked_edges_.rend(); ++it) {

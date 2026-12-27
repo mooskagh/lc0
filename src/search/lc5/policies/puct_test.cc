@@ -32,6 +32,7 @@
 
 #include <atomic>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -2373,6 +2374,118 @@ TEST(Lc5PuctTest,
   engine->CancelPath(sink.leaves[0].path);
   EXPECT_EQ(engine->GetGraphSize(), 3u);
   engine->Clear();
+}
+
+TEST(Lc5PuctTest, GatherBatchReleasesAllReservationsWhenLeafSinkThrows) {
+  auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/false,
+                                     /*history_key_length=*/0);
+  PositionHistory root_h;
+  root_h.Reset(Position::FromFen(ChessBoard::kStartposFen));
+  const VisitOrigin root{.key = MakeNodeKey(root_h, 0), .history = root_h};
+  const auto legal = root_h.Last().GetBoard().GenerateLegalMoves();
+  const Move move_a = legal[0];
+  const Move move_b = legal[1];
+  ASSERT_TRUE(engine->InsertNode(
+      root.key, {.moves = {move_a, move_b}, .priors = {0.6f, 0.4f}}));
+
+  auto gatherer = engine->CreateBatchGatherer(root);
+  const BatchGatherConfig config{
+      .target_batch_size = 4,
+      .max_out_of_order_count = 4,
+      .visit_budget_remaining = 4,
+      .max_collision_visits_count = 4,
+  };
+
+  // 1. Throw inside LeafSink::SubmitLeaf with sibling frames still on stack.
+  {
+    class ThrowingSubmitSink final : public LeafSink {
+     public:
+      LeafSubmitResult SubmitLeaf(const PendingLeaf&, NodeEval&) override {
+        throw std::runtime_error("submit failed");
+      }
+    };
+    ThrowingSubmitSink sink;
+    Metrics metrics;
+    EXPECT_THROW(gatherer->GatherBatch(config, sink, metrics),
+                 std::runtime_error);
+  }
+
+  // 2. Throw inside LeafSink::IsInFlight on a popped child frame (before
+  // SubmitLeaf is reached).
+  {
+    class ThrowingIsInFlightSink final : public LeafSink {
+     public:
+      explicit ThrowingIsInFlightSink(NodeKey root_key) : root_key_(root_key) {}
+      bool IsInFlight(NodeKey key) const override {
+        if (key != root_key_) throw std::runtime_error("is_in_flight failed");
+        return false;
+      }
+      LeafSubmitResult SubmitLeaf(const PendingLeaf&, NodeEval&) override {
+        return LeafSubmitResult::kQueued;
+      }
+
+     private:
+      NodeKey root_key_;
+    };
+    ThrowingIsInFlightSink sink(root.key);
+    Metrics metrics;
+    EXPECT_THROW(gatherer->GatherBatch(config, sink, metrics),
+                 std::runtime_error);
+  }
+
+  // Gatherer must remain reusable and zero reservations may have leaked:
+  // both unvisited edges are gathered cleanly with zero collisions.
+  RecordingLeafSink sink;
+  Metrics metrics;
+  gatherer->GatherBatch(
+      {.target_batch_size = 2,
+       .max_out_of_order_count = 2,
+       .visit_budget_remaining = 2,
+       .max_collision_visits_count = 2},
+      sink, metrics);
+  ASSERT_EQ(sink.leaves.size(), 2u);
+  EXPECT_EQ(metrics.collision_events.load(), 0u);
+  EXPECT_EQ(metrics.collision_visits.load(), 0u);
+  for (const auto& leaf : sink.leaves) {
+    engine->CancelPath(leaf.path);
+  }
+  engine->Clear();
+}
+
+TEST(Lc5PuctTest, GatherBatchHandlesConcurrentRootBecomingInFlightCleanly) {
+  auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/false,
+                                     /*history_key_length=*/0);
+  PositionHistory root_h;
+  root_h.Reset(Position::FromFen(ChessBoard::kStartposFen));
+  const VisitOrigin root{.key = MakeNodeKey(root_h, 0), .history = root_h};
+
+  // Simulate another concurrent gatherer queueing the unmaterialized root
+  // between the outer while-loop check (1st call -> false) and
+  // HandleMissingNode (2nd call -> true).
+  class RacingRootSink final : public LeafSink {
+   public:
+    bool IsInFlight(NodeKey) const override { return ++calls_count_ >= 2; }
+    LeafSubmitResult SubmitLeaf(const PendingLeaf&, NodeEval&) override {
+      ADD_FAILURE() << "SubmitLeaf should not be called once root is in flight";
+      return LeafSubmitResult::kStopped;
+    }
+
+   private:
+    mutable int calls_count_ = 0;
+  };
+
+  RacingRootSink sink;
+  Metrics metrics;
+  const BatchGatherStats stats =
+      engine->CreateBatchGatherer(root)->GatherBatch(
+          {.target_batch_size = 4,
+           .max_out_of_order_count = 4,
+           .visit_budget_remaining = 4,
+           .max_collision_visits_count = 4},
+          sink, metrics);
+  EXPECT_EQ(stats.out_of_order_completed_count, 0u);
+  EXPECT_EQ(metrics.collision_events.load(), 0u);
+  EXPECT_EQ(metrics.collision_visits.load(), 0u);
 }
 
 }  // namespace

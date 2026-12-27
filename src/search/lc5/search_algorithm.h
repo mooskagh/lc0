@@ -144,7 +144,9 @@ class LeafSink {
 
 // Reusable move-scoped batch gatherer created by
 // SearchAlgorithm::CreateBatchGatherer for a fixed search root. Reuses internal
-// DFS and history scratch across GatherBatch() calls.
+// DFS and history scratch across GatherBatch() calls. Must not outlive the
+// creating SearchAlgorithm and is invalidated if SearchAlgorithm::Configure()
+// changes HistoryKeyLength.
 class BatchGatherer {
  public:
   virtual ~BatchGatherer() = default;
@@ -152,8 +154,8 @@ class BatchGatherer {
   // Gathers up to `config.target_batch_size` unmaterialized non-terminal leaves
   // into `leaf_sink` using multivisit DFS with ancestor collision upsizing,
   // inline out-of-order completions, and batch-scoped collision cancellation
-  // before returning. Single-threaded, non-reentrant; must not outlive the
-  // creating SearchAlgorithm.
+  // before returning. Single-threaded, non-reentrant; if concurrent gatherers
+  // share a `LeafSink`, that `LeafSink` must be thread-safe.
   virtual BatchGatherStats GatherBatch(const BatchGatherConfig& config,
                                        LeafSink& leaf_sink,
                                        Metrics& metrics) = 0;
@@ -174,7 +176,9 @@ class SearchAlgorithm {
   virtual void Clear() = 0;
 
   // Creates a reusable gatherer bound to `root`. Distinct gatherers on the same
-  // SearchAlgorithm may run concurrently.
+  // SearchAlgorithm may run concurrently (sharing a thread-safe `LeafSink` or
+  // using separate sinks). Existing gatherers are invalidated if `Configure()`
+  // changes `HistoryKeyLength`.
   virtual std::unique_ptr<BatchGatherer> CreateBatchGatherer(
       const VisitOrigin& root) = 0;
   // Backs up `value` along `path` after InsertNode (O(1) per ply via
