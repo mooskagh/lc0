@@ -522,7 +522,12 @@ void PuctPolicy<Self>::FillThinkingInfo(const Node<Self>& node,
                                         const Params& params,
                                         ThinkingInfo& info) {
   const NodeStats& stats = node.stats;
-  if (!stats.visits) return;
+  if (!stats.visits) {
+    info.score.reset();
+    info.mate.reset();
+    info.wdl.reset();
+    return;
+  }
   const std::optional<VisitValue> proven = GetProvenNodeValue(node, params);
   const float q = StickyQ(stats, params);
   const float d = proven ? proven->d : stats.D();

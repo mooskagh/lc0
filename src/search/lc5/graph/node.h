@@ -118,10 +118,16 @@ struct Node {
   Node(const Node&) = delete;
   Node& operator=(const Node&) = delete;
   Node(Node&& other) noexcept(
-      std::is_nothrow_default_constructible_v<typename P::NodeStats> &&
-      std::is_nothrow_move_assignable_v<typename P::NodeStats>) {
-    *this = std::move(other);
-  }
+      std::is_nothrow_move_constructible_v<typename P::NodeStats>)
+      : stats(std::move(other.stats)),
+        in_flight_(std::exchange(other.in_flight_, 0)),
+        reachability_fp_(other.reachability_fp_),
+        terminal_(other.terminal_),
+        edges_count_(std::exchange(other.edges_count_, 0)),
+        tried_count_(std::exchange(other.tried_count_, 0)),
+        tried_capacity_(std::exchange(other.tried_capacity_, 0)),
+        edges_data_(std::move(other.edges_data_)),
+        tried_data_(std::move(other.tried_data_)) {}
   Node& operator=(Node&& other) noexcept(
       std::is_nothrow_move_assignable_v<typename P::NodeStats>) {
     if (this == &other) return *this;

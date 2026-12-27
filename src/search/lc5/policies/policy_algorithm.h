@@ -115,6 +115,9 @@ class PolicyAlgorithm final : public SearchAlgorithm {
 
   void FillThinkingInfo(const VisitOrigin& root,
                         ThinkingInfo& info) const override {
+    info.score.reset();
+    info.mate.reset();
+    info.wdl.reset();
     info.pv.clear();
     const auto best_move_if_expandable =
         [&](const Node<P>& node) -> std::optional<Move> {

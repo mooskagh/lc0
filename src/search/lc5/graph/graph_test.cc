@@ -36,6 +36,7 @@
 #include <string_view>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "search/lc5/policies/puct.h"
@@ -1610,6 +1611,50 @@ TEST(Lc5GraphTest, ConcurrentOperationsAndEvictionMaintainConsistency) {
   }
   graph.Clear();
   EXPECT_EQ(graph.Size(), 0u);
+}
+
+TEST(Lc5GraphTest, NodeMoveConstructsDirectlyWithoutDefaultOrMoveAssignStats) {
+  struct MoveConstructOnlyPolicy {
+    struct NodeStats {
+      explicit NodeStats(int v) : value(v) {}
+      NodeStats(const NodeStats&) = delete;
+      NodeStats& operator=(const NodeStats&) = delete;
+      NodeStats(NodeStats&& other) noexcept
+          : value(std::exchange(other.value, 0)) {}
+      NodeStats& operator=(NodeStats&&) = delete;
+      int value;
+    };
+    struct EdgeStats {
+      uint32_t visits = 0;
+    };
+    static NodeStats MakeNodeStats(const NodeEval&) { return NodeStats(42); }
+  };
+  using MoveOnlyNode = Node<MoveConstructOnlyPolicy>;
+  static_assert(
+      !std::is_default_constructible_v<MoveConstructOnlyPolicy::NodeStats>);
+  static_assert(!std::is_move_assignable_v<MoveConstructOnlyPolicy::NodeStats>);
+  static_assert(std::is_nothrow_move_constructible_v<MoveOnlyNode>);
+
+  MoveOnlyNode src(
+      {.moves = {M(kFileA, kFileA), M(kFileB, kFileB)}, .priors = {0.6f, 0.4f}},
+      /*reachability_fp=*/12345);
+  src.GrowTried(1);
+  src.tried_stats(0).visits = 7;
+  src.ReserveEdge(0, 3);
+
+  MoveOnlyNode dst(std::move(src));
+  EXPECT_EQ(dst.stats.value, 42);
+  EXPECT_EQ(dst.reachability_fp(), 12345u);
+  EXPECT_EQ(dst.terminal(), TerminalKind::kNonTerminal);
+  EXPECT_EQ(dst.in_flight(), 3u);
+  ASSERT_EQ(dst.edges().size(), 2u);
+  ASSERT_EQ(dst.tried().size(), 1u);
+  EXPECT_EQ(dst.tried()[0].stats.visits, 7u);
+  EXPECT_EQ(dst.tried()[0].in_flight(), 3u);
+
+  EXPECT_EQ(src.in_flight(), 0u);
+  EXPECT_TRUE(src.edges().empty());
+  EXPECT_TRUE(src.tried().empty());
 }
 
 }  // namespace

@@ -747,6 +747,36 @@ TEST(Lc5PuctTest, FillThinkingInfoNeedsVisits) {
   EXPECT_GT(*info.score, 0);
   EXPECT_EQ(info.wdl->w, 750);
   EXPECT_EQ(info.wdl->l, 250);
+
+  // Reusing `ThinkingInfo` on a zero-visit node clears stale eval fields while
+  // preserving caller-owned fields.
+  info.mate = 3;
+  info.nodes = 42;
+  info.depth = 7;
+  describe({}, info);
+  EXPECT_EQ(info.score, std::nullopt);
+  EXPECT_EQ(info.mate, std::nullopt);
+  EXPECT_EQ(info.wdl, std::nullopt);
+  EXPECT_EQ(info.nodes, 42);
+  EXPECT_EQ(info.depth, 7);
+
+  // Missing root in SearchAlgorithm::FillThinkingInfo also clears stale eval
+  // fields and PV while preserving caller-owned fields.
+  auto engine = MakeConfiguredEngine("puct-dag");
+  const VisitOrigin missing_root = StartOrigin();
+  info.score = 123;
+  info.mate = 2;
+  info.wdl = ThinkingInfo::WDL{.w = 600, .d = 300, .l = 100};
+  info.pv = {Move::White({kFileE, kRank2}, {kFileE, kRank4})};
+  info.nodes = 99;
+  info.depth = 5;
+  engine->FillThinkingInfo(missing_root, info);
+  EXPECT_EQ(info.score, std::nullopt);
+  EXPECT_EQ(info.mate, std::nullopt);
+  EXPECT_EQ(info.wdl, std::nullopt);
+  EXPECT_TRUE(info.pv.empty());
+  EXPECT_EQ(info.nodes, 99);
+  EXPECT_EQ(info.depth, 5);
 }
 
 TEST(Lc5PuctTest, FillThinkingInfoUsesProvenOutcomeUnderStickyEndgames) {
