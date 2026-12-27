@@ -181,16 +181,6 @@ class GameGraph {
     --node.in_flight;
   }
 
-  // Compacts a shard hash table after erasures when it becomes very sparse,
-  // clearing `next_key` because rehashing invalidates iteration order.
-  static void CompactShardIfSparse(Map& nodes,
-                                   std::optional<NodeKey>& next_key) {
-    if (nodes.size() * 8 < nodes.bucket_count() && nodes.bucket_count() > 64) {
-      nodes.rehash(0);
-      next_key = std::nullopt;
-    }
-  }
-
   static constexpr size_t kEvictWindow = 4096;
   struct EvictCursor {
     size_t shard = 0;
@@ -199,12 +189,11 @@ class GameGraph {
     std::optional<NodeKey> unreachable_next_key{};
   };
 
-  // Walks shards round-robin under evict_mutex_ until `max` victims are
-  // erased, all shards are visited, or `is_stopping` becomes true.
-  // `pick_in_shard` returns true if the shard cursor should advance to the
-  // next shard.
+  // Walks shards under evict_mutex_ until `max` victims are erased, all shards
+  // are visited, or `is_stopping` becomes true. `pick_in_shard` scans from
+  // `it` and returns the iterator where it stopped (or `nodes.end()`).
   template <typename PickFn>
-  size_t EvictFromShards(size_t max, size_t EvictCursor::*cursor_shard,
+  size_t EvictFromShards(size_t max, bool is_unreachable_sweep,
                          PickFn&& pick_in_shard,
                          const std::atomic<bool>* is_stopping = nullptr);
 
@@ -359,13 +348,13 @@ typename P::BackupValue GameGraph<P>::BackupThroughEdgeByIndex(
 
 template <typename P>
 template <typename PickFn>
-size_t GameGraph<P>::EvictFromShards(size_t max,
-                                     size_t EvictCursor::*cursor_shard,
+size_t GameGraph<P>::EvictFromShards(size_t max, bool is_unreachable_sweep,
                                      PickFn&& pick_in_shard,
                                      const std::atomic<bool>* is_stopping) {
   size_t erased_count = 0;
   absl::MutexLock evict_lock(evict_mutex_);
-  size_t& shard_cursor = evict_cursor_.*cursor_shard;
+  size_t& shard_cursor = is_unreachable_sweep ? evict_cursor_.unreachable_shard
+                                              : evict_cursor_.shard;
   for (size_t scanned = 0; scanned < kShardCount && erased_count < max;
        ++scanned) {
     if (is_stopping && is_stopping->load(std::memory_order_relaxed)) break;
@@ -375,18 +364,31 @@ size_t GameGraph<P>::EvictFromShards(size_t max,
     {
       absl::MutexLock lock(shard.mutex);
       if (!shard.nodes.empty()) {
+        std::optional<NodeKey>& next_key =
+            is_unreachable_sweep ? evict_cursor_.unreachable_next_key
+                                 : evict_cursor_.next_keys[shard_index];
+        auto it = next_key ? shard.nodes.find(*next_key) : shard.nodes.end();
+        if (it == shard.nodes.end()) it = shard.nodes.begin();
+
         size_t shard_erased_count = 0;
-        const auto evict_node = [&](typename Map::iterator it) {
-          shard.nodes.erase(it);
+        const auto evict_node = [&](typename Map::iterator victim) {
+          shard.nodes.erase(victim);
           ++shard_erased_count;
         };
-        is_shard_finished =
-            pick_in_shard(shard.nodes, evict_cursor_, shard_index,
-                          max - erased_count, evict_node);
+        it = pick_in_shard(shard.nodes, it, max - erased_count, evict_node);
+        const bool is_at_end = (it == shard.nodes.end());
+        next_key =
+            is_at_end ? std::nullopt : std::optional<NodeKey>(it->first);
+        if (shard.nodes.size() * 8 < shard.nodes.bucket_count() &&
+            shard.nodes.bucket_count() > 64) {
+          shard.nodes.rehash(0);
+          next_key = std::nullopt;
+        }
         if (shard_erased_count > 0) {
           size_.fetch_sub(shard_erased_count, std::memory_order_relaxed);
           erased_count += shard_erased_count;
         }
+        is_shard_finished = !is_unreachable_sweep || is_at_end;
       }
     }
     if (is_shard_finished) {
@@ -417,15 +419,11 @@ size_t GameGraph<P>::EvictNodes(size_t max, double fraction,
   candidates.reserve(kEvictWindow);
 
   return EvictFromShards(
-      max, &EvictCursor::shard,
-      [&](Map& nodes, EvictCursor& cursor, size_t shard_index,
-          size_t remaining, auto& evict_node) {
-        std::optional<NodeKey>& next_key = cursor.next_keys[shard_index];
-        auto it = next_key ? nodes.find(*next_key) : nodes.end();
-        if (it == nodes.end()) it = nodes.begin();
-
+      max, /*is_unreachable_sweep=*/false,
+      [&](Map& nodes, auto it, size_t remaining, auto& evict_node) {
         candidates.clear();
-        const size_t window_limit = std::min(kEvictWindow, nodes.size());
+        const size_t initial_size = nodes.size();
+        const size_t window_limit = std::min(kEvictWindow, initial_size);
         size_t window = 0;
         size_t unreachable_erased_count = 0;
         // Wrap around `nodes.begin()` so resuming near `nodes.end()` still
@@ -462,8 +460,6 @@ size_t GameGraph<P>::EvictNodes(size_t max, double fraction,
               .it = cur,
           });
         }
-        next_key = it == nodes.end() ? std::nullopt
-                                     : std::optional<NodeKey>(it->first);
         const size_t wanted = std::max<size_t>(
             1,
             static_cast<size_t>(fraction * static_cast<double>(window) + 0.5));
@@ -480,8 +476,7 @@ size_t GameGraph<P>::EvictNodes(size_t max, double fraction,
           }
           for (size_t i = 0; i < take; ++i) evict_node(candidates[i].it);
         }
-        CompactShardIfSparse(nodes, next_key);
-        return true;
+        return window == initial_size ? nodes.end() : it;
       });
 }
 
@@ -491,13 +486,8 @@ size_t GameGraph<P>::EvictUnreachableNodes(
     const std::atomic<bool>& is_stopping) {
   if (root_fp == kWildcardReachabilityFp) return 0;
   return EvictFromShards(
-      max, &EvictCursor::unreachable_shard,
-      [&](Map& nodes, EvictCursor& cursor, size_t /*shard_index*/,
-          size_t remaining, auto& evict_node) {
-        std::optional<NodeKey>& next_key = cursor.unreachable_next_key;
-        auto it = next_key ? nodes.find(*next_key) : nodes.end();
-        if (it == nodes.end()) it = nodes.begin();
-
+      max, /*is_unreachable_sweep=*/true,
+      [&](Map& nodes, auto it, size_t remaining, auto& evict_node) {
         size_t scanned_count = 0;
         while (it != nodes.end() && remaining > 0) {
           if ((++scanned_count & 0xff) == 0 &&
@@ -512,11 +502,7 @@ size_t GameGraph<P>::EvictUnreachableNodes(
           evict_node(cur);
           --remaining;
         }
-        const bool is_shard_finished = (it == nodes.end());
-        next_key = is_shard_finished ? std::nullopt
-                                     : std::optional<NodeKey>(it->first);
-        CompactShardIfSparse(nodes, next_key);
-        return is_shard_finished;
+        return it;
       },
       &is_stopping);
 }
