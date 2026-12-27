@@ -1571,6 +1571,90 @@ TEST(Lc5PuctTest,
   EXPECT_EQ(engine->Evict(10, root.key, kWildcardReachabilityFp, nullptr), 4u);
 }
 
+TEST(Lc5PuctTest, GetNodeSummaryIgnoresProvenLostEdgeUnderStickyEndgames) {
+  OptionsParser parser;
+  Settings::Populate(&parser);
+  PopulatePolicyOptions(&parser);
+  parser.SetUciOption("StickyEndgames", "true");
+  parser.SetUciOption("HistoryKeyLength", "0");
+  auto engine = MakeSearchAlgorithm("puct");
+  engine->Configure(parser.GetOptionsDict(), kMlh);
+
+  PositionHistory root_history;
+  root_history.Reset(Position::FromFen(ChessBoard::kStartposFen));
+  const VisitOrigin root{.key = MakeNodeKey(root_history, 0),
+                         .history = root_history};
+  const Move m0 = Move::White({kFileE, kRank2}, {kFileE, kRank4});
+  const Move m1 = Move::White({kFileD, kRank2}, {kFileD, kRank4});
+  const Move m2 = Move::White({kFileC, kRank2}, {kFileC, kRank4});
+  const Move reply = Move::White({kFileE, kRank2}, {kFileE, kRank4});
+
+  ASSERT_TRUE(engine->InsertNode(root.key,
+                                 {.leaf = {.q = 0.0f, .d = 0.5f, .m = 20.0f},
+                                  .moves = {m0, m1, m2},
+                                  .priors = {0.9f, 0.06f, 0.04f}}));
+
+  // Child under m0 has one reply; give m0 4 high-Q visits and then prove reply
+  // checkmates root (proving m0 lost for root with 5 total visits).
+  PositionHistory h0 = root_history;
+  h0.Append(m0);
+  ASSERT_TRUE(engine->InsertNode(MakeNodeKey(h0, 0),
+                                 {.leaf = {.q = 0.0f, .d = 0.5f, .m = 19.0f},
+                                  .moves = {reply},
+                                  .priors = {1.0f}}));
+  PositionHistory h0r = h0;
+  h0r.Append(reply);
+  const NodeKey k0r = MakeNodeKey(h0r, 0);
+
+  Metrics metrics;
+  for (int visit = 0; visit < 5; ++visit) {
+    const auto batch = GatherOne(*engine, root, metrics);
+    ASSERT_EQ(batch.leaves.size(), 1u);
+    ASSERT_EQ(batch.leaves[0].path.front().move, m0);
+    const bool is_prove = (visit == 4);
+    if (is_prove) {
+      NodeEval mate_eval;
+      mate_eval.terminal = TerminalKind::kCheckmate;
+      mate_eval.leaf = TerminalValue(TerminalKind::kCheckmate);
+      ASSERT_TRUE(engine->InsertNode(k0r, mate_eval));
+      BackupLeaf(*engine, batch.leaves[0], mate_eval.leaf, metrics,
+                 TerminalKind::kCheckmate);
+    } else {
+      BackupLeaf(*engine, batch.leaves[0], {.q = 0.9f, .d = 0.0f, .m = 18.0f},
+                 metrics);
+    }
+  }
+
+  // Now m0 is proven lost; give m1 two unproven visits and m2 one unproven
+  // visit.
+  PositionHistory h1 = root_history;
+  h1.Append(m1);
+  ASSERT_TRUE(engine->InsertNode(MakeNodeKey(h1, 0),
+                                 {.leaf = {.q = 0.0f, .d = 0.4f, .m = 20.0f},
+                                  .moves = {reply},
+                                  .priors = {1.0f}}));
+  for (int visit = 0; visit < 3; ++visit) {
+    const auto batch = GatherOne(*engine, root, metrics);
+    ASSERT_EQ(batch.leaves.size(), 1u);
+    BackupLeaf(*engine, batch.leaves[0], {.q = 0.0f, .d = 0.4f, .m = 20.0f},
+               metrics);
+  }
+
+  const NodeSummary sticky_summary = engine->GetNodeSummary(root.key);
+  EXPECT_FALSE(sticky_summary.decided);
+  EXPECT_EQ(sticky_summary.best_move, m1);
+  EXPECT_EQ(sticky_summary.best_edge_visits, 2u);
+  EXPECT_EQ(sticky_summary.second_edge_visits, 1u);
+
+  // With StickyEndgames disabled, m0's 5 visits dominate raw top-2 counts.
+  parser.SetUciOption("StickyEndgames", "false");
+  engine->Configure(parser.GetOptionsDict(), kMlh);
+  const NodeSummary non_sticky_summary = engine->GetNodeSummary(root.key);
+  EXPECT_EQ(non_sticky_summary.best_move, m0);
+  EXPECT_EQ(non_sticky_summary.best_edge_visits, 5u);
+  EXPECT_EQ(non_sticky_summary.second_edge_visits, 2u);
+}
+
 }  // namespace
 }  // namespace lczero::lc5
 

@@ -748,22 +748,35 @@ template <typename P>
 NodeSummary PolicyAlgorithm<P>::GetNodeSummary(NodeKey key) const {
   const auto node = graph_.SnapshotNode(key);
   if (!node) return {};
+  const auto edges = node->edges();
+  const auto tried = node->tried();
   NodeSummary summary{
       .materialized = true,
       .visits = node->stats.visits,
-      .edges = node->edges().size(),
-      .best_move =
-          node->edges().empty() ? Move{} : P::GetBestMove(*node, params_),
+      .edges = edges.size(),
       .decided = P::IsNodeDecided(*node, params_),
   };
-  for (const auto& tried : node->tried()) {
-    const uint64_t visits = tried.stats.visits;
-    if (visits > summary.best_edge_visits) {
-      summary.second_edge_visits =
-          std::exchange(summary.best_edge_visits, visits);
-    } else {
-      summary.second_edge_visits = std::max(summary.second_edge_visits, visits);
+  if (edges.empty()) return summary;
+
+  const size_t best_index = P::GetBestMoveIndex(*node, params_);
+  summary.best_move = edges[best_index].move;
+  summary.best_edge_visits =
+      best_index < tried.size() ? tried[best_index].stats.visits : 0;
+
+  // Under StickyEndgames, proven-lost edges cannot overtake a non-lost best
+  // move by gaining visits, so exclude them from smart-pruning contention.
+  const auto is_proven_loss = [&](size_t index) {
+    return params_.sticky_endgames && index < tried.size() &&
+           tried[index].stats.bounds.Proven() &&
+           tried[index].stats.bounds.lower < 0;
+  };
+  const bool exclude_proven_losses = !is_proven_loss(best_index);
+  for (size_t i = 0; i < tried.size(); ++i) {
+    if (i == best_index || (exclude_proven_losses && is_proven_loss(i))) {
+      continue;
     }
+    summary.second_edge_visits =
+        std::max<uint64_t>(summary.second_edge_visits, tried[i].stats.visits);
   }
   return summary;
 }

@@ -240,6 +240,7 @@ bool SearchSession::ShouldStop(steady_clock::time_point now,
     return true;
   }
   return remaining_visits &&
+         root.best_edge_visits > root.second_edge_visits &&
          root.best_edge_visits - root.second_edge_visits > *remaining_visits;
 }
 
