@@ -773,15 +773,23 @@ TEST(Lc5SearchTest, TwoFoldDrawBacksUpToRoot) {
     cur.key = MakeNodeKey(cur.history, 7);
   }
   Metrics metrics;
-  Visit visit{.id = {},
-              .tip_node_history = origins.front().history,
-              .tip_node_key = origins.front().key,
-              .path = {}};
-  ASSERT_EQ(engine->RunVisit(visit, metrics, false),
-            SearchAlgorithm::RunResult::kNeedsMaterialization);
-  ASSERT_EQ(visit.path.size(), kNodes);
-  EXPECT_EQ(visit.tip_node_key, cur.key);
-  engine->BackupVisit(visit, draw, metrics, TerminalKind::kNonTerminal);
+  PositionHistory scratch = origins.front().history;
+  absl::flat_hash_set<NodeKey> in_flight_keys;
+  GatheredBatch batch;
+  const BatchGatherConfig config{
+      .target_batch_size = 1,
+      .max_out_of_order_count = 1,
+      .visit_budget_remaining = 1,
+      .remaining_playouts = 100,
+  };
+  engine->GatherBatch(origins.front(), config, /*backend=*/nullptr, scratch,
+                      in_flight_keys, batch, metrics);
+  ASSERT_EQ(batch.leaves.size(), 1u);
+  const auto& leaf = batch.leaves[0];
+  ASSERT_EQ(leaf.path.size(), kNodes);
+  EXPECT_EQ(leaf.key, cur.key);
+  engine->BackupPath(leaf.path, draw, metrics, TerminalKind::kNonTerminal,
+                     leaf.first_two_fold_step_index, leaf.two_fold_cycle_plies);
 
   for (size_t i = 0; i < kNodes; ++i) {
     SCOPED_TRACE(i);
@@ -1256,7 +1264,7 @@ TEST(Lc5SearchTest, StopDuringAddInputKeepsOnlyImmediateResults) {
   ASSERT_TRUE(info.score.has_value());
   EXPECT_EQ(*info.score, CentipawnsFromQ(backend.q));
   for (size_t i = 1; i < origins.size(); ++i) {
-    EXPECT_FALSE(engine->ContainsNode(origins[i].key));
+    EXPECT_FALSE(engine->GetNodeSummary(origins[i].key).materialized);
   }
   ExpectNoLeakedReservations(*engine);
 }
@@ -1285,7 +1293,7 @@ TEST(Lc5SearchTest, SingleBatchPacksFullOddTargetWithoutRemainder) {
   EXPECT_EQ(backend.inputs.load(), 17u);
   EXPECT_EQ(backend.computes.load(), 1u);
   EXPECT_EQ(engine->GetGraphSize(), 18u);
-  EXPECT_FALSE(engine->ContainsNode(origins[17].key));
+  EXPECT_FALSE(engine->GetNodeSummary(origins[17].key).materialized);
   ExpectNoLeakedReservations(*engine);
 }
 
@@ -1536,8 +1544,8 @@ TEST(Lc5SearchTest, MultiMoveUnreachableEvictionAndIdleTrim) {
         MakeReachabilityFingerprint(pos1.history.Last().GetBoard());
     // Idle sweep or explicit EvictUnreachable drops pos0 and its dead siblings.
     engine->EvictUnreachable(100, pos1.key, fp1, nullptr, is_stopping);
-    EXPECT_FALSE(engine->ContainsNode(pos0.key));
-    EXPECT_TRUE(engine->ContainsNode(pos1.key));
+    EXPECT_FALSE(engine->GetNodeSummary(pos0.key).materialized);
+    EXPECT_TRUE(engine->GetNodeSummary(pos1.key).materialized);
     ExpectNoLeakedReservations(*engine);
   }
 
@@ -1568,7 +1576,7 @@ TEST(Lc5SearchTest, MultiMoveUnreachableEvictionAndIdleTrim) {
       }
     }
     EXPECT_LE(engine->GetGraphSize(), 80u);
-    EXPECT_TRUE(engine->ContainsNode(root.key));
+    EXPECT_TRUE(engine->GetNodeSummary(root.key).materialized);
     ExpectNoLeakedReservations(*engine);
   }
 
@@ -1604,13 +1612,13 @@ TEST(Lc5SearchTest, MultiMoveUnreachableEvictionAndIdleTrim) {
       worker.StartIdleEviction();
       const auto deadline =
           std::chrono::steady_clock::now() + std::chrono::seconds(5);
-      while (engine->ContainsNode(pos0.key) &&
+      while (engine->GetNodeSummary(pos0.key).materialized &&
              std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
       }
     }
-    EXPECT_FALSE(engine->ContainsNode(pos0.key));
-    EXPECT_TRUE(engine->ContainsNode(pos1.key));
+    EXPECT_FALSE(engine->GetNodeSummary(pos0.key).materialized);
+    EXPECT_TRUE(engine->GetNodeSummary(pos1.key).materialized);
     EXPECT_LE(engine->GetGraphSize(), 25u);
     ExpectNoLeakedReservations(*engine);
   }

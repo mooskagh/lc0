@@ -60,7 +60,6 @@ struct PuctAveraging : PuctPolicy<PuctAveraging> {
 static_assert(sizeof(TriedEdge<PuctAveraging>) <= 24);
 static_assert(sizeof(Node<PuctAveraging>) == 56);
 static_assert(sizeof(std::pair<const NodeKey, Node<PuctAveraging>>) == 64);
-static_assert(HasPickEdgesForBatch<PuctAveraging>);
 
 }  // namespace
 

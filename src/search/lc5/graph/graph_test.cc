@@ -65,9 +65,22 @@ struct TestPolicy : PuctPolicy<TestPolicy> {
 };
 
 using Graph = GameGraph<TestPolicy>;
-using SelectResult = Graph::SelectResult;
+using BatchSelectResult = lc5::BatchSelectResult<TestPolicy>;
+using BatchEdgePick = lc5::BatchEdgePick<TestPolicy>;
 static_assert(sizeof(Node<TestPolicy>) == 56);
 static_assert(sizeof(std::pair<const NodeKey, Node<TestPolicy>>) == 64);
+
+BatchSelectResult SelectForBatch(Graph& graph, NodeKey key,
+                                 const TestPolicy::Params& params,
+                                 bool is_stop_at_proven,
+                                 std::vector<BatchEdgePick>& picks,
+                                 uint16_t wave_clock = 0, int visits = 1) {
+  int max_limit = std::numeric_limits<int>::max();
+  return graph.SelectEdgesForBatch(key, params, is_stop_at_proven, wave_clock,
+                                   /*incoming_edge_stats=*/std::nullopt,
+                                   std::numeric_limits<uint64_t>::max(), visits,
+                                   max_limit, picks);
+}
 
 // The statistics of edge `i`; an untried edge has none, so it reads as empty.
 const TriedEdge<TestPolicy>& TriedAt(const Node<TestPolicy>& node, size_t i) {
@@ -146,14 +159,20 @@ TEST(Lc5GraphTest, DuplicatePublicationDoesNotDisturbExistingNode) {
   const NodeEval eval{.moves = {move}, .priors = {1.0f}};
   const NodeEval replacement{.moves = {M(kFileB, kFileB)}, .priors = {0.5f}};
 
-  EXPECT_FALSE(graph.ContainsNode(key));
+  EXPECT_FALSE(graph.SnapshotNode(key).has_value());
+  EXPECT_EQ(graph.GetNodeVisits(key), 0u);
   EXPECT_TRUE(graph.InsertNode(key, eval));
-  EXPECT_TRUE(graph.ContainsNode(key));
-  ASSERT_EQ(graph.SelectAndReserveEdge(key, TestParams(), false).status,
-            SelectResult::kEdgeSelected);
-  graph.BackupThroughEdge(key, move, {0.25f, 0.5f, 3.0f});
-  ASSERT_EQ(graph.SelectAndReserveEdge(key, TestParams(), false).status,
-            SelectResult::kEdgeSelected);
+  EXPECT_TRUE(graph.SnapshotNode(key).has_value());
+  EXPECT_EQ(graph.GetNodeVisits(key), 1u);
+  std::vector<BatchEdgePick> picks;
+  ASSERT_EQ(SelectForBatch(graph, key, TestParams(), false, picks).status,
+            BatchSelectResult::kEdgesPicked);
+  ASSERT_EQ(picks.size(), 1u);
+  graph.BackupThroughEdgeByIndex(key, picks[0].edge_index, {0.25f, 0.5f, 3.0f});
+  EXPECT_EQ(graph.GetNodeVisits(key), 2u);
+  ASSERT_EQ(SelectForBatch(graph, key, TestParams(), false, picks).status,
+            BatchSelectResult::kEdgesPicked);
+  ASSERT_EQ(picks.size(), 1u);
   // Duplicate publications are rejected and must not disturb statistics or
   // live reservations.
   EXPECT_FALSE(graph.InsertNode(key, replacement));
@@ -166,12 +185,12 @@ TEST(Lc5GraphTest, DuplicatePublicationDoesNotDisturbExistingNode) {
   EXPECT_EQ(TriedAt(*node, 0).in_flight, 1u);
   EXPECT_FLOAT_EQ(TriedAt(*node, 0).stats.Q(), 0.25f);
   EXPECT_EQ(node->stats.visits, 2u);
-  graph.ReleaseEdge(key, move);
+  graph.ReleaseEdgeInFlight(key, picks[0].edge_index, 1);
 
   ASSERT_EQ(graph.EvictNodes(1, 1.0, /*current_wave=*/0,
                              kWildcardReachabilityFp, /*keep=*/NodeKey{999}),
             1u);
-  EXPECT_FALSE(graph.ContainsNode(key));
+  EXPECT_FALSE(graph.SnapshotNode(key).has_value());
   EXPECT_TRUE(graph.InsertNode(key, replacement));
 
   EXPECT_TRUE(graph.InsertNode(NodeKey{456}, eval));
@@ -181,14 +200,17 @@ TEST(Lc5GraphTest, DuplicatePublicationDoesNotDisturbExistingNode) {
 TEST(Lc5GraphTest, SelectionReservesMaterializedEdge) {
   Graph graph;
   const NodeKey key{123};
-  EXPECT_EQ(graph.SelectAndReserveEdge(key, TestParams(), false).status,
-            SelectResult::kNodeMissing);
+  std::vector<BatchEdgePick> picks;
+  EXPECT_EQ(SelectForBatch(graph, key, TestParams(), false, picks).status,
+            BatchSelectResult::kNodeMissing);
 
   const NodeEval eval{.moves = {M(kFileA, kFileA)}, .priors = {1.0f}};
   graph.InsertNode(key, eval);
-  const auto selected = graph.SelectAndReserveEdge(key, TestParams(), false);
-  EXPECT_EQ(selected.status, SelectResult::kEdgeSelected);
-  EXPECT_EQ(selected.move, M(kFileA, kFileA));
+  const auto selected = SelectForBatch(graph, key, TestParams(), false, picks);
+  EXPECT_EQ(selected.status, BatchSelectResult::kEdgesPicked);
+  ASSERT_EQ(picks.size(), 1u);
+  EXPECT_EQ(picks[0].move, M(kFileA, kFileA));
+  EXPECT_EQ(picks[0].edge_index, 0u);
   const auto full = graph.SnapshotNode(key);
   ASSERT_TRUE(full);
   ASSERT_EQ(full->edges().size(), 1u);
@@ -205,8 +227,9 @@ TEST(Lc5GraphTest, SelectionReportsMaterializedTerminalKind) {
   const auto node = graph.SnapshotNode(key);
   ASSERT_TRUE(node);
   EXPECT_EQ(node->terminal, TerminalKind::kCheckmate);
-  const auto terminal = graph.SelectAndReserveEdge(key, TestParams(), false);
-  EXPECT_EQ(terminal.status, SelectResult::kNodeTerminal);
+  std::vector<BatchEdgePick> picks;
+  const auto terminal = SelectForBatch(graph, key, TestParams(), false, picks);
+  EXPECT_EQ(terminal.status, BatchSelectResult::kNodeTerminal);
   EXPECT_EQ(terminal.terminal, TerminalKind::kCheckmate);
 }
 
@@ -221,14 +244,19 @@ TEST(Lc5GraphTest, ProvenBoundsGoUpAndStopSelectionWhenAsked) {
                            .moves = {},
                            .priors = {}});
   // The install proves the checkmate; the leaf's own backup keeps it.
-  ASSERT_EQ(graph.SelectAndReserveEdge(parent, TestParams(), false).move, move);
+  std::vector<BatchEdgePick> picks;
+  ASSERT_EQ(SelectForBatch(graph, parent, TestParams(), false, picks).status,
+            BatchSelectResult::kEdgesPicked);
+  ASSERT_EQ(picks.size(), 1u);
+  ASSERT_EQ(picks[0].move, move);
   const auto from_child = graph.BackupLeaf(
       child, TestPolicy::MakeLeafBackup(TerminalValue(TerminalKind::kCheckmate),
                                         true));
   ASSERT_TRUE(from_child);
   EXPECT_EQ(from_child->bounds,
             (GameResultBounds{.lower = 1, .upper = 1, .plies = 1}));
-  const auto up = graph.BackupThroughEdge(parent, move, *from_child);
+  const auto up =
+      graph.BackupThroughEdgeByIndex(parent, picks[0].edge_index, *from_child);
   EXPECT_EQ(up.bounds,
             (GameResultBounds{.lower = -1, .upper = -1, .plies = 2}));
   EXPECT_EQ(graph.SnapshotNode(parent)->stats.bounds,
@@ -238,17 +266,17 @@ TEST(Lc5GraphTest, ProvenBoundsGoUpAndStopSelectionWhenAsked) {
   auto params = TestParams();
   const auto select = [&](bool stop_at_proven) {
     const auto selected =
-        graph.SelectAndReserveEdge(parent, params, stop_at_proven);
-    if (selected.status == SelectResult::kEdgeSelected) {
-      graph.ReleaseEdge(parent, move);
+        SelectForBatch(graph, parent, params, stop_at_proven, picks);
+    if (selected.status == BatchSelectResult::kEdgesPicked) {
+      graph.ReleaseEdgeInFlight(parent, picks[0].edge_index, 1);
     }
     return selected;
   };
-  EXPECT_EQ(select(true).status, SelectResult::kEdgeSelected);
+  EXPECT_EQ(select(true).status, BatchSelectResult::kEdgesPicked);
   params.sticky_endgames = true;
-  EXPECT_EQ(select(false).status, SelectResult::kEdgeSelected);
+  EXPECT_EQ(select(false).status, BatchSelectResult::kEdgesPicked);
   const auto proven = select(true);
-  EXPECT_EQ(proven.status, SelectResult::kNodeProven);
+  EXPECT_EQ(proven.status, BatchSelectResult::kNodeProven);
   EXPECT_EQ(proven.value.q, 1.0f);
   EXPECT_EQ(proven.value.m, 1.0f);
   EXPECT_EQ(graph.SnapshotNode(parent)->tried()[0].in_flight, 0u);
@@ -340,9 +368,12 @@ TEST(Lc5GraphTest, BackupCommitsNodeAndOptionalEdgeSums) {
   EXPECT_FLOAT_EQ(node->stats.D(), 0.25f);
   EXPECT_FLOAT_EQ(node->stats.M(), 1.5f);
   EXPECT_EQ(TriedAt(*node, 0).stats.visits, 0u);
-  ASSERT_EQ(graph.SelectAndReserveEdge(key, TestParams(), false).status,
-            SelectResult::kEdgeSelected);
-  auto edge_result = graph.BackupThroughEdge(key, move, {-0.5f, 0.25f, 4.0f});
+  std::vector<BatchEdgePick> picks;
+  ASSERT_EQ(SelectForBatch(graph, key, TestParams(), false, picks).status,
+            BatchSelectResult::kEdgesPicked);
+  ASSERT_EQ(picks.size(), 1u);
+  auto edge_result = graph.BackupThroughEdgeByIndex(key, picks[0].edge_index,
+                                                    {-0.5f, 0.25f, 4.0f});
   EXPECT_FLOAT_EQ(edge_result.value.q, 0.5f);
   EXPECT_FLOAT_EQ(edge_result.value.d, 0.25f);
   EXPECT_FLOAT_EQ(edge_result.value.m, 5.0f);
@@ -375,12 +406,18 @@ TEST(Lc5GraphTest, ReservationsAreExactAndCancellationDoesNotCommit) {
   NodeEval eval{.moves = {first, second}, .priors = {0.5f, 0.5f}};
   graph.InsertNode(key, eval);
   auto params = TestParams();
-  auto selection1 = graph.SelectAndReserveEdge(key, params, false);
-  auto selection2 = graph.SelectAndReserveEdge(key, params, false);
-  EXPECT_EQ(selection1.move, first);
-  EXPECT_EQ(selection2.move, second);
-  graph.ReleaseEdge(key, first);
-  graph.BackupThroughEdge(key, second, {{0.4f, 0.2f, 2.0f}});
+  std::vector<BatchEdgePick> picks1, picks2;
+  ASSERT_EQ(SelectForBatch(graph, key, params, false, picks1).status,
+            BatchSelectResult::kEdgesPicked);
+  ASSERT_EQ(SelectForBatch(graph, key, params, false, picks2).status,
+            BatchSelectResult::kEdgesPicked);
+  ASSERT_EQ(picks1.size(), 1u);
+  ASSERT_EQ(picks2.size(), 1u);
+  EXPECT_EQ(picks1[0].move, first);
+  EXPECT_EQ(picks2[0].move, second);
+  graph.ReleaseEdgeInFlight(key, picks1[0].edge_index, 1);
+  graph.BackupThroughEdgeByIndex(key, picks2[0].edge_index,
+                                 {{0.4f, 0.2f, 2.0f}});
   auto node = graph.SnapshotNode(key);
   ASSERT_TRUE(node);
   EXPECT_EQ(TriedAt(*node, 0).stats.visits, 0u);
@@ -404,16 +441,22 @@ TEST(Lc5GraphTest, TriedPrefixGrowsInPriorOrder) {
   // Untried edges score above every tried one, so each is tried in turn.
   auto params = TestParams();
   params.fpu_value = 1.0f;
+  std::vector<BatchEdgePick> picks;
   for (uint32_t i = 0; i < 4; ++i) {
     EXPECT_EQ(graph.SnapshotNode(key)->tried().size(), i);
-    const auto selection = graph.SelectAndReserveEdge(key, params, false);
-    EXPECT_EQ(selection.move, eval.moves[i]);
+    ASSERT_EQ(SelectForBatch(graph, key, params, false, picks).status,
+              BatchSelectResult::kEdgesPicked);
+    ASSERT_EQ(picks.size(), 1u);
+    EXPECT_EQ(picks[0].move, eval.moves[i]);
     EXPECT_EQ(graph.SnapshotNode(key)->tried().size(), i + 1);
-    graph.BackupThroughEdge(key, selection.move, {});
+    graph.BackupThroughEdgeByIndex(key, picks[0].edge_index, {});
     graph.BackupLeaf(key, {});
     EXPECT_EQ(graph.SnapshotNode(key)->tried().size(), i + 1);
   }
-  EXPECT_EQ(graph.SelectAndReserveEdge(key, params, false).move, eval.moves[0]);
+  ASSERT_EQ(SelectForBatch(graph, key, params, false, picks).status,
+            BatchSelectResult::kEdgesPicked);
+  ASSERT_EQ(picks.size(), 1u);
+  EXPECT_EQ(picks[0].move, eval.moves[0]);
   EXPECT_EQ(graph.SnapshotNode(key)->tried().size(), 4u);
 }
 
@@ -424,11 +467,22 @@ TEST(Lc5GraphTest, CancelledTriedEdgeIsStillSelectable) {
   graph.InsertNode(key, eval);
   auto params = TestParams();
   params.fpu_value = 1.0f;
-  EXPECT_EQ(graph.SelectAndReserveEdge(key, params, false).move, eval.moves[0]);
-  EXPECT_EQ(graph.SelectAndReserveEdge(key, params, false).move, eval.moves[1]);
-  graph.ReleaseEdge(key, eval.moves[0]);
+  std::vector<BatchEdgePick> picks;
+  ASSERT_EQ(SelectForBatch(graph, key, params, false, picks).status,
+            BatchSelectResult::kEdgesPicked);
+  ASSERT_EQ(picks.size(), 1u);
+  EXPECT_EQ(picks[0].move, eval.moves[0]);
+  const uint16_t first_edge_index = picks[0].edge_index;
+  ASSERT_EQ(SelectForBatch(graph, key, params, false, picks).status,
+            BatchSelectResult::kEdgesPicked);
+  ASSERT_EQ(picks.size(), 1u);
+  EXPECT_EQ(picks[0].move, eval.moves[1]);
+  graph.ReleaseEdgeInFlight(key, first_edge_index, 1);
   EXPECT_EQ(graph.SnapshotNode(key)->tried().size(), 2u);
-  EXPECT_EQ(graph.SelectAndReserveEdge(key, params, false).move, eval.moves[0]);
+  ASSERT_EQ(SelectForBatch(graph, key, params, false, picks).status,
+            BatchSelectResult::kEdgesPicked);
+  ASSERT_EQ(picks.size(), 1u);
+  EXPECT_EQ(picks[0].move, eval.moves[0]);
   const auto node = graph.SnapshotNode(key);
   EXPECT_EQ(node->tried().size(), 2u);
   EXPECT_EQ(TriedAt(*node, 0).in_flight, 1u);
@@ -444,53 +498,51 @@ TEST(Lc5GraphTest, FirstUntriedEdgeCompetesWithTriedOnes) {
         .priors = {0.5f, 0.3f, 0.2f}};
     graph.InsertNode(key, eval);
     const auto params = TestParams();
-    ASSERT_EQ(graph.SelectAndReserveEdge(key, params, false).move,
-              eval.moves[0]);
-    graph.BackupThroughEdge(key, eval.moves[0], {q, 0.0f, 0.0f});
+    std::vector<BatchEdgePick> picks;
+    ASSERT_EQ(SelectForBatch(graph, key, params, false, picks).status,
+              BatchSelectResult::kEdgesPicked);
+    ASSERT_EQ(picks.size(), 1u);
+    ASSERT_EQ(picks[0].move, eval.moves[0]);
+    graph.BackupThroughEdgeByIndex(key, picks[0].edge_index, {q, 0.0f, 0.0f});
     // The tried edge scores q + 0.25 and the first untried one 0.3.
     const bool tried_wins = q > 0.05f;
-    EXPECT_EQ(graph.SelectAndReserveEdge(key, params, false).move,
-              eval.moves[tried_wins ? 0 : 1]);
+    ASSERT_EQ(SelectForBatch(graph, key, params, false, picks).status,
+              BatchSelectResult::kEdgesPicked);
+    ASSERT_EQ(picks.size(), 1u);
+    EXPECT_EQ(picks[0].move, eval.moves[tried_wins ? 0 : 1]);
     EXPECT_EQ(graph.SnapshotNode(key)->tried().size(), tried_wins ? 1u : 2u);
   }
 }
 
-TEST(Lc5GraphTest, ReselectionMovesOnlyTheWaitersReservation) {
+TEST(Lc5GraphTest, AddAndReleaseEdgeInFlightAdjustNodeAndEdgeTotals) {
   Graph graph;
+  const NodeKey key{456};
   const NodeEval eval{
-      .moves = {M(kFileA, kFileA), M(kFileB, kFileB), M(kFileC, kFileC)},
-      .priors = {0.8f, 0.1f, 0.1f}};
-  const Move a = eval.moves[0];
-  const Move b = eval.moves[1];
-  const auto params = TestParams();
+      .moves = {M(kFileA, kFileA), M(kFileB, kFileB)},
+      .priors = {0.6f, 0.4f}};
+  graph.InsertNode(key, eval);
+  std::vector<BatchEdgePick> picks;
+  ASSERT_EQ(SelectForBatch(graph, key, TestParams(), false, picks).status,
+            BatchSelectResult::kEdgesPicked);
+  ASSERT_EQ(picks.size(), 1u);
+  const uint16_t edge_index = picks[0].edge_index;
+  graph.AddEdgeInFlight(key, edge_index, 4);
+  auto node = graph.SnapshotNode(key);
+  ASSERT_TRUE(node);
+  EXPECT_EQ(TriedAt(*node, edge_index).in_flight, 5u);
+  EXPECT_EQ(node->in_flight, 5u);
 
-  // Good child: owner backs up 0.9 on A, and the waiter keeps edge A (N = 1,
-  // A scores 0.9 + 0.8 / 2 = 1.3 against B's 0.1).
-  const NodeKey good{456};
-  graph.InsertNode(good, eval);
-  ASSERT_EQ(graph.SelectAndReserveEdge(good, params, false).move, a);
-  ASSERT_EQ(graph.SelectAndReserveEdge(good, params, false).move, a);
-  graph.BackupThroughEdge(good, a, {.value = {.q = 0.9f}});
-  EXPECT_EQ(graph.ReselectAndReserveEdge(good, a, params), a);
-  auto node = graph.SnapshotNode(good);
-  EXPECT_EQ(node->tried().size(), 1u);
-  EXPECT_EQ(TriedAt(*node, 0).stats.visits, 1u);
-  EXPECT_EQ(TriedAt(*node, 0).in_flight, 1u);
+  graph.ReleaseEdgeInFlight(key, edge_index, 2);
+  node = graph.SnapshotNode(key);
+  ASSERT_TRUE(node);
+  EXPECT_EQ(TriedAt(*node, edge_index).in_flight, 3u);
+  EXPECT_EQ(node->in_flight, 3u);
 
-  // Bad child: owner backs up -0.9 on A, and the waiter moves to edge B (N = 1,
-  // A scores -0.9 + 0.8 / 2 = -0.5 against B's 0.1).
-  const NodeKey bad{457};
-  graph.InsertNode(bad, eval);
-  ASSERT_EQ(graph.SelectAndReserveEdge(bad, params, false).move, a);
-  ASSERT_EQ(graph.SelectAndReserveEdge(bad, params, false).move, a);
-  graph.BackupThroughEdge(bad, a, {.value = {.q = -0.9f}});
-  EXPECT_EQ(graph.ReselectAndReserveEdge(bad, a, params), b);
-  node = graph.SnapshotNode(bad);
-  EXPECT_EQ(node->tried().size(), 2u);
-  EXPECT_EQ(TriedAt(*node, 0).stats.visits, 1u);
-  EXPECT_EQ(TriedAt(*node, 0).in_flight, 0u);
-  EXPECT_EQ(TriedAt(*node, 1).stats.visits, 0u);
-  EXPECT_EQ(TriedAt(*node, 1).in_flight, 1u);
+  graph.ReleaseEdgeInFlight(key, edge_index, 3);
+  node = graph.SnapshotNode(key);
+  ASSERT_TRUE(node);
+  EXPECT_EQ(TriedAt(*node, edge_index).in_flight, 0u);
+  EXPECT_EQ(node->in_flight, 0u);
 }
 
 TEST(Lc5GraphTest, IncomingParentsKeepIndependentEdgeStatistics) {
@@ -500,8 +552,11 @@ TEST(Lc5GraphTest, IncomingParentsKeepIndependentEdgeStatistics) {
   graph.InsertNode(NodeKey{1}, eval);
   graph.InsertNode(NodeKey{2}, eval);
   auto params = TestParams();
-  graph.SelectAndReserveEdge(NodeKey{1}, params, false);
-  graph.BackupThroughEdge(NodeKey{1}, move, {});
+  std::vector<BatchEdgePick> picks;
+  ASSERT_EQ(SelectForBatch(graph, NodeKey{1}, params, false, picks).status,
+            BatchSelectResult::kEdgesPicked);
+  ASSERT_EQ(picks.size(), 1u);
+  graph.BackupThroughEdgeByIndex(NodeKey{1}, picks[0].edge_index, {});
   EXPECT_EQ(TriedAt(*graph.SnapshotNode(NodeKey{1}), 0).stats.visits, 1u);
   EXPECT_EQ(TriedAt(*graph.SnapshotNode(NodeKey{2}), 0).stats.visits, 0u);
 }
@@ -555,9 +610,10 @@ TEST(Lc5GraphTest, WaveClockUpdatesOnTouchAndSelect) {
                                 .moves = {},
                                 .priors = {}},
                                /*wave_clock=*/1));
+  std::vector<BatchEdgePick> picks;
   const auto term_sel =
-      graph.SelectAndReserveEdge(terminal, params, false, /*wave_clock=*/6);
-  EXPECT_EQ(term_sel.status, SelectResult::kNodeTerminal);
+      SelectForBatch(graph, terminal, params, false, picks, /*wave_clock=*/6);
+  EXPECT_EQ(term_sel.status, BatchSelectResult::kNodeTerminal);
   EXPECT_EQ(graph.SnapshotNode(terminal)->wave_clock, 6u);
 
   ASSERT_TRUE(graph.InsertNode(
@@ -568,20 +624,23 @@ TEST(Lc5GraphTest, WaveClockUpdatesOnTouchAndSelect) {
                                 .moves = {},
                                 .priors = {}},
                                /*wave_clock=*/2));
-  ASSERT_EQ(
-      graph.SelectAndReserveEdge(proven_parent, params, false, /*wave_clock=*/2)
-          .status,
-      SelectResult::kEdgeSelected);
+  ASSERT_EQ(SelectForBatch(graph, proven_parent, params, false, picks,
+                           /*wave_clock=*/2)
+                .status,
+            BatchSelectResult::kEdgesPicked);
+  ASSERT_EQ(picks.size(), 1u);
   const auto from_child = graph.BackupLeaf(
       proven_child, TestPolicy::MakeLeafBackup(
                         TerminalValue(TerminalKind::kCheckmate), true));
   ASSERT_TRUE(from_child);
-  graph.BackupThroughEdge(proven_parent, move, *from_child);
+  graph.BackupThroughEdgeByIndex(proven_parent, picks[0].edge_index,
+                                 *from_child);
   auto sticky_params = params;
   sticky_params.sticky_endgames = true;
-  const auto proven_sel = graph.SelectAndReserveEdge(
-      proven_parent, sticky_params, /*stop_at_proven=*/true, /*wave_clock=*/7);
-  EXPECT_EQ(proven_sel.status, SelectResult::kNodeProven);
+  const auto proven_sel =
+      SelectForBatch(graph, proven_parent, sticky_params,
+                     /*is_stop_at_proven=*/true, picks, /*wave_clock=*/7);
+  EXPECT_EQ(proven_sel.status, BatchSelectResult::kNodeProven);
   EXPECT_EQ(graph.SnapshotNode(proven_parent)->wave_clock, 7u);
 }
 
@@ -595,14 +654,15 @@ TEST(Lc5GraphTest, EvictNodesSkipsReservedNodes) {
   ASSERT_TRUE(graph.BackupLeaf(
       idle,
       TestPolicy::MakeLeafBackup({.q = 0.0f, .d = 1.0f, .m = 0.0f}, false)));
-  ASSERT_EQ(graph.SelectAndReserveEdge(reserved, params, false).status,
-            SelectResult::kEdgeSelected);
+  std::vector<BatchEdgePick> picks;
+  ASSERT_EQ(SelectForBatch(graph, reserved, params, false, picks).status,
+            BatchSelectResult::kEdgesPicked);
   EXPECT_EQ(graph.SnapshotNode(reserved)->in_flight, 1u);
   EXPECT_EQ(graph.EvictNodes(10, 1.0, /*current_wave=*/0,
                              kWildcardReachabilityFp, /*keep=*/NodeKey{999}),
             1u);
-  EXPECT_FALSE(graph.ContainsNode(idle));
-  EXPECT_TRUE(graph.ContainsNode(reserved));
+  EXPECT_FALSE(graph.SnapshotNode(idle).has_value());
+  EXPECT_TRUE(graph.SnapshotNode(reserved).has_value());
   EXPECT_EQ(graph.Size(), 1u);
 }
 
@@ -618,9 +678,9 @@ TEST(Lc5GraphTest, EvictNodesErasesInPlaceAndProtectsKeep) {
       TestPolicy::MakeLeafBackup({.q = 0.0f, .d = 1.0f, .m = 0.0f}, false)));
 
   EXPECT_EQ(graph.EvictNodes(10, 1.0, 0, kWildcardReachabilityFp, keep), 2u);
-  EXPECT_FALSE(graph.ContainsNode(one_visit));
-  EXPECT_FALSE(graph.ContainsNode(multi_visit));
-  EXPECT_TRUE(graph.ContainsNode(keep));
+  EXPECT_FALSE(graph.SnapshotNode(one_visit).has_value());
+  EXPECT_FALSE(graph.SnapshotNode(multi_visit).has_value());
+  EXPECT_TRUE(graph.SnapshotNode(keep).has_value());
   EXPECT_EQ(graph.Size(), 1u);
 }
 
@@ -761,7 +821,7 @@ TEST(Lc5GraphTest,
   const auto count_remaining = [&](uint64_t start) {
     size_t n = 0;
     for (uint64_t i = 0; i < kPerGroup; ++i) {
-      if (graph.ContainsNode(NodeKey{start + i})) ++n;
+      if (graph.SnapshotNode(NodeKey{start + i}).has_value()) ++n;
     }
     return n;
   };
@@ -802,7 +862,7 @@ TEST(Lc5GraphTest, EvictUnreachableNodesSweepsAndRespectsStopFlag) {
   EXPECT_EQ(graph.EvictUnreachableNodes(kDead + 10, fp_e4, live, is_stopping),
             kDead);
   EXPECT_EQ(graph.Size(), 1u);
-  EXPECT_TRUE(graph.ContainsNode(live));
+  EXPECT_TRUE(graph.SnapshotNode(live).has_value());
 }
 
 TEST(Lc5GraphTest, EvictNodesDrainsEntireGraphAcrossBatches) {
@@ -828,10 +888,20 @@ TEST(Lc5GraphTest, EvictNodesDrainsEntireGraphAcrossBatches) {
 
 TEST(Lc5GraphTest, NonPrefixEdgeReservationExpandsTriedCleanly) {
   struct NonPrefixPolicy : PuctPolicy<NonPrefixPolicy> {
-    static size_t PickEdgeToVisit(const Node<NonPrefixPolicy>& /*node*/,
-                                  const Params& /*params*/,
-                                  uint64_t /*remaining_playouts*/) {
-      return 2;
+    static void PickEdgesForBatch(
+        Node<NonPrefixPolicy>& node, const Params& /*params*/,
+        int /*visits_to_distribute*/, int& /*max_limit_io*/,
+        uint64_t /*remaining_playouts*/,
+        std::vector<lc5::BatchEdgePick<NonPrefixPolicy>>& picks_out) {
+      picks_out.clear();
+      if (node.tried().size() <= 2) node.ResizeTried(3);
+      ++node.tried()[2].in_flight;
+      ++node.in_flight;
+      picks_out.push_back({.edge_index = 2,
+                           .move = node.edges()[2].move,
+                           .visit_count = 1,
+                           .is_stop_picking = true,
+                           .is_visit_child = true});
     }
     static BackupValue BackupThroughEdge(Node<NonPrefixPolicy>& node,
                                          TriedEdge<NonPrefixPolicy>& edge,
@@ -848,11 +918,17 @@ TEST(Lc5GraphTest, NonPrefixEdgeReservationExpandsTriedCleanly) {
   const Move m2 = M(kFileC, kFileC);
   ASSERT_TRUE(graph.InsertNode(
       key, {.moves = {m0, m1, m2}, .priors = {0.5f, 0.3f, 0.2f}}));
-  const auto sel =
-      graph.SelectAndReserveEdge(key, TestParams(), /*stop_at_proven=*/false);
-  ASSERT_EQ(sel.status,
-            GameGraph<NonPrefixPolicy>::SelectResult::kEdgeSelected);
-  EXPECT_EQ(sel.move, m2);
+  std::vector<lc5::BatchEdgePick<NonPrefixPolicy>> picks;
+  int max_limit = std::numeric_limits<int>::max();
+  const auto sel = graph.SelectEdgesForBatch(
+      key, TestParams(), /*is_stop_at_proven=*/false, /*wave_clock=*/0,
+      /*incoming_edge_stats=*/std::nullopt,
+      std::numeric_limits<uint64_t>::max(), /*visits_to_distribute=*/1,
+      max_limit, picks);
+  ASSERT_EQ(sel.status, lc5::BatchSelectResult<NonPrefixPolicy>::kEdgesPicked);
+  ASSERT_EQ(picks.size(), 1u);
+  EXPECT_EQ(picks[0].move, m2);
+  EXPECT_EQ(picks[0].edge_index, 2u);
   auto snapshot = graph.SnapshotNode(key);
   ASSERT_TRUE(snapshot);
   ASSERT_EQ(snapshot->tried().size(), 3u);
@@ -860,7 +936,7 @@ TEST(Lc5GraphTest, NonPrefixEdgeReservationExpandsTriedCleanly) {
   EXPECT_EQ(snapshot->tried()[1].in_flight, 0u);
   EXPECT_EQ(snapshot->tried()[2].in_flight, 1u);
   EXPECT_EQ(snapshot->in_flight, 1u);
-  graph.BackupThroughEdge(key, m2, {.value = {.q = 0.5f}});
+  graph.BackupThroughEdgeByIndex(key, 2, {.value = {.q = 0.5f}});
   snapshot = graph.SnapshotNode(key);
   ASSERT_TRUE(snapshot);
   EXPECT_EQ(snapshot->in_flight, 0u);

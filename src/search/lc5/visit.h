@@ -27,20 +27,12 @@
 
 #pragma once
 
-#include <cstddef>
 #include <cstdint>
-#include <optional>
-#include <vector>
 
 #include "chess/position.h"
 #include "search/lc5/graph/key.h"
 
 namespace lczero::lc5 {
-
-struct VisitId {
-  uint32_t value = 0;
-  bool operator==(const VisitId&) const = default;
-};
 
 struct PathStep {
   NodeKey key;
@@ -52,19 +44,6 @@ struct PathStep {
 struct VisitOrigin {
   NodeKey key;
   PositionHistory history;
-};
-
-struct Visit {
-  const VisitId id{};
-  PositionHistory tip_node_history{};
-  NodeKey tip_node_key{};
-  // Reserved edges from the origin to tip_node_key.
-  std::vector<PathStep> path{};
-  // Path depth (`path.size()`) of the first in-search two-fold repetition
-  // encountered during descent. Backup propagates real leaf values below this
-  // node and switches to a path-local repetition draw above it.
-  std::optional<size_t> first_two_fold_step_index{};
-  int two_fold_cycle_plies = 0;
 };
 
 }  // namespace lczero::lc5

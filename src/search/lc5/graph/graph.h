@@ -49,33 +49,6 @@
 
 namespace lczero::lc5 {
 
-template <typename P>
-struct SelectResult {
-  enum class Status {
-    kEdgeSelected,
-    kNodeMissing,
-    kNodeTerminal,
-    kNodeProven,
-    kNodeDiverged,
-  };
-  // `using enum Status;` triggers a GCC 11 ICE (tsubst_copy) in templates.
-  static constexpr Status kEdgeSelected = Status::kEdgeSelected;
-  static constexpr Status kNodeMissing = Status::kNodeMissing;
-  static constexpr Status kNodeTerminal = Status::kNodeTerminal;
-  static constexpr Status kNodeProven = Status::kNodeProven;
-  static constexpr Status kNodeDiverged = Status::kNodeDiverged;
-
-  Status status = kNodeMissing;
-  Move move{};
-  TerminalKind terminal = TerminalKind::kNonTerminal;
-  VisitValue value{};  // The proven value, for kNodeProven.
-  // Parent-frame backup when short-circuiting at a diverged DAG child.
-  typename P::BackupValue diverged_backup{};
-  // Selected edge stats before this visit, populated only when this visit is
-  // the sole in-flight reservation on the edge (avoiding redundant refreshes).
-  std::optional<typename P::EdgeStats> edge_stats{};
-};
-
 // One edge chosen during a multivisit batch-gather pass at a node.
 template <typename P>
 struct BatchEdgePick {
@@ -92,15 +65,6 @@ struct BatchEdgePick {
   // Edge stats prior to this reservation, populated only when this edge had
   // in_flight == 0 before being reserved (enables DAG divergence refresh).
   std::optional<typename P::EdgeStats> incoming_edge_stats{};
-};
-
-template <typename P>
-concept HasPickEdgesForBatch = requires(
-    Node<P>& node, const typename P::Params& params, int visits_to_distribute,
-    int& max_limit_io, uint64_t remaining_playouts,
-    std::vector<BatchEdgePick<P>>& picks_out) {
-  P::PickEdgesForBatch(node, params, visits_to_distribute, max_limit_io,
-                       remaining_playouts, picks_out);
 };
 
 template <typename P>
@@ -136,10 +100,8 @@ class GameGraph {
  public:
   using Node = lc5::Node<P>;
   using BackupValue = typename P::BackupValue;
-  using SelectResult = lc5::SelectResult<P>;
 
   size_t Size() const { return size_.load(std::memory_order_relaxed); }
-  bool ContainsNode(NodeKey key) const;
   uint32_t GetNodeVisits(NodeKey key) const;
   std::optional<Node> SnapshotNode(NodeKey key) const;
   void Clear();
@@ -152,36 +114,12 @@ class GameGraph {
   // Refreshes the node's wave clock to `wave_clock` when present.
   void TouchNode(NodeKey key, uint16_t wave_clock);
 
-  // Selects and reserves an edge (in_flight += 1), or reports why the node
-  // cannot be selected from (missing, terminal, proven if `stop_at_proven`, or
-  // diverged from `incoming_edge_stats`).
-  SelectResult SelectAndReserveEdge(
-      NodeKey key, const typename P::Params& params, bool stop_at_proven,
-      uint16_t wave_clock = 0,
-      const std::optional<typename P::EdgeStats>& incoming_edge_stats =
-          std::nullopt,
-      uint64_t remaining_playouts = std::numeric_limits<uint64_t>::max());
-
-  // Releases `move` (in_flight -= 1) and selects and reserves an edge
-  // (in_flight += 1); returns the selected move.
-  Move ReselectAndReserveEdge(
-      NodeKey key, Move move, const typename P::Params& params,
-      uint64_t remaining_playouts = std::numeric_limits<uint64_t>::max());
-
   // Updates a leaf node (no outgoing edge reservation); returns the backup
   // value for the parent, or nullopt if the node is absent.
   std::optional<BackupValue> BackupLeaf(NodeKey key, BackupValue backup);
 
-  // Releases `move` (in_flight -= 1), updates the node and `move`'s edge, and
-  // returns the backup value for the parent.
-  BackupValue BackupThroughEdge(NodeKey key, Move move, BackupValue backup);
-
-  // Releases an edge reservation (in_flight -= 1) without committing a visit.
-  void ReleaseEdge(NodeKey key, Move move);
-
   // Multivisit batch selection under a single shard lock: checks node state
-  // (missing/terminal/proven/diverged) and delegates to P::PickEdgesForBatch
-  // when available, or falls back to looping P::PickEdgeToVisit.
+  // (missing/terminal/proven/diverged) and delegates to P::PickEdgesForBatch.
   BatchSelectResult<P> SelectEdgesForBatch(
       NodeKey key, const typename P::Params& params, bool is_stop_at_proven,
       uint16_t wave_clock,
@@ -221,93 +159,6 @@ class GameGraph {
     Map nodes ABSL_GUARDED_BY(mutex);
   };
 
-  // Generic fallback for policies that only implement P::PickEdgeToVisit (no
-  // closed-form PickEdgesForBatch): synthesizes multivisit picks by calling
-  // P::PickEdgeToVisit in a loop while capping unvisited edges at
-  // in_flight == 1.
-  static void PickEdgesForBatchFallback(
-      Node& node, const typename P::Params& params, int visits_to_distribute,
-      int& max_limit_io, uint64_t remaining_playouts,
-      std::vector<BatchEdgePick<P>>& picks_out) {
-    picks_out.clear();
-    const auto edges = node.edges();
-    if (visits_to_distribute <= 0 || edges.empty()) return;
-
-    int remaining_visits_count = visits_to_distribute;
-    while (remaining_visits_count > 0) {
-      const size_t edge_index =
-          P::PickEdgeToVisit(node, params, remaining_playouts);
-      assert(edge_index < edges.size());
-      const uint16_t picked_edge_index = static_cast<uint16_t>(edge_index);
-      const auto existing_it = absl::c_find_if(
-          picks_out, [picked_edge_index](const BatchEdgePick<P>& pick) {
-            return pick.edge_index == picked_edge_index;
-          });
-      const auto tried = node.tried();
-      const bool is_unvisited =
-          edge_index >= tried.size() || tried[edge_index].stats.visits == 0;
-      if (is_unvisited) {
-        const bool is_in_flight =
-            edge_index < tried.size() && tried[edge_index].in_flight > 0;
-        if (is_in_flight) {
-          if (existing_it != picks_out.end()) {
-            existing_it->visit_count += remaining_visits_count;
-          } else {
-            picks_out.push_back(BatchEdgePick<P>{
-                .edge_index = picked_edge_index,
-                .move = edges[edge_index].move,
-                .visit_count = remaining_visits_count,
-                .is_stop_picking = true,
-                .is_visit_child = false,
-                .incoming_edge_stats = std::nullopt,
-            });
-          }
-          remaining_visits_count = 0;
-          break;
-        }
-        if (edge_index >= tried.size()) node.ResizeTried(edge_index + 1);
-        auto& slot = node.tried()[edge_index];
-        const typename P::EdgeStats prior_stats = slot.stats;
-        ++slot.in_flight;
-        ++node.in_flight;
-        picks_out.push_back(BatchEdgePick<P>{
-            .edge_index = picked_edge_index,
-            .move = edges[edge_index].move,
-            .visit_count = 1,
-            .is_stop_picking = true,
-            .is_visit_child = true,
-            .incoming_edge_stats = prior_stats,
-        });
-        --remaining_visits_count;
-      } else {
-        auto& slot = node.tried()[edge_index];
-        if (existing_it != picks_out.end()) {
-          ++existing_it->visit_count;
-        } else {
-          std::optional<typename P::EdgeStats> prior_stats;
-          if (slot.in_flight == 0) prior_stats = slot.stats;
-          picks_out.push_back(BatchEdgePick<P>{
-              .edge_index = picked_edge_index,
-              .move = edges[edge_index].move,
-              .visit_count = 1,
-              .is_stop_picking = false,
-              .is_visit_child = false,
-              .incoming_edge_stats = prior_stats,
-          });
-        }
-        ++slot.in_flight;
-        ++node.in_flight;
-        --remaining_visits_count;
-      }
-    }
-
-    max_limit_io = std::min(max_limit_io, visits_to_distribute);
-    absl::c_sort(picks_out,
-                 [](const BatchEdgePick<P>& a, const BatchEdgePick<P>& b) {
-                   return a.visit_count > b.visit_count;
-                 });
-  }
-
   static constexpr size_t ShardIndex(NodeKey key) {
     return (key.hash * 11400714819323198485ull) >>
            (64 - std::countr_zero(kShardCount));
@@ -318,26 +169,6 @@ class GameGraph {
 
   static void TouchNodeLocked(Node& node, uint16_t wave_clock) {
     if (node.wave_clock != wave_clock) node.wave_clock = wave_clock;
-  }
-
-  // The index of the edge with `move`, or edges.size() if not found.
-  static size_t GetEdgeIndex(const Node& node, Move move) {
-    const auto edges = node.edges();
-    return static_cast<size_t>(absl::c_find_if(edges,
-                                               [move](const LegalEdge& edge) {
-                                                 return edge.move == move;
-                                               }) -
-                               edges.begin());
-  }
-
-  // Reserves the edge at `index` (in_flight += 1) and returns its move.
-  static Move ReserveEdgeLocked(Node& node, size_t index) {
-    if (index >= node.tried().size()) node.ResizeTried(index + 1);
-    Tried& tried = node.tried()[index];
-    assert(tried.in_flight < std::numeric_limits<uint32_t>::max());
-    ++tried.in_flight;
-    ++node.in_flight;
-    return node.edges()[index].move;
   }
 
   // Releases one reservation of the edge at `index` (in_flight -= 1).
@@ -367,13 +198,6 @@ class GameGraph {
   absl::Mutex evict_mutex_;
   EvictCursor evict_cursor_ ABSL_GUARDED_BY(evict_mutex_);
 };
-
-template <typename P>
-bool GameGraph<P>::ContainsNode(NodeKey key) const {
-  const auto& shard = ShardFor(key);
-  absl::MutexLock lock(shard.mutex);
-  return shard.nodes.contains(key);
-}
 
 template <typename P>
 uint32_t GameGraph<P>::GetNodeVisits(NodeKey key) const {
@@ -438,53 +262,6 @@ void GameGraph<P>::TouchNode(NodeKey key, uint16_t wave_clock) {
 }
 
 template <typename P>
-SelectResult<P> GameGraph<P>::SelectAndReserveEdge(
-    NodeKey key, const typename P::Params& params, bool stop_at_proven,
-    uint16_t wave_clock,
-    const std::optional<typename P::EdgeStats>& incoming_edge_stats,
-    uint64_t remaining_playouts) {
-  auto& shard = ShardFor(key);
-  absl::MutexLock lock(shard.mutex);
-  Node* node = FindOrNull(shard.nodes, key);
-  if (!node) return {.status = SelectResult::kNodeMissing};
-  TouchNodeLocked(*node, wave_clock);
-  if (node->terminal != TerminalKind::kNonTerminal || node->edges().empty()) {
-    return {.status = SelectResult::kNodeTerminal, .terminal = node->terminal};
-  }
-  if (stop_at_proven) {
-    if (const auto value = P::GetProvenNodeValue(*node, params)) {
-      return {.status = SelectResult::kNodeProven, .value = *value};
-    }
-  }
-  if (incoming_edge_stats) {
-    if (const auto diverged_backup =
-            P::GetDivergentChildBackup(*node, *incoming_edge_stats, params)) {
-      return {.status = SelectResult::kNodeDiverged,
-              .diverged_backup = *diverged_backup};
-    }
-  }
-  const size_t index = P::PickEdgeToVisit(*node, params, remaining_playouts);
-  const Move move = ReserveEdgeLocked(*node, index);
-  const auto& reserved = node->tried()[index];
-  return {.status = SelectResult::kEdgeSelected,
-          .move = move,
-          .edge_stats = reserved.in_flight == 1 ? std::optional(reserved.stats)
-                                                : std::nullopt};
-}
-
-template <typename P>
-Move GameGraph<P>::ReselectAndReserveEdge(NodeKey key, Move move,
-                                          const typename P::Params& params,
-                                          uint64_t remaining_playouts) {
-  auto& shard = ShardFor(key);
-  absl::MutexLock lock(shard.mutex);
-  Node& node = FindOrAssert(shard.nodes, key);
-  ReleaseEdgeLocked(node, GetEdgeIndex(node, move));
-  return ReserveEdgeLocked(
-      node, P::PickEdgeToVisit(node, params, remaining_playouts));
-}
-
-template <typename P>
 std::optional<typename P::BackupValue> GameGraph<P>::BackupLeaf(
     NodeKey key, BackupValue backup) {
   auto& shard = ShardFor(key);
@@ -492,25 +269,6 @@ std::optional<typename P::BackupValue> GameGraph<P>::BackupLeaf(
   Node* node = FindOrNull(shard.nodes, key);
   if (!node) return std::nullopt;
   return P::BackupLeaf(*node, backup);
-}
-
-template <typename P>
-typename P::BackupValue GameGraph<P>::BackupThroughEdge(NodeKey key, Move move,
-                                                        BackupValue backup) {
-  auto& shard = ShardFor(key);
-  absl::MutexLock lock(shard.mutex);
-  Node& node = FindOrAssert(shard.nodes, key);
-  const size_t index = GetEdgeIndex(node, move);
-  ReleaseEdgeLocked(node, index);
-  return P::BackupThroughEdge(node, node.tried()[index], backup);
-}
-
-template <typename P>
-void GameGraph<P>::ReleaseEdge(NodeKey key, Move move) {
-  auto& shard = ShardFor(key);
-  absl::MutexLock lock(shard.mutex);
-  Node& node = FindOrAssert(shard.nodes, key);
-  ReleaseEdgeLocked(node, GetEdgeIndex(node, move));
 }
 
 template <typename P>
@@ -541,13 +299,8 @@ BatchSelectResult<P> GameGraph<P>::SelectEdgesForBatch(
               .diverged_backup = *diverged_backup};
     }
   }
-  if constexpr (HasPickEdgesForBatch<P>) {
-    P::PickEdgesForBatch(*node, params, visits_to_distribute, max_limit_io,
-                         remaining_playouts, picks_out);
-  } else {
-    PickEdgesForBatchFallback(*node, params, visits_to_distribute, max_limit_io,
-                              remaining_playouts, picks_out);
-  }
+  P::PickEdgesForBatch(*node, params, visits_to_distribute, max_limit_io,
+                       remaining_playouts, picks_out);
   return {.status = BatchSelectResult<P>::kEdgesPicked};
 }
 

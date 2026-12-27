@@ -73,18 +73,6 @@ class SearchAlgorithm {
   // Drops the whole graph; called while idle.
   virtual void Clear() = 0;
 
-  // Advances `visit` until it completes (backed up and unreserved) or pauses at
-  // a missing `tip_node_key`. If `reselect_at_parent`, reselects at its parent.
-  enum class RunResult { kCompleted, kNeedsMaterialization };
-  virtual RunResult RunVisit(Visit& visit, Metrics& metrics,
-                             bool reselect_at_parent) = 0;
-  // Backs up `value` from `visit.tip_node_key` to root after InsertNode,
-  // releasing all edge reservations.
-  virtual void BackupVisit(const Visit& visit, const VisitValue& value,
-                           Metrics& metrics, TerminalKind terminal) = 0;
-  // Releases all edge reservations on `visit.path` without committing a visit.
-  virtual void CancelVisit(const Visit& visit) = 0;
-
   // Gathers up to `config.target_batch_size` unmaterialized leaves into
   // `batch_out` using multivisit DFS with ancestor collision upsizing, inline
   // out-of-order completions, and batch-scoped collision cancellation before
@@ -120,7 +108,6 @@ class SearchAlgorithm {
 
   // Graph node lifecycle and eviction.
   virtual size_t GetGraphSize() const = 0;
-  virtual bool ContainsNode(NodeKey key) const = 0;
   // Drops `root` if it is an unexpanded draw-by-rule stub and advances the
   // search wave when the root changes; called while idle.
   virtual void PrepareRoot(NodeKey root) = 0;
