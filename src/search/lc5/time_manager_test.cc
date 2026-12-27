@@ -310,7 +310,7 @@ TEST(Lc5TimeManagerTest, DirectTargetStopWorksWithoutSmartPruning) {
   auto budget = manager.StartMove(
       no_sp, GoParams{.wtime = 20200, .winc = 200}, false, 20, kStart);
   const int64_t hard_cap_ms = HardDeadlineMs(budget);
-  const std::array<RootEdgeSummary, 2> easy_edges = {{
+  const std::array<TimeManager::RootEdgeSummary, 2> easy_edges = {{
       {.visits = 500, .wl = 0.85f, .d = 0.05f},
       {.visits = 10, .wl = 0.10f, .d = 0.20f},
   }};
@@ -350,11 +350,11 @@ TEST(Lc5TimeManagerTest, DifficultySignalsModulateTargetTimeAsExpected) {
 
   // 1. Contested root (high visit ratio + tiny WL gap) gets much more time than
   //    a dominant leader.
-  const std::array<RootEdgeSummary, 2> easy_edges = {{
+  const std::array<TimeManager::RootEdgeSummary, 2> easy_edges = {{
       {.visits = 400, .wl = 0.25f, .d = 0.45f},
       {.visits = 20, .wl = 0.05f, .d = 0.45f},
   }};
-  const std::array<RootEdgeSummary, 2> hard_edges = {{
+  const std::array<TimeManager::RootEdgeSummary, 2> hard_edges = {{
       {.visits = 220, .wl = 0.25f, .d = 0.45f},
       {.visits = 200, .wl = 0.24f, .d = 0.45f},
   }};
@@ -372,11 +372,11 @@ TEST(Lc5TimeManagerTest, DifficultySignalsModulateTargetTimeAsExpected) {
 
   // 2. Noisy rival with visits < 4 is ignored (neither narrows WL gap nor
   //    triggers q_overturn).
-  const std::array<RootEdgeSummary, 2> noisy_rival = {{
+  const std::array<TimeManager::RootEdgeSummary, 2> noisy_rival = {{
       {.visits = 400, .wl = 0.10f, .d = 0.45f},
       {.visits = 3, .wl = 0.90f, .d = 0.10f},
   }};
-  const std::array<RootEdgeSummary, 2> real_rival = {{
+  const std::array<TimeManager::RootEdgeSummary, 2> real_rival = {{
       {.visits = 400, .wl = 0.10f, .d = 0.45f},
       {.visits = 4, .wl = 0.90f, .d = 0.10f},
   }};
@@ -394,15 +394,15 @@ TEST(Lc5TimeManagerTest, DifficultySignalsModulateTargetTimeAsExpected) {
 
   // 3. Sharp position (low draw prob) gets more time than drawish or decisive
   //    positions.
-  const std::array<RootEdgeSummary, 2> sharp_edges = {{
+  const std::array<TimeManager::RootEdgeSummary, 2> sharp_edges = {{
       {.visits = 200, .wl = 0.10f, .d = 0.05f},
       {.visits = 100, .wl = 0.08f, .d = 0.05f},
   }};
-  const std::array<RootEdgeSummary, 2> drawish_edges = {{
+  const std::array<TimeManager::RootEdgeSummary, 2> drawish_edges = {{
       {.visits = 200, .wl = 0.10f, .d = 0.90f},
       {.visits = 100, .wl = 0.08f, .d = 0.90f},
   }};
-  const std::array<RootEdgeSummary, 2> decisive_edges = {{
+  const std::array<TimeManager::RootEdgeSummary, 2> decisive_edges = {{
       {.visits = 200, .wl = 0.90f, .d = 0.05f},
       {.visits = 100, .wl = 0.88f, .d = 0.05f},
   }};
@@ -443,14 +443,14 @@ TEST(Lc5TimeManagerTest, DifficultySignalsModulateTargetTimeAsExpected) {
 
   // 5. Single legal move (root_edges_count < 2) or zero leader visits returns
   //    neutral multiplier 1.0 (equal targets).
-  const std::array<RootEdgeSummary, 1> single_edge = {
+  const std::array<TimeManager::RootEdgeSummary, 1> single_edge = {
       {{.visits = 300, .wl = 0.0f, .d = 0.0f}}};
   const int64_t single_move_ms =
       measure_target_ms({.visits_completed_count = 300,
                          .batches_completed_count = 4,
                          .root_edges_count = 1,
                          .tried_edges = single_edge});
-  const std::array<RootEdgeSummary, 2> zero_visit_edges = {
+  const std::array<TimeManager::RootEdgeSummary, 2> zero_visit_edges = {
       {{.visits = 0, .wl = 0.0f, .d = 0.0f},
        {.visits = 0, .wl = 0.0f, .d = 0.0f}}};
   const int64_t zero_visit_ms =
@@ -473,15 +473,15 @@ TEST(Lc5TimeManagerTest, LeaderFlipQShiftAndBatchEmaOverturnExtendTarget) {
     auto no_flip = no_flip_mgr.StartMove(kConfig, params, false, 30, kStart);
     auto flip = flip_mgr.StartMove(kConfig, params, false, 30, kStart);
 
-    const std::array<RootEdgeSummary, 2> init_a_leads = {{
+    const std::array<TimeManager::RootEdgeSummary, 2> init_a_leads = {{
         {.visits = 80, .wl = 0.10f, .d = 0.45f},
         {.visits = 40, .wl = 0.08f, .d = 0.45f},
     }};
-    const std::array<RootEdgeSummary, 2> init_b_leads = {{
+    const std::array<TimeManager::RootEdgeSummary, 2> init_b_leads = {{
         {.visits = 40, .wl = 0.08f, .d = 0.45f},
         {.visits = 80, .wl = 0.10f, .d = 0.45f},
     }};
-    const std::array<RootEdgeSummary, 2> final_b_leads = {{
+    const std::array<TimeManager::RootEdgeSummary, 2> final_b_leads = {{
         {.visits = 100, .wl = 0.08f, .d = 0.45f},
         {.visits = 200, .wl = 0.10f, .d = 0.45f},
     }};
@@ -521,9 +521,9 @@ TEST(Lc5TimeManagerTest, LeaderFlipQShiftAndBatchEmaOverturnExtendTarget) {
     auto steady = steady_mgr.StartMove(kConfig, params, false, 30, kStart);
     auto shifted = shift_mgr.StartMove(kConfig, params, false, 30, kStart);
 
-    const std::array<RootEdgeSummary, 1> init_steady = {
+    const std::array<TimeManager::RootEdgeSummary, 1> init_steady = {
         {{.visits = 10, .wl = 0.25f, .d = 0.45f}}};
-    const std::array<RootEdgeSummary, 1> init_shifted = {
+    const std::array<TimeManager::RootEdgeSummary, 1> init_shifted = {
         {{.visits = 10, .wl = 0.05f, .d = 0.45f}}};
     steady.Update({.visits_completed_count = 10,
                    .batches_completed_count = 1,
@@ -537,7 +537,7 @@ TEST(Lc5TimeManagerTest, LeaderFlipQShiftAndBatchEmaOverturnExtendTarget) {
                    kStart + milliseconds(10));
 
     // Grow tried_edges from 1 to 3; leader now has wl = 0.25 in both cases.
-    const std::array<RootEdgeSummary, 3> later = {{
+    const std::array<TimeManager::RootEdgeSummary, 3> later = {{
         {.visits = 200, .wl = 0.25f, .d = 0.45f},
         {.visits = 50, .wl = 0.15f, .d = 0.45f},
         {.visits = 10, .wl = 0.00f, .d = 0.45f},
@@ -569,12 +569,12 @@ TEST(Lc5TimeManagerTest, LeaderFlipQShiftAndBatchEmaOverturnExtendTarget) {
     auto flat_budget = flat_mgr.StartMove(high_spf, params, false, 30, kStart);
 
     // Step 1: edge 0 starts ahead (0.30), edge 1 starts lower (0.10).
-    const std::array<RootEdgeSummary, 2> step1_ema = {{
+    const std::array<TimeManager::RootEdgeSummary, 2> step1_ema = {{
         {.visits = 100, .wl = 0.30f, .d = 0.45f},
         {.visits = 20, .wl = 0.10f, .d = 0.45f},
     }};
     // Flat control starts at the final means directly so EMA equals mean.
-    const std::array<RootEdgeSummary, 2> step2 = {{
+    const std::array<TimeManager::RootEdgeSummary, 2> step2 = {{
         {.visits = 150, .wl = 0.25f, .d = 0.45f},
         {.visits = 60, .wl = 0.22f, .d = 0.45f},
     }};
@@ -631,7 +631,7 @@ TEST(Lc5TimeManagerTest, SmartPruningGatesAndEarlyMoveNpsBlending) {
                                  GoParams{}}) {
     TimeManager manager;
     auto budget = manager.StartMove(kConfig, params, false, 0, kStart);
-    const std::array<RootEdgeSummary, 2> edges = {
+    const std::array<TimeManager::RootEdgeSummary, 2> edges = {
         {{.visits = 500, .wl = 0.0f, .d = 0.5f},
          {.visits = 10, .wl = 0.0f, .d = 0.5f}}};
     const TimeManager::SearchProgress progress{.visits_completed_count = 510,
@@ -656,7 +656,7 @@ TEST(Lc5TimeManagerTest, SmartPruningGatesAndEarlyMoveNpsBlending) {
                       /*visits_completed_count=*/2000);  // ema_nps = 10,000.
     auto budget = manager.StartMove(
         kConfig, GoParams{.wtime = 10200, .winc = 0}, false, 0, kStart);
-    const std::array<RootEdgeSummary, 2> edges = {
+    const std::array<TimeManager::RootEdgeSummary, 2> edges = {
         {{.visits = 300, .wl = 0.10f, .d = 0.45f},
          {.visits = 50, .wl = 0.05f, .d = 0.45f}}};
     // First visit sets first_visit_time_ at +10ms and returns nullopt.
@@ -715,7 +715,7 @@ TEST(Lc5TimeManagerTest, SmartPruningGatesAndEarlyMoveNpsBlending) {
       CompleteFirstMove(manager, /*elapsed_ms=*/100, move1_visits);
       auto budget = manager.StartMove(
           kConfig, GoParams{.wtime = 20200, .winc = 200}, false, 20, kStart);
-      const std::array<RootEdgeSummary, 2> edges = {
+      const std::array<TimeManager::RootEdgeSummary, 2> edges = {
           {{.visits = 300, .wl = 0.10f, .d = 0.45f},
            {.visits = 100, .wl = 0.08f, .d = 0.45f}}};
       budget.Update({.visits_completed_count = 100,
@@ -743,7 +743,7 @@ TEST(Lc5TimeManagerTest, SmartPruningGatesAndEarlyMoveNpsBlending) {
     TimeManager manager;
     auto move1 = manager.StartMove(kConfig, GoParams{.wtime = 60'200}, false, 0,
                                    kStart);
-    const std::array<RootEdgeSummary, 2> edges = {
+    const std::array<TimeManager::RootEdgeSummary, 2> edges = {
         {{.visits = 50, .wl = 0.10f, .d = 0.45f},
          {.visits = 10, .wl = 0.05f, .d = 0.45f}}};
     const TimeManager::SearchProgress progress{.visits_completed_count = 60,
@@ -771,7 +771,7 @@ TEST(Lc5TimeManagerTest,
                     /*visits_completed_count=*/1000);  // ema_nps = 5,000.
   auto budget = manager.StartMove(kConfig, GoParams{.wtime = 10200, .winc = 0},
                                   false, 0, kStart);
-  const std::array<RootEdgeSummary, 2> edges = {
+  const std::array<TimeManager::RootEdgeSummary, 2> edges = {
       {{.visits = 300, .wl = 0.10f, .d = 0.45f},
        {.visits = 50, .wl = 0.05f, .d = 0.45f}}};
 
@@ -842,7 +842,7 @@ TEST(Lc5TimeManagerTest,
 
 TEST(Lc5TimeManagerTest, CrossMoveLogPaceAdaptsAndNonClockOrAbortNeverMutate) {
   const GoParams params{.wtime = 60'200, .winc = 600};
-  const std::array<RootEdgeSummary, 2> neutral_edges = {
+  const std::array<TimeManager::RootEdgeSummary, 2> neutral_edges = {
       {{.visits = 200, .wl = 0.10f, .d = 0.45f},
        {.visits = 60, .wl = 0.065f, .d = 0.45f}}};
   const TimeManager::SearchProgress progress{.visits_completed_count = 260,

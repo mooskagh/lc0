@@ -41,17 +41,18 @@ struct GoParams;
 
 namespace lc5 {
 
-// Per-edge root search statistics from the root side-to-move's perspective.
-struct RootEdgeSummary {
-  uint32_t visits = 0;
-  float wl = 0.0f;  // Expected win-loss in [-1, 1] (higher is better for root).
-  float d = 0.0f;   // Draw probability in [0, 1].
-};
-
 // Game-scoped adaptive pacing time manager: owns cross-move pacing and NPS
 // state and allocates a MoveBudget for each search.
 class TimeManager {
  public:
+  // Per-edge root search statistics from the root side-to-move's perspective.
+  struct RootEdgeSummary {
+    uint32_t visits = 0;
+    // Expected win-loss in [-1, 1] (higher is better for root).
+    float wl = 0.0f;
+    float d = 0.0f;  // Draw probability in [0, 1].
+  };
+
   struct Config {
     int64_t move_overhead_ms = 200;
     // Remaining visits are divided by this when deciding whether the best

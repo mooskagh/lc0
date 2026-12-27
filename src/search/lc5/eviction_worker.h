@@ -35,9 +35,10 @@
 #include <thread>
 
 #include "search/lc5/graph/key.h"
-#include "search/lc5/search_algorithm.h"
 
 namespace lczero::lc5 {
+
+class SearchAlgorithm;
 
 // Persistent background worker that sweeps provably unreachable nodes from the
 // search graph whenever the search root's reachability fingerprint advances.

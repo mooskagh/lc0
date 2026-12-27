@@ -26,7 +26,6 @@
 */
 
 #include <absl/algorithm/container.h>
-#include <absl/types/span.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -39,6 +38,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -53,6 +53,7 @@
 #include "search/lc5/policies/registry.h"
 #include "search/lc5/search_algorithm.h"
 #include "search/lc5/session/search_session.h"
+#include "search/lc5/time_manager.h"
 
 namespace lczero::lc5 {
 namespace {
@@ -1341,14 +1342,14 @@ TEST(Lc5SearchTest, AbortDuringRespondBestMoveDoesNotMutateTimeManager) {
         const VisitOrigin& root) override {
       return inner_->CreateBatchGatherer(root);
     }
-    void BackupPath(absl::Span<const PathStep> path, const VisitValue& value,
+    void BackupPath(std::span<const PathStep> path, const VisitValue& value,
                     LocalMetrics& metrics, TerminalKind terminal,
                     std::optional<size_t> first_two_fold_step_index,
                     int two_fold_cycle_plies) override {
       inner_->BackupPath(path, value, metrics, terminal,
                          first_two_fold_step_index, two_fold_cycle_plies);
     }
-    void CancelPath(absl::Span<const PathStep> path) override {
+    void CancelPath(std::span<const PathStep> path) override {
       inner_->CancelPath(path);
     }
     void FillThinkingInfo(const VisitOrigin& root,
@@ -1579,11 +1580,11 @@ TEST(Lc5SearchTest, ThinkingInfoEmittedOnDepthSeldepthAndBestMoveChanges) {
   EXPECT_GE(responder.thinking[0].depth, 0);
   EXPECT_GE(responder.thinking[0].seldepth, 1);
   EXPECT_EQ(responder.thinking[0].pv.front(), m0);
-  EXPECT_TRUE(absl::c_any_of(absl::MakeConstSpan(responder.thinking)
-                                 .subspan(0, responder.thinking.size() - 1),
-                             [&](const ThinkingInfo& info) {
-                               return !info.pv.empty() && info.pv.front() == m1;
-                             }));
+  EXPECT_TRUE(absl::c_any_of(
+      std::span(responder.thinking).first(responder.thinking.size() - 1),
+      [&](const ThinkingInfo& info) {
+        return !info.pv.empty() && info.pv.front() == m1;
+      }));
   EXPECT_EQ(responder.bestmoves[0].bestmove, m1);
   ExpectNoLeakedReservations(*engine);
 }
@@ -1731,10 +1732,9 @@ TEST(Lc5SearchTest, EvictionWorkerSkipsEmptyAndDuplicateTargetsAndInvalidates) {
         const VisitOrigin&) override {
       return nullptr;
     }
-    void BackupPath(absl::Span<const PathStep>, const VisitValue&,
-                    LocalMetrics&, TerminalKind, std::optional<size_t>,
-                    int) override {}
-    void CancelPath(absl::Span<const PathStep>) override {}
+    void BackupPath(std::span<const PathStep>, const VisitValue&, LocalMetrics&,
+                    TerminalKind, std::optional<size_t>, int) override {}
+    void CancelPath(std::span<const PathStep>) override {}
     void FillThinkingInfo(const VisitOrigin&, ThinkingInfo&) const override {}
     NodeSummary GetNodeSummary(NodeKey) const override { return {}; }
     size_t GetGraphSize() const override {

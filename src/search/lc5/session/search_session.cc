@@ -267,6 +267,7 @@ void SearchSession::Wait() {
 
 void SearchSession::RunControllerWorkerBlocking() {
   auto next_info = steady_clock::now() + kInfoInterval;
+  std::vector<TimeManager::RootEdgeSummary> root_edges;
   for (;;) {
     const uint64_t generation = controller_signal_.generation();
     if (IsStopping()) break;
@@ -277,13 +278,18 @@ void SearchSession::RunControllerWorkerBlocking() {
     const uint64_t batches_completed_count =
         metrics_.batches_completed.load(std::memory_order_relaxed);
     const NodeSummary root = algorithm_->GetNodeSummary(root_.key);
-    const TimeManager::BudgetUpdate budget_update = time_budget_.Update(
-        {.reused_root_visits_count = root_visits_at_start_,
-         .visits_completed_count = visits_completed_count,
-         .batches_completed_count = batches_completed_count,
-         .root_edges_count = root.edges,
-         .tried_edges = root.tried_edges},
-        now);
+    root_edges.clear();
+    root_edges.reserve(root.tried_edges.size());
+    for (const NodeSummary::Edge& edge : root.tried_edges) {
+      root_edges.push_back({.visits = edge.visits, .wl = edge.wl, .d = edge.d});
+    }
+    const TimeManager::BudgetUpdate budget_update =
+        time_budget_.Update({.reused_root_visits_count = root_visits_at_start_,
+                             .visits_completed_count = visits_completed_count,
+                             .batches_completed_count = batches_completed_count,
+                             .root_edges_count = root.edges,
+                             .tried_edges = root_edges},
+                            now);
     if (is_stop_requested_.load(std::memory_order_acquire) ||
         budget_update.is_time_up) {
       CapNodeLimit(1);

@@ -148,8 +148,8 @@ TEST(Lc5SettingsTest, ExtractsDefaultTimingConfiguration) {
   Settings::Populate(&parser);
   Settings settings(parser.GetOptionsDict());
 
-  EXPECT_EQ(settings.time_management().move_overhead_ms, 200);
-  EXPECT_FLOAT_EQ(settings.time_management().smart_pruning_factor, 1.33f);
+  EXPECT_EQ(settings.move_overhead_ms(), 200);
+  EXPECT_FLOAT_EQ(settings.smart_pruning_factor(), 1.33f);
 }
 
 TEST(Lc5SettingsTest, ExtractsCustomTimingConfiguration) {
@@ -159,8 +159,8 @@ TEST(Lc5SettingsTest, ExtractsCustomTimingConfiguration) {
   parser.SetUciOption("SmartPruningFactor", "2.0");
   Settings settings(parser.GetOptionsDict());
 
-  EXPECT_EQ(settings.time_management().move_overhead_ms, 100);
-  EXPECT_FLOAT_EQ(settings.time_management().smart_pruning_factor, 2.0f);
+  EXPECT_EQ(settings.move_overhead_ms(), 100);
+  EXPECT_FLOAT_EQ(settings.smart_pruning_factor(), 2.0f);
 }
 
 }  // namespace

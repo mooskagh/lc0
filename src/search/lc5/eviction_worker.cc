@@ -29,6 +29,8 @@
 
 #include <atomic>
 
+#include "search/lc5/search_algorithm.h"
+
 namespace lczero::lc5 {
 
 EvictionWorker::EvictionWorker()

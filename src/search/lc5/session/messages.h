@@ -84,8 +84,7 @@ struct GatheredBatch {
   }
 
   std::span<const PathStep> PathFor(const GatheredLeaf& leaf) const {
-    return std::span<const PathStep>(path_steps)
-        .subspan(leaf.path_offset, leaf.path_length);
+    return std::span(path_steps).subspan(leaf.path_offset, leaf.path_length);
   }
 
   void Reset() {

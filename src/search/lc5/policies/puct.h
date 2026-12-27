@@ -508,8 +508,7 @@ size_t PuctPolicy<Self>::GetBestMoveIndex(const Node<Self>& node,
   };
   // Untried edges share empty stats and are sorted by PreferOnTie, so the first
   // one ties all later ones and wins the tie.
-  const std::span candidates(edges.data(),
-                             std::min(tried.size() + 1, edges.size()));
+  const auto candidates = edges.first(std::min(tried.size() + 1, edges.size()));
   return static_cast<size_t>(
       absl::c_max_element(candidates,
                           [&](const LegalEdge& a, const LegalEdge& b) {

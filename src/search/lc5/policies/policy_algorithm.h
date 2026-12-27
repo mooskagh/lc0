@@ -29,7 +29,6 @@
 
 #include <absl/cleanup/cleanup.h>
 #include <absl/container/flat_hash_set.h>
-#include <absl/types/span.h>
 
 #include <algorithm>
 #include <atomic>
@@ -40,6 +39,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -93,7 +93,7 @@ class PolicyAlgorithm final : public SearchAlgorithm {
       const VisitOrigin& root) override;
 
   void BackupPath(
-      absl::Span<const PathStep> path, const VisitValue& value,
+      std::span<const PathStep> path, const VisitValue& value,
       LocalMetrics& metrics, TerminalKind terminal,
       std::optional<size_t> first_two_fold_step_index = std::nullopt,
       int two_fold_cycle_plies = 0) override {
@@ -107,7 +107,7 @@ class PolicyAlgorithm final : public SearchAlgorithm {
                     metrics);
   }
 
-  void CancelPath(absl::Span<const PathStep> path) override {
+  void CancelPath(std::span<const PathStep> path) override {
     ReleasePathInFlight(path, /*visit_count=*/1);
   }
 
@@ -183,7 +183,7 @@ class PolicyAlgorithm final : public SearchAlgorithm {
   static constexpr uint64_t kUnlimitedPlayouts =
       std::numeric_limits<uint64_t>::max();
 
-  void BackupPathSteps(absl::Span<const PathStep> path,
+  void BackupPathSteps(std::span<const PathStep> path,
                        typename P::BackupValue backup, size_t leaf_steps_count,
                        TwoFoldContext two_fold, LocalMetrics& metrics) {
     metrics.RecordDepth(path.size() + 1);
@@ -202,14 +202,14 @@ class PolicyAlgorithm final : public SearchAlgorithm {
     }
   }
 
-  void AddPathInFlight(absl::Span<const PathStep> path, uint32_t visit_count) {
+  void AddPathInFlight(std::span<const PathStep> path, uint32_t visit_count) {
     if (visit_count == 0) return;
     for (const PathStep& step : path) {
       graph_.AddEdgeInFlight(step.key, step.edge_index, visit_count);
     }
   }
 
-  void ReleasePathInFlight(absl::Span<const PathStep> path,
+  void ReleasePathInFlight(std::span<const PathStep> path,
                            uint32_t visit_count) {
     if (visit_count == 0) return;
     for (const PathStep& step : path) {
@@ -341,10 +341,10 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
       // Match dag_classic: if any OOO visit completed, revert this round's
       // collisions so the next round sees the updated tree; otherwise upsize
       // single-path collisions onto ancestor in_flight and deduct from budget.
+      const std::span round_collisions =
+          std::span(collisions_).subspan(collisions_before_count);
       if (state.stats.out_of_order_completed_count > ooo_before_count) {
-        for (const CollisionRecord& collision :
-             absl::MakeConstSpan(collisions_)
-                 .subspan(collisions_before_count)) {
+        for (const CollisionRecord& collision : round_collisions) {
           algorithm_.ReleasePathInFlight(
               CollisionPath(collision),
               static_cast<uint32_t>(collision.visit_count));
@@ -355,8 +355,7 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
           collisions_.resize(collisions_before_count);
         }
       } else {
-        for (CollisionRecord& collision :
-             absl::MakeSpan(collisions_).subspan(collisions_before_count)) {
+        for (CollisionRecord& collision : round_collisions) {
           const int extra_visits_count =
               std::min(collision.max_visit_count, collisions_left_count) -
               collision.visit_count;
@@ -421,13 +420,12 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
     state.local_metrics.RecordSelectedDepth(path_length + 1);
   }
 
-  absl::Span<const PathStep> CollisionPath(
-      const CollisionRecord& record) const {
-    return absl::MakeConstSpan(collision_paths_)
+  std::span<const PathStep> CollisionPath(const CollisionRecord& record) const {
+    return std::span(collision_paths_)
         .subspan(record.path_offset, record.path_length);
   }
 
-  void RecordCollision(absl::Span<const PathStep> path, int visit_count,
+  void RecordCollision(std::span<const PathStep> path, int visit_count,
                        int max_visit_count = 0) {
     collision_paths_.reserve(collision_paths_.size() + path.size());
     collisions_.reserve(collisions_.size() + 1);
@@ -445,7 +443,7 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
       dfs_stack_.pop_back();
       assert(frame.parent_depth <= full_path_.size());
       algorithm_.ReleasePathInFlight(
-          absl::MakeConstSpan(full_path_).first(frame.parent_depth),
+          std::span(full_path_).first(frame.parent_depth),
           static_cast<uint32_t>(frame.visit_count));
       if (frame.incoming_step) {
         algorithm_.graph_.ReleaseEdgeInFlight(

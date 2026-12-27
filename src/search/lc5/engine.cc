@@ -109,7 +109,9 @@ void Lc5Engine::StartSearch(const GoParams& params) {
       MakeReachabilityFingerprint(root.history.Last().GetBoard());
   const auto start = clock_start.value_or(std::chrono::steady_clock::now());
   auto time_budget = time_manager_.StartMove(
-      settings.time_management(), params, root.history.Last().IsBlackToMove(),
+      {.move_overhead_ms = settings.move_overhead_ms(),
+       .smart_pruning_factor = settings.smart_pruning_factor()},
+      params, root.history.Last().IsBlackToMove(),
       root.history.Last().GetGamePly(), start);
   const NodeKey root_key = root.key;
   session_ = std::make_unique<SearchSession>(

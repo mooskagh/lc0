@@ -118,9 +118,8 @@ Settings::Settings(const OptionsDict& options)
           .max_out_of_order_evals_factor =
               options.Get<float>(kMaxOutOfOrderEvalsFactor)},
       history_key_length_(options.Get<int>(kHistoryKeyLength)),
-      time_management_{
-          .move_overhead_ms = options.Get<int>(kMoveOverhead),
-          .smart_pruning_factor = options.Get<float>(kSmartPruningFactor)} {}
+      move_overhead_ms_(options.Get<int>(kMoveOverhead)),
+      smart_pruning_factor_(options.Get<float>(kSmartPruningFactor)) {}
 
 Settings::Resolved Settings::Resolve(const BackendAttributes& backend) const {
   Resolved resolved = configured_;

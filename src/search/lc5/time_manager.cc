@@ -283,7 +283,7 @@ TimeManager::BudgetUpdate TimeManager::MoveBudget::Update(
 }
 
 void TimeManager::MoveBudget::UpdateBatchEma(
-    std::span<const RootEdgeSummary> tried_edges) {
+    std::span<const TimeManager::RootEdgeSummary> tried_edges) {
   if (edge_states_.size() < tried_edges.size()) {
     edge_states_.resize(tried_edges.size());
   }

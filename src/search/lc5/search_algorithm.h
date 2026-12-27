@@ -28,7 +28,6 @@
 #pragma once
 
 #include <absl/container/inlined_vector.h>
-#include <absl/types/span.h>
 
 #include <atomic>
 #include <cstddef>
@@ -36,6 +35,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 
 #include "chess/callbacks.h"
 #include "chess/position.h"
@@ -43,7 +43,6 @@
 #include "search/lc5/graph/key.h"
 #include "search/lc5/graph/node_eval.h"
 #include "search/lc5/metrics.h"
-#include "search/lc5/time_manager.h"
 #include "utils/optionsdict.h"
 
 namespace lczero::lc5 {
@@ -63,6 +62,13 @@ struct VisitOrigin {
 // Summary of a node's search state (used for limits, info output, and early
 // stopping).
 struct NodeSummary {
+  struct Edge {
+    uint32_t visits = 0;
+    // Expected win-loss in [-1, 1] (higher is better for side to move).
+    float wl = 0.0f;
+    float d = 0.0f;  // Draw probability in [0, 1].
+  };
+
   bool materialized = false;
   uint64_t visits = 0;  // Node visits; 0 if the node is absent.
   size_t edges = 0;
@@ -73,7 +79,7 @@ struct NodeSummary {
   bool decided = false;
   // Tried outgoing edges in the node's immutable legal-edge index order
   // (`0 .. tried.size() - 1`). Untried edges implicitly have 0 visits.
-  absl::InlinedVector<RootEdgeSummary, 64> tried_edges{};
+  absl::InlinedVector<Edge, 64> tried_edges{};
 };
 
 // Resolved per-batch budgets controlling a single BatchGatherer::GatherBatch
@@ -104,7 +110,7 @@ struct BatchGatherStats {
 // duration of the SubmitLeaf call.
 struct PendingLeaf {
   NodeKey key{};
-  absl::Span<const PathStep> path{};
+  std::span<const PathStep> path{};
   const PositionHistory* history = nullptr;
   bool is_root = false;
   // Path depth (`path.size()`) of the first in-search two-fold repetition
@@ -187,13 +193,13 @@ class SearchAlgorithm {
   // a path-local repetition draw is substituted above it (unless proven under
   // StickyEndgames).
   virtual void BackupPath(
-      absl::Span<const PathStep> path, const VisitValue& value,
+      std::span<const PathStep> path, const VisitValue& value,
       LocalMetrics& metrics, TerminalKind terminal,
       std::optional<size_t> first_two_fold_step_index = std::nullopt,
       int two_fold_cycle_plies = 0) = 0;
   // Releases all edge reservations on `path` (O(1) per ply via edge_index)
   // without committing a visit.
-  virtual void CancelPath(absl::Span<const PathStep> path) = 0;
+  virtual void CancelPath(std::span<const PathStep> path) = 0;
 
   // Fills score, WDL, and PV in `info`.
   virtual void FillThinkingInfo(const VisitOrigin& root,
@@ -221,7 +227,7 @@ class SearchAlgorithm {
 // if the node was inserted and backed up.
 inline bool PublishEvaluatedLeaf(
     SearchAlgorithm& algorithm, NodeKey key, const NodeEval& eval,
-    uint64_t reachability_fp, absl::Span<const PathStep> path,
+    uint64_t reachability_fp, std::span<const PathStep> path,
     std::optional<size_t> first_two_fold_step_index, int two_fold_cycle_plies,
     LocalMetrics& metrics) {
   if (!algorithm.InsertNode(key, eval, reachability_fp)) {
