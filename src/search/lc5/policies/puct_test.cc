@@ -119,17 +119,19 @@ OptionsParser MakeOptionsParser(
 
 std::unique_ptr<SearchAlgorithm> MakeConfiguredEngine(
     std::string_view name, bool sticky_endgames = false,
-    int history_key_length = 7) {
+    int history_key_length = 7, int rule50_key_threshold = 0) {
   const std::string history_len_str = std::to_string(history_key_length);
-  OptionsParser parser = MakeOptionsParser(
-      {{"CPuct", "1"},
-       {"CPuctBase", "100"},
-       {"CPuctFactor", "0"},
-       {"FpuStrategy", "absolute"},
-       {"FpuValue", "0"},
-       {"MovesLeft", "false"},
-       {"StickyEndgames", sticky_endgames ? "true" : "false"},
-       {"HistoryKeyLength", history_len_str}});
+  const std::string rule50_threshold_str = std::to_string(rule50_key_threshold);
+  OptionsParser parser =
+      MakeOptionsParser({{"CPuct", "1"},
+                         {"CPuctBase", "100"},
+                         {"CPuctFactor", "0"},
+                         {"FpuStrategy", "absolute"},
+                         {"FpuValue", "0"},
+                         {"MovesLeft", "false"},
+                         {"StickyEndgames", sticky_endgames ? "true" : "false"},
+                         {"HistoryKeyLength", history_len_str},
+                         {"Rule50KeyThreshold", rule50_threshold_str}});
   auto engine = MakeSearchAlgorithm(name);
   engine->Configure(parser.GetOptionsDict(), kMlh);
   return engine;
@@ -2512,6 +2514,137 @@ TEST(Lc5PuctTest, GatherBatchHandlesConcurrentRootBecomingInFlightCleanly) {
   EXPECT_EQ(stats.out_of_order_completed_count, 0u);
   EXPECT_EQ(metrics.collision_events.load(), 0u);
   EXPECT_EQ(metrics.collision_visits.load(), 0u);
+}
+
+TEST(Lc5PuctTest, ApplyRule50ThresholdCrossingStripsOnlyNonMateBounds) {
+  const GameResultBounds unknown{};
+  // Draw and partial bounds may originate from kRule50 and must be cleared.
+  for (const GameResultBounds non_mate :
+       {GameResultBounds{.lower = 0, .upper = 0, .plies = 2},
+        GameResultBounds{.lower = 0, .upper = 1, .plies = 0},
+        GameResultBounds{.lower = -1, .upper = 0, .plies = 0}, unknown}) {
+    TestPolicy::BackupValue backup{.value = {.q = 0.0f, .d = 1.0f, .m = 2.0f},
+                                   .bounds = non_mate};
+    TestPolicy::ApplyRule50ThresholdCrossing(backup);
+    EXPECT_EQ(backup.bounds, unknown);
+    EXPECT_TRUE(backup.is_rule50_crossing);
+  }
+  // Proven checkmate win/loss bounds are rule50-independent and survive.
+  for (const GameResultBounds mate :
+       {GameResultBounds{.lower = 1, .upper = 1, .plies = 5},
+        GameResultBounds{.lower = -1, .upper = -1, .plies = 4}}) {
+    TestPolicy::BackupValue backup{
+        .value = {.q = static_cast<float>(mate.lower), .d = 0.0f, .m = 4.0f},
+        .bounds = mate};
+    TestPolicy::ApplyRule50ThresholdCrossing(backup);
+    EXPECT_EQ(backup.bounds, mate);
+    EXPECT_TRUE(backup.is_rule50_crossing);
+  }
+}
+
+TEST(Lc5PuctTest, Rule50ThresholdCrossingPreventsGhiPoisoningAndSpin) {
+  // Legal position at rule50 = 98: Ke1-f1 (r50 = 99), Ke8-f8 (r50 = 100,
+  // kRule50).
+  const Move ke1f1 = Move::White({kFileE, kRank1}, {kFileF, kRank1});
+  Move ke8f8 = Move::White({kFileE, kRank8}, {kFileF, kRank8});
+  ke8f8.Flip();
+  constexpr std::string_view kFen98 = "4k3/8/8/8/8/8/3R4/4K3 w - - 98 60";
+
+  // Case 1: threshold = 99 -> root (r50 = 98) is merged (< 99), child
+  // (r50 = 99) and grandchild (r50 = 100) are exact (>= 99).
+  {
+    constexpr int kThreshold = 99;
+    auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/true,
+                                       /*history_key_length=*/0, kThreshold);
+    PositionHistory h_root;
+    h_root.Reset(Position::FromFen(kFen98));
+    PositionHistory h_child = h_root;
+    h_child.Append(ke1f1);
+    ASSERT_EQ(h_child.Last().GetRule50Ply(), 99);
+    PositionHistory h_leaf = h_child;
+    h_leaf.Append(ke8f8);
+    ASSERT_EQ(h_leaf.Last().GetRule50Ply(), 100);
+
+    const VisitOrigin root{.key = MakeNodeKey(h_root, 0, kThreshold),
+                           .history = h_root};
+    const NodeKey child_key = MakeNodeKey(h_child, 0, kThreshold);
+    const NodeKey leaf_key = MakeNodeKey(h_leaf, 0, kThreshold);
+
+    // Pre-insert single-edge chain root -> child; leaf is kRule50 terminal.
+    ASSERT_TRUE(
+        engine->InsertNode(root.key, {.moves = {ke1f1}, .priors = {1.0f}}));
+    ASSERT_TRUE(
+        engine->InsertNode(child_key, {.moves = {ke8f8}, .priors = {1.0f}}));
+
+    Metrics metrics;
+    auto gatherer = engine->CreateBatchGatherer(root);
+    RecordingLeafSink sink;
+    const BatchGatherStats first =
+        gatherer->GatherBatch({.target_batch_size = 1,
+                               .max_out_of_order_count = 4,
+                               .visit_budget_remaining = 1,
+                               .max_collision_visits_count = 1},
+                              sink, metrics);
+    EXPECT_EQ(first.out_of_order_completed_count, 1u);
+    EXPECT_TRUE(sink.leaves.empty());
+
+    // Exact-keyed nodes at r50 >= 99 prove the 50-move draw accurately.
+    EXPECT_TRUE(engine->GetNodeSummary(leaf_key).decided);
+    EXPECT_TRUE(engine->GetNodeSummary(child_key).decided);
+    // Merged node at r50 = 98 (shared with r50 = 0..98) must NOT be stamped as
+    // a proven draw!
+    EXPECT_FALSE(engine->GetNodeSummary(root.key).decided);
+
+    // Revisiting root -> child must hit child as kNodeProven (1 OOO visit, no
+    // kNodeDiverged spin) and still leave root unproven.
+    const BatchGatherStats second =
+        gatherer->GatherBatch({.target_batch_size = 1,
+                               .max_out_of_order_count = 4,
+                               .visit_budget_remaining = 1,
+                               .max_collision_visits_count = 1},
+                              sink, metrics);
+    EXPECT_EQ(second.out_of_order_completed_count, 1u);
+    EXPECT_EQ(metrics.proven_visits.load(), 1u);
+    EXPECT_FALSE(engine->GetNodeSummary(root.key).decided);
+    engine->Clear();
+  }
+
+  // Case 2: threshold = 60 -> root (r50 = 98) is >= 60 (exact), so the 50-move
+  // draw proof propagates all the way to root!
+  {
+    constexpr int kThreshold = 60;
+    auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/true,
+                                       /*history_key_length=*/0, kThreshold);
+    PositionHistory h_root;
+    h_root.Reset(Position::FromFen(kFen98));
+    PositionHistory h_child = h_root;
+    h_child.Append(ke1f1);
+
+    const VisitOrigin root{.key = MakeNodeKey(h_root, 0, kThreshold),
+                           .history = h_root};
+    const NodeKey child_key = MakeNodeKey(h_child, 0, kThreshold);
+
+    ASSERT_TRUE(
+        engine->InsertNode(root.key, {.moves = {ke1f1}, .priors = {1.0f}}));
+    ASSERT_TRUE(
+        engine->InsertNode(child_key, {.moves = {ke8f8}, .priors = {1.0f}}));
+
+    Metrics metrics;
+    RecordingLeafSink sink;
+    // Visit 1 refreshes root -> pre-inserted child via DAG divergence; Visit 2
+    // descends to the kRule50 leaf and proves both child and root.
+    const BatchGatherStats stats =
+        engine->CreateBatchGatherer(root)->GatherBatch(
+            {.target_batch_size = 1,
+             .max_out_of_order_count = 4,
+             .visit_budget_remaining = 2,
+             .max_collision_visits_count = 1},
+            sink, metrics);
+    EXPECT_EQ(stats.out_of_order_completed_count, 2u);
+    EXPECT_TRUE(engine->GetNodeSummary(child_key).decided);
+    EXPECT_TRUE(engine->GetNodeSummary(root.key).decided);
+    engine->Clear();
+  }
 }
 
 }  // namespace

@@ -27,6 +27,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <bit>
 #include <compare>
 #include <cstdint>
@@ -48,10 +49,30 @@ struct NodeKey {
   }
 };
 
-// Keys the last position plus `history_key_length` preceding ones.
+// Keys the last position plus `history_key_length` preceding ones. When
+// `rule50_key_threshold > 0`, rule50 plies strictly below the threshold are
+// normalized to 0 so transpositions with small rule50 differences merge into
+// the same graph node; `rule50_key_threshold == 0` matches `HashLast` exactly.
+// Clamped at 100 so `kRule50` positions (`rule50 >= 100`) never merge with
+// non-terminal rule50 plies.
 inline NodeKey MakeNodeKey(const PositionHistory& history,
-                           int history_key_length) {
-  return NodeKey{history.HashLast(history_key_length + 1)};
+                           int history_key_length,
+                           int rule50_key_threshold = 0) {
+  const int effective_threshold = std::clamp(rule50_key_threshold, 0, 100);
+  if (effective_threshold == 0) {
+    return NodeKey{history.HashLast(history_key_length + 1)};
+  }
+  const int positions_count = history_key_length + 1;
+  uint64_t hash = static_cast<uint64_t>(positions_count);
+  const auto positions = history.GetPositions();
+  int remaining = positions_count;
+  for (auto iter = positions.rbegin(); iter != positions.rend(); ++iter) {
+    if (!remaining--) break;
+    hash = HashCat(hash, iter->Hash());
+  }
+  const int rule50_ply = history.Last().GetRule50Ply();
+  const int rule50_key = rule50_ply < effective_threshold ? 0 : rule50_ply;
+  return NodeKey{HashCat(hash, static_cast<uint64_t>(rule50_key))};
 }
 
 // Sentinel fingerprint that is conservatively reachable from/to any position

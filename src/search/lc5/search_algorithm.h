@@ -52,6 +52,9 @@ struct PathStep {
   NodeKey key;
   Move move;                // Reserved outgoing edge from `key`.
   uint16_t edge_index = 0;  // Index of `move` in `node.edges`.
+  // True when stepping from a merged parent (`rule50 < threshold`) into an
+  // exact-keyed child (`rule50 >= threshold`).
+  bool is_rule50_threshold_crossing = false;
 };
 
 // Where a search visit starts selecting.
@@ -146,7 +149,7 @@ class LeafSink {
 // SearchAlgorithm::CreateBatchGatherer for a fixed search root. Reuses internal
 // DFS and history scratch across GatherBatch() calls. Must not outlive the
 // creating SearchAlgorithm and is invalidated if SearchAlgorithm::Configure()
-// changes HistoryKeyLength.
+// changes HistoryKeyLength or Rule50KeyThreshold.
 class BatchGatherer {
  public:
   virtual ~BatchGatherer() = default;
@@ -178,7 +181,7 @@ class SearchAlgorithm {
   // Creates a reusable gatherer bound to `root`. Distinct gatherers on the same
   // SearchAlgorithm may run concurrently (sharing a thread-safe `LeafSink` or
   // using separate sinks). Existing gatherers are invalidated if `Configure()`
-  // changes `HistoryKeyLength`.
+  // changes `HistoryKeyLength` or `Rule50KeyThreshold`.
   virtual std::unique_ptr<BatchGatherer> CreateBatchGatherer(
       const VisitOrigin& root) = 0;
   // Backs up `value` along `path` after InsertNode (O(1) per ply via

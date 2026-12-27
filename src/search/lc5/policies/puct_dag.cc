@@ -115,7 +115,7 @@ struct PuctDag : PuctPolicy<PuctDag> {
   static BackupValue BackupThroughEdge(Node<PuctDag>& node,
                                        TriedEdge<PuctDag>& edge,
                                        const BackupValue& backup) {
-    if (backup.is_repetition ||
+    if (backup.is_repetition || backup.is_rule50_crossing ||
         (edge.stats.visits > 0 &&
          backup.child_visits <= std::max<uint32_t>(1, edge.stats.visits / 2))) {
       node.stats.Add(backup.value);
