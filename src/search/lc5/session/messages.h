@@ -36,7 +36,6 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
-#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -55,12 +54,9 @@ struct GatheredLeaf {
   NodeEval eval{};
   NodeKey key{};
   uint64_t reachability_fp = kWildcardReachabilityFp;
-  // Path depth (`path_length`) of the first in-search two-fold repetition
-  // encountered along the leaf's path.
-  std::optional<size_t> first_two_fold_step_index{};
+  TwoFoldContext two_fold{};
   uint32_t path_offset = 0;
   uint32_t path_length = 0;
-  int two_fold_cycle_plies = 0;
   bool is_root = false;
 };
 

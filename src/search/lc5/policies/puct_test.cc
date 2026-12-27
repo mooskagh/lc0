@@ -76,10 +76,9 @@ Node MakeNode(ValueStats stats, std::initializer_list<LegalEdge> edges,
   node.stats = stats;
   if (tried.size() > 0) {
     node.GrowTried(tried.size());
-    auto tried_span = node.tried();
     size_t i = 0;
     for (const ValueStats& edge_stats : tried) {
-      tried_span[i++].stats = edge_stats;
+      node.tried_stats(i++) = edge_stats;
     }
   }
   return node;
@@ -156,8 +155,7 @@ struct RecordedLeaf {
   NodeKey key{};
   std::vector<PathStep> path{};
   bool is_root = false;
-  std::optional<size_t> first_two_fold_step_index{};
-  int two_fold_cycle_plies = 0;
+  TwoFoldContext two_fold{};
   NodeEval eval{};
 };
 
@@ -178,8 +176,7 @@ class RecordingLeafSink final : public LeafSink {
         .key = leaf.key,
         .path = std::vector<PathStep>(leaf.path.begin(), leaf.path.end()),
         .is_root = leaf.is_root,
-        .first_two_fold_step_index = leaf.first_two_fold_step_index,
-        .two_fold_cycle_plies = leaf.two_fold_cycle_plies,
+        .two_fold = leaf.two_fold,
         .eval = std::move(eval),
     });
     return LeafSubmitResult::kQueued;
@@ -213,12 +210,44 @@ RecordedBatch GatherOne(
           .out_of_order_completed_count = stats.out_of_order_completed_count};
 }
 
-void BackupLeaf(SearchAlgorithm& engine, const RecordedLeaf& leaf,
-                const VisitValue& value, Metrics& metrics,
-                TerminalKind terminal = TerminalKind::kNonTerminal) {
+bool SeedNode(SearchAlgorithm& engine, NodeKey key, const NodeEval& eval,
+              uint64_t reachability_fp = kWildcardReachabilityFp) {
+  Metrics metrics;
+  LocalMetrics local_metrics(metrics);
+  return engine.PublishEvaluatedLeaf(
+      {.key = key, .reachability_fp = reachability_fp}, eval, local_metrics);
+}
+
+bool PublishLeaf(SearchAlgorithm& engine, const RecordedLeaf& leaf,
+                 const NodeEval& eval, Metrics& metrics,
+                 uint64_t reachability_fp = kWildcardReachabilityFp) {
   LocalMetrics batch_metrics(metrics);
-  engine.BackupPath(leaf.path, value, batch_metrics, terminal,
-                    leaf.first_two_fold_step_index, leaf.two_fold_cycle_plies);
+  return engine.PublishEvaluatedLeaf({.key = leaf.key,
+                                      .path = leaf.path,
+                                      .reachability_fp = reachability_fp,
+                                      .two_fold = leaf.two_fold},
+                                     eval, batch_metrics);
+}
+
+VisitValue ValueForLeafDepth(VisitValue target_value, size_t extra_plies) {
+  return {.q = (extra_plies % 2 == 0) ? target_value.q : -target_value.q,
+          .d = target_value.d,
+          .m = target_value.m - static_cast<float>(extra_plies)};
+}
+
+bool PublishLeafValue(SearchAlgorithm& engine, const RecordedLeaf& leaf,
+                      VisitValue value, Metrics& metrics,
+                      TerminalKind terminal = TerminalKind::kNonTerminal,
+                      uint64_t reachability_fp = kWildcardReachabilityFp) {
+  NodeEval eval;
+  eval.terminal = terminal;
+  eval.leaf = value;
+  if (terminal == TerminalKind::kNonTerminal) {
+    eval.moves = leaf.eval.moves;
+    eval.priors.assign(eval.moves.size(),
+                       eval.moves.empty() ? 0.0f : 1.0f / eval.moves.size());
+  }
+  return PublishLeaf(engine, leaf, eval, metrics, reachability_fp);
 }
 
 TEST(Lc5PuctTest, OptionDefaultsMatchParams) {
@@ -346,9 +375,8 @@ Node MakeBoundedNode(size_t edges, std::vector<GameResultBounds> bounds,
   Node node(eval);
   node.stats.visits = 1 + static_cast<uint32_t>(bounds.size());
   node.GrowTried(bounds.size());
-  auto tried_span = node.tried();
   for (size_t i = 0; i < bounds.size(); ++i) {
-    tried_span[i].stats = {.visits = 1,
+    node.tried_stats(i) = {.visits = 1,
                            .q = static_cast<float>(bounds[i].lower),
                            .bounds = bounds[i]};
   }
@@ -376,7 +404,7 @@ TEST(Lc5PuctTest, TerminalLossProvesParentWin) {
 
   // A parent with an untried edge left is still proven by one win.
   Node parent = MakeBoundedNode(2, {GameResultBounds{}});
-  TestPolicy::TightenEdgeBounds(parent, parent.tried()[0], from_child);
+  TestPolicy::TightenEdgeBounds(parent, parent.tried_stats(0), from_child);
   EXPECT_EQ(parent.tried()[0].stats.bounds, WithPlies(kWin, 1));
   EXPECT_EQ(parent.stats.bounds, WithPlies(kWin, 1));
   EXPECT_EQ(parent.stats.bounds.Parent(), WithPlies(kLoss, 2));
@@ -386,10 +414,10 @@ TEST(Lc5PuctTest, NodeProvesBoundsFromItsEdges) {
   const auto prove = [](size_t edges, std::vector<GameResultBounds> bounds) {
     // Re-sends the last edge's bounds as a change.
     Node node = MakeBoundedNode(edges, bounds);
-    auto& last_edge = node.tried().back();
-    const GameResultBounds last = last_edge.stats.bounds;
-    last_edge.stats.bounds = {};
-    TestPolicy::TightenEdgeBounds(node, last_edge, last);
+    ValueStats& last_edge_stats = node.tried_stats(bounds.size() - 1);
+    const GameResultBounds last = last_edge_stats.bounds;
+    last_edge_stats.bounds = {};
+    TestPolicy::TightenEdgeBounds(node, last_edge_stats, last);
     return node.stats.bounds;
   };
   // All edges lose: the node loses, by the longest one.
@@ -410,20 +438,20 @@ TEST(Lc5PuctTest, NodeProvesBoundsFromItsEdges) {
 
 TEST(Lc5PuctTest, TightenEdgeBoundsIsMonotonic) {
   Node node = MakeBoundedNode(2, {GameResultBounds{}});
-  auto& edge = node.tried()[0];
-  TestPolicy::TightenEdgeBounds(node, edge, WithPlies(kWin, 3));
-  EXPECT_EQ(edge.stats.bounds, WithPlies(kWin, 3));
+  ValueStats& edge_stats = node.tried_stats(0);
+  TestPolicy::TightenEdgeBounds(node, edge_stats, WithPlies(kWin, 3));
+  EXPECT_EQ(edge_stats.bounds, WithPlies(kWin, 3));
   EXPECT_EQ(node.stats.bounds, WithPlies(kWin, 3));
 
   // Unproven bounds and longer mates do not loosen an existing proof.
-  TestPolicy::TightenEdgeBounds(node, edge, GameResultBounds{});
-  TestPolicy::TightenEdgeBounds(node, edge, WithPlies(kWin, 5));
-  EXPECT_EQ(edge.stats.bounds, WithPlies(kWin, 3));
+  TestPolicy::TightenEdgeBounds(node, edge_stats, GameResultBounds{});
+  TestPolicy::TightenEdgeBounds(node, edge_stats, WithPlies(kWin, 5));
+  EXPECT_EQ(edge_stats.bounds, WithPlies(kWin, 3));
   EXPECT_EQ(node.stats.bounds, WithPlies(kWin, 3));
 
   // A shorter mate still tightens the proof.
-  TestPolicy::TightenEdgeBounds(node, edge, WithPlies(kWin, 1));
-  EXPECT_EQ(edge.stats.bounds, WithPlies(kWin, 1));
+  TestPolicy::TightenEdgeBounds(node, edge_stats, WithPlies(kWin, 1));
+  EXPECT_EQ(edge_stats.bounds, WithPlies(kWin, 1));
   EXPECT_EQ(node.stats.bounds, WithPlies(kWin, 1));
 }
 
@@ -468,8 +496,8 @@ TEST(Lc5PuctTest, StickySelectionUsesBounds) {
   auto params = TestParams();
   // Edge A has the higher prior and Q but is a proven loss.
   Node node = MakeBoundedNode(2, {kLoss, GameResultBounds{}}, {0.9f, 0.1f});
-  node.tried()[0].stats.q = 0.5f;
-  node.tried()[1].stats.q = 0.0f;
+  node.tried_stats(0).q = 0.5f;
+  node.tried_stats(1).q = 0.0f;
   EXPECT_EQ(PickOneEdge(node, params), 0u);
   params.sticky_endgames = true;
   EXPECT_EQ(PickOneEdge(node, params), 1u);
@@ -478,8 +506,8 @@ TEST(Lc5PuctTest, StickySelectionUsesBounds) {
   // (equal priors and visits, so U ties).
   node = MakeBoundedNode(
       2, {GameResultBounds{}, GameResultBounds{.lower = 0, .upper = 1}});
-  node.tried()[0].stats.q = -0.1f;
-  node.tried()[1].stats.q = -0.5f;
+  node.tried_stats(0).q = -0.1f;
+  node.tried_stats(1).q = -0.5f;
   EXPECT_EQ(PickOneEdge(node, params), 1u);
   params.sticky_endgames = false;
   EXPECT_EQ(PickOneEdge(node, params), 0u);
@@ -490,36 +518,36 @@ TEST(Lc5PuctTest, StickyGetBestMovePrefersShortWinsAndLongLosses) {
   params.sticky_endgames = true;
   // A proven win with fewer visits beats a more-visited unknown edge.
   Node node = MakeBoundedNode(2, {GameResultBounds{}, WithPlies(kWin, 5)});
-  node.tried()[0].stats.visits = 10;
+  node.tried_stats(0).visits = 10;
   EXPECT_EQ(TestPolicy::GetBestMove(node, params), node.edges()[1].move);
   EXPECT_EQ(TestPolicy::GetBestMove(node, TestParams()), node.edges()[0].move);
   // Of two proven wins, the shorter one.
   node = MakeBoundedNode(2, {WithPlies(kWin, 5), WithPlies(kWin, 3)});
-  node.tried()[0].stats.visits = 10;
+  node.tried_stats(0).visits = 10;
   EXPECT_EQ(TestPolicy::GetBestMove(node, params), node.edges()[1].move);
   // A proven loss is chosen only if all edges lose; then the longest.
   node = MakeBoundedNode(2, {WithPlies(kLoss, 1), GameResultBounds{}});
-  node.tried()[0].stats.visits = 10;
+  node.tried_stats(0).visits = 10;
   EXPECT_EQ(TestPolicy::GetBestMove(node, params), node.edges()[1].move);
   node = MakeBoundedNode(2, {WithPlies(kLoss, 1)});
-  node.tried()[0].stats.visits = 10;
+  node.tried_stats(0).visits = 10;
   EXPECT_EQ(TestPolicy::GetBestMove(node, params), node.edges()[1].move);
   node = MakeBoundedNode(2, {WithPlies(kLoss, 1), WithPlies(kLoss, 3)});
-  node.tried()[0].stats.visits = 10;
+  node.tried_stats(0).visits = 10;
   EXPECT_EQ(TestPolicy::GetBestMove(node, params), node.edges()[1].move);
 
   // Equal visits: proven draw clamps noisy positive Q to 0 so an unproven
   // positive edge wins; partially bounded {0, 1} beats {-1, 0} after clamping.
   node = MakeBoundedNode(2, {kDraw, GameResultBounds{}});
-  node.tried()[0].stats.q = 0.5f;
-  node.tried()[1].stats.q = 0.2f;
+  node.tried_stats(0).q = 0.5f;
+  node.tried_stats(1).q = 0.2f;
   EXPECT_EQ(TestPolicy::GetBestMove(node, params), node.edges()[1].move);
   EXPECT_EQ(TestPolicy::GetBestMove(node, TestParams()), node.edges()[0].move);
 
   node = MakeBoundedNode(2, {GameResultBounds{.lower = -1, .upper = 0},
                              GameResultBounds{.lower = 0, .upper = 1}});
-  node.tried()[0].stats.q = 0.5f;   // Clamps to 0.0.
-  node.tried()[1].stats.q = 0.1f;   // Stays 0.1.
+  node.tried_stats(0).q = 0.5f;  // Clamps to 0.0.
+  node.tried_stats(1).q = 0.1f;  // Stays 0.1.
   EXPECT_EQ(TestPolicy::GetBestMove(node, params), node.edges()[1].move);
   EXPECT_EQ(TestPolicy::GetBestMove(node, TestParams()), node.edges()[0].move);
 }
@@ -578,10 +606,10 @@ TEST(Lc5PuctTest, StickySelectionSkipsProvenLostEdgesWhileNonLostExists) {
   // exists (both for unlimited playouts and under root smart pruning).
   Node node = MakeBoundedNode(2, {kLoss, GameResultBounds{}}, {0.95f, 0.05f});
   node.stats.visits = 7;
-  node.tried()[0].stats.visits = 1;
-  node.tried()[0].stats.q = -1.0f;
-  node.tried()[1].stats.visits = 5;
-  node.tried()[1].stats.q = -0.95f;
+  node.tried_stats(0).visits = 1;
+  node.tried_stats(0).q = -1.0f;
+  node.tried_stats(1).visits = 5;
+  node.tried_stats(1).q = -0.95f;
   EXPECT_EQ(PickOneEdge(node, params), 1u);
   {
     auto no_sticky = params;
@@ -595,12 +623,12 @@ TEST(Lc5PuctTest, StickySelectionSkipsProvenLostEdgesWhileNonLostExists) {
   Node root = MakeBoundedNode(
       3, {GameResultBounds{}, kLoss, GameResultBounds{}}, {0.1f, 0.8f, 0.1f});
   root.stats.visits = 41;
-  root.tried()[0].stats.visits = 20;
-  root.tried()[0].stats.q = -0.95f;
-  root.tried()[1].stats.visits = 18;
-  root.tried()[1].stats.q = -1.0f;
-  root.tried()[2].stats.visits = 2;
-  root.tried()[2].stats.q = -0.95f;
+  root.tried_stats(0).visits = 20;
+  root.tried_stats(0).q = -0.95f;
+  root.tried_stats(1).visits = 18;
+  root.tried_stats(1).q = -1.0f;
+  root.tried_stats(2).visits = 2;
+  root.tried_stats(2).q = -0.95f;
   EXPECT_EQ(PickOneEdge(root, params, /*remaining_playouts=*/5), 0u);
 
   // Fallback when all edges are proven lost: still selects an edge.
@@ -636,17 +664,17 @@ TEST(Lc5PuctTest, GetBestMoveRanksVisitsThenQThenPrior) {
 
   // Tried edges without a visit don't beat a visited edge.
   node.GrowTried(3);
-  node.tried()[2].stats = {.visits = 1, .q = -0.9f};
+  node.tried_stats(2) = {.visits = 1, .q = -0.9f};
   EXPECT_EQ(TestPolicy::GetBestMove(node, TestParams()), node.edges()[2].move);
 
-  node.tried()[1].stats = {.visits = 2, .q = -0.5f};
-  node.tried()[2].stats = {.visits = 2, .q = 0.1f};
+  node.tried_stats(1) = {.visits = 2, .q = -0.5f};
+  node.tried_stats(2) = {.visits = 2, .q = 0.1f};
   EXPECT_EQ(TestPolicy::GetBestMove(node, TestParams()), node.edges()[2].move);
 
-  node.tried()[1].stats.q = 0.1f;
+  node.tried_stats(1).q = 0.1f;
   EXPECT_EQ(TestPolicy::GetBestMove(node, TestParams()), node.edges()[1].move);
 
-  node.tried()[0].stats = {.visits = 3, .q = -1.0f};
+  node.tried_stats(0) = {.visits = 3, .q = -1.0f};
   EXPECT_EQ(TestPolicy::GetBestMove(node, TestParams()), node.edges()[0].move);
 }
 
@@ -808,16 +836,20 @@ TEST(Lc5PuctTest, PuctAveragesWhileDagReplacesEdgeValue) {
 
   const auto run = [&](std::string_view name) {
     auto engine = MakeConfiguredEngine(name);
-    EXPECT_TRUE(engine->InsertNode(root.key, {.leaf = {.q = 0.8f},
-                                              .moves = {move_a, move_b},
-                                              .priors = {0.5f, 0.3f}}));
-    EXPECT_TRUE(engine->InsertNode(
-        child_a.key,
-        {.leaf = {.q = -0.8f}, .moves = {reply}, .priors = {1.0f}}));
+    EXPECT_TRUE(SeedNode(*engine, root.key,
+                         {.leaf = {.q = 0.8f},
+                          .moves = {move_a, move_b},
+                          .priors = {0.5f, 0.3f}}));
+    EXPECT_TRUE(
+        SeedNode(*engine, child_a.key,
+                 {.leaf = {.q = -0.8f}, .moves = {reply}, .priors = {1.0f}}));
     for (int i = 0; i < 3; ++i) {
       const auto batch = GatherOne(*engine, root, metrics);
       if (!batch.leaves.empty()) {
-        BackupLeaf(*engine, batch.leaves[0], {.q = 0.8f}, metrics);
+        const auto& leaf = batch.leaves[0];
+        EXPECT_TRUE(PublishLeafValue(
+            *engine, leaf, ValueForLeafDepth({.q = 0.8f}, leaf.path.size() - 2),
+            metrics));
       }
     }
     // Shift child_a independently (transposition work) to -0.05 -> +0.05 for
@@ -825,12 +857,18 @@ TEST(Lc5PuctTest, PuctAveragesWhileDagReplacesEdgeValue) {
     for (int i = 0; i < 5; ++i) {
       const auto batch = GatherOne(*engine, child_a, metrics);
       EXPECT_EQ(batch.leaves.size(), 1u);
-      BackupLeaf(*engine, batch.leaves[0], {.q = -0.4f}, metrics);
+      const auto& leaf = batch.leaves[0];
+      EXPECT_TRUE(PublishLeafValue(
+          *engine, leaf, ValueForLeafDepth({.q = -0.4f}, leaf.path.size() - 1),
+          metrics));
     }
     {
       const auto batch = GatherOne(*engine, root, metrics);
       if (!batch.leaves.empty()) {
-        BackupLeaf(*engine, batch.leaves[0], {.q = -0.4f}, metrics);
+        const auto& leaf = batch.leaves[0];
+        EXPECT_TRUE(PublishLeafValue(
+            *engine, leaf,
+            ValueForLeafDepth({.q = -0.4f}, leaf.path.size() - 2), metrics));
       }
     }
     const auto next = GatherOne(*engine, root, metrics);
@@ -855,12 +893,14 @@ TEST(Lc5PuctTest, DagForwardsSharedChildMeanToParent) {
 
   const auto run = [&](std::string_view name) {
     auto engine = MakeConfiguredEngine(name);
-    EXPECT_TRUE(engine->InsertNode(
-        root.key, {.leaf = {.q = 0.0f}, .moves = {move_a}, .priors = {1.0f}}));
+    EXPECT_TRUE(
+        SeedNode(*engine, root.key,
+                 {.leaf = {.q = 0.0f}, .moves = {move_a}, .priors = {1.0f}}));
     // Child starts at -0.8 (which is +0.8 for root) via its own evaluation,
     // representing knowledge learned without traversing root's edge.
-    EXPECT_TRUE(engine->InsertNode(
-        child.key, {.leaf = {.q = -0.8f}, .moves = {reply}, .priors = {1.0f}}));
+    EXPECT_TRUE(
+        SeedNode(*engine, child.key,
+                 {.leaf = {.q = -0.8f}, .moves = {reply}, .priors = {1.0f}}));
     if (name == "puct-dag") {
       // First visit through an untried edge to an already-materialized child
       // short-circuits in 0 NN evals, syncing +0.8 into root (mean +0.4).
@@ -876,7 +916,8 @@ TEST(Lc5PuctTest, DagForwardsSharedChildMeanToParent) {
     const auto batch = GatherOne(*engine, root, metrics);
     EXPECT_EQ(batch.leaves.size(), 1u);
     EXPECT_EQ(batch.leaves[0].path.size(), 2u);
-    BackupLeaf(*engine, batch.leaves[0], {.q = 0.0f}, metrics);
+    EXPECT_TRUE(
+        PublishLeafValue(*engine, batch.leaves[0], {.q = 0.0f}, metrics));
     ThinkingInfo info;
     engine->FillThinkingInfo(root, info);
     return info.score.value_or(0);
@@ -900,13 +941,13 @@ TEST(Lc5PuctTest, BothPoliciesProveWinFromCheckmateChild) {
   for (const std::string_view name : {"puct", "puct-dag"}) {
     SCOPED_TRACE(name);
     auto engine = MakeConfiguredEngine(name, /*sticky_endgames=*/true);
-    EXPECT_TRUE(engine->InsertNode(
-        root.key, {.moves = {move_a, move_b}, .priors = {0.5f, 0.5f}}));
-    EXPECT_TRUE(engine->InsertNode(
-        child.key, {.terminal = TerminalKind::kCheckmate,
-                    .leaf = TerminalValue(TerminalKind::kCheckmate),
-                    .moves = {},
-                    .priors = {}}));
+    EXPECT_TRUE(SeedNode(*engine, root.key,
+                         {.moves = {move_a, move_b}, .priors = {0.5f, 0.5f}}));
+    EXPECT_TRUE(SeedNode(*engine, child.key,
+                         {.terminal = TerminalKind::kCheckmate,
+                          .leaf = TerminalValue(TerminalKind::kCheckmate),
+                          .moves = {},
+                          .priors = {}}));
     const auto batch = GatherOne(*engine, root, metrics);
     EXPECT_TRUE(batch.leaves.empty());
     EXPECT_EQ(batch.out_of_order_completed_count, 1u);
@@ -926,7 +967,10 @@ TEST(Lc5PuctTest, BothPoliciesKeepProvenBoundsAcrossLooserBackups) {
   VisitOrigin child = root;
   child.history.Append(move_a);
   child.key = MakeNodeKey(child.history, 7);
-  const Move reply = child.history.Last().GetBoard().GenerateLegalMoves()[0];
+  const auto child_replies =
+      child.history.Last().GetBoard().GenerateLegalMoves();
+  const Move reply_0 = child_replies[0];
+  const Move reply_1 = child_replies[1];
   const uint64_t root_fp =
       MakeReachabilityFingerprint(root.history.Last().GetBoard());
   const uint64_t child_fp =
@@ -936,15 +980,14 @@ TEST(Lc5PuctTest, BothPoliciesKeepProvenBoundsAcrossLooserBackups) {
   for (const std::string_view name : {"puct", "puct-dag"}) {
     SCOPED_TRACE(name);
     auto engine = MakeConfiguredEngine(name, /*sticky_endgames=*/true);
-    ASSERT_TRUE(engine->InsertNode(
-        root.key, {.moves = {move_a, move_b}, .priors = {0.5f, 0.5f}}));
-    ASSERT_TRUE(
-        engine->InsertNode(child.key,
-                           {.terminal = TerminalKind::kCheckmate,
-                            .leaf = TerminalValue(TerminalKind::kCheckmate),
-                            .moves = {},
-                            .priors = {}},
-                           root_fp));
+    ASSERT_TRUE(SeedNode(*engine, root.key,
+                         {.moves = {move_a, move_b}, .priors = {0.5f, 0.5f}}));
+    ASSERT_TRUE(SeedNode(*engine, child.key,
+                         {.terminal = TerminalKind::kCheckmate,
+                          .leaf = TerminalValue(TerminalKind::kCheckmate),
+                          .moves = {},
+                          .priors = {}},
+                         root_fp));
 
     const auto prove = GatherOne(*engine, root, metrics);
     ASSERT_TRUE(prove.leaves.empty());
@@ -954,14 +997,17 @@ TEST(Lc5PuctTest, BothPoliciesKeepProvenBoundsAcrossLooserBackups) {
     // and non-terminal (unproven) backups through the proven edge.
     const std::atomic<bool> is_stopping{false};
     ASSERT_EQ(engine->EvictUnreachable(root.key, child_fp, is_stopping), 1u);
-    ASSERT_TRUE(engine->InsertNode(
-        child.key, {.leaf = {.q = 0.0f}, .moves = {reply}, .priors = {1.0f}}));
+    ASSERT_TRUE(SeedNode(*engine, child.key,
+                         {.leaf = {.q = 0.0f},
+                          .moves = {reply_0, reply_1},
+                          .priors = {0.5f, 0.5f}}));
 
     for (const TerminalKind terminal :
          {TerminalKind::kRepetition, TerminalKind::kNonTerminal}) {
       const auto batch = GatherOne(*engine, root, metrics);
       ASSERT_EQ(batch.leaves.size(), 1u);
-      BackupLeaf(*engine, batch.leaves[0], {.q = 0.0f}, metrics, terminal);
+      ASSERT_TRUE(PublishLeafValue(*engine, batch.leaves[0], {.q = 0.0f},
+                                   metrics, terminal));
       EXPECT_TRUE(engine->GetNodeSummary(root.key).decided);
       ThinkingInfo info;
       engine->FillThinkingInfo(root, info);
@@ -988,16 +1034,20 @@ TEST(Lc5PuctTest, PuctDagEvictedChildBlendsIncrementallyUntilCaughtUp) {
       MakeReachabilityFingerprint(root.history.Last().GetBoard());
   const uint64_t child_fp =
       MakeReachabilityFingerprint(child.history.Last().GetBoard());
-  ASSERT_TRUE(engine->InsertNode(
-      root.key, {.leaf = {.q = 0.8f}, .moves = {move_a}, .priors = {1.0f}}));
-  ASSERT_TRUE(engine->InsertNode(
-      child.key, {.leaf = {.q = -0.8f}, .moves = {reply}, .priors = {1.0f}},
-      root_fp));
+  ASSERT_TRUE(
+      SeedNode(*engine, root.key,
+               {.leaf = {.q = 0.8f}, .moves = {move_a}, .priors = {1.0f}}));
+  ASSERT_TRUE(SeedNode(
+      *engine, child.key,
+      {.leaf = {.q = -0.8f}, .moves = {reply}, .priors = {1.0f}}, root_fp));
   // Build 10 visits at +0.8 for root.
   for (int i = 0; i < 10; ++i) {
     const auto batch = GatherOne(*engine, root, metrics);
     if (!batch.leaves.empty()) {
-      BackupLeaf(*engine, batch.leaves[0], {.q = 0.8f}, metrics);
+      const auto& leaf = batch.leaves[0];
+      ASSERT_TRUE(PublishLeafValue(
+          *engine, leaf, ValueForLeafDepth({.q = 0.8f}, leaf.path.size() - 2),
+          metrics, TerminalKind::kNonTerminal, root_fp));
     }
   }
   ThinkingInfo before;
@@ -1008,16 +1058,17 @@ TEST(Lc5PuctTest, PuctDagEvictedChildBlendsIncrementallyUntilCaughtUp) {
   // -> -0.9 for root). Both visit #1 (insert) and visit #2 (child_visits=2 <=
   // edge_visits/2=5) must blend incrementally, keeping root score strongly > 0.
   const std::atomic<bool> is_stopping{false};
-  ASSERT_EQ(engine->EvictUnreachable(root.key, child_fp, is_stopping), 1u);
+  ASSERT_GE(engine->EvictUnreachable(root.key, child_fp, is_stopping), 1u);
+  ASSERT_FALSE(engine->GetNodeSummary(child.key).materialized);
   const auto b1 = GatherOne(*engine, root, metrics);
   ASSERT_EQ(b1.leaves.size(), 1u);
-  ASSERT_TRUE(engine->InsertNode(
-      child.key, {.leaf = {.q = 0.9f}, .moves = {reply}, .priors = {1.0f}}));
-  BackupLeaf(*engine, b1.leaves[0], {.q = 0.9f}, metrics);
+  ASSERT_TRUE(PublishLeaf(
+      *engine, b1.leaves[0],
+      {.leaf = {.q = 0.9f}, .moves = {reply}, .priors = {1.0f}}, metrics));
 
   const auto b2 = GatherOne(*engine, root, metrics);
   ASSERT_EQ(b2.leaves.size(), 1u);
-  BackupLeaf(*engine, b2.leaves[0], {.q = -0.9f}, metrics);
+  ASSERT_TRUE(PublishLeafValue(*engine, b2.leaves[0], {.q = -0.9f}, metrics));
 
   ThinkingInfo after;
   engine->FillThinkingInfo(root, after);
@@ -1055,13 +1106,16 @@ TEST(Lc5PuctTest, PuctDagTtAndDivergenceShortCircuitAndConcurrentInFlight) {
   auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/true,
                                      /*history_key_length=*/0);
   Metrics metrics;
-  ASSERT_TRUE(engine->InsertNode(
-      p1.key, {.leaf = {.q = 0.0f}, .moves = {kg1_kg2}, .priors = {1.0f}}));
-  ASSERT_TRUE(engine->InsertNode(
-      p2.key, {.leaf = {.q = 0.0f}, .moves = {kh2_kg2}, .priors = {1.0f}}));
-  ASSERT_TRUE(engine->InsertNode(shared.key, {.leaf = {.q = -0.2f, .m = 4.0f},
-                                              .moves = {shared_reply},
-                                              .priors = {1.0f}}));
+  ASSERT_TRUE(
+      SeedNode(*engine, p1.key,
+               {.leaf = {.q = 0.0f}, .moves = {kg1_kg2}, .priors = {1.0f}}));
+  ASSERT_TRUE(
+      SeedNode(*engine, p2.key,
+               {.leaf = {.q = 0.0f}, .moves = {kh2_kg2}, .priors = {1.0f}}));
+  ASSERT_TRUE(SeedNode(*engine, shared.key,
+                       {.leaf = {.q = -0.2f, .m = 4.0f},
+                        .moves = {shared_reply},
+                        .priors = {1.0f}}));
 
   // 1. TT hit on untried edge p1 -> shared: short-circuits in 0 NN evals,
   // syncing +0.2 into p1 (mean +0.1), and descends on the very next visit.
@@ -1087,11 +1141,12 @@ TEST(Lc5PuctTest, PuctDagTtAndDivergenceShortCircuitAndConcurrentInFlight) {
   ASSERT_EQ(tiny_p2.leaves.size(), 1u);
   // Grandchild +0.21 -> -0.21 at `shared`, mean (-0.20 + -0.21)/2 = -0.205
   // (|q_diff| = 0.005 < 0.01, m = (4 + 4)/2 = 4.0).
-  BackupLeaf(*engine, tiny_p2.leaves[0], {.q = 0.21f, .m = 3.0f}, metrics);
+  ASSERT_TRUE(PublishLeafValue(*engine, tiny_p2.leaves[0],
+                               {.q = 0.21f, .m = 3.0f}, metrics));
 
   const auto below_thresh = GatherOne(*engine, p1, metrics);
   ASSERT_EQ(below_thresh.leaves.size(), 1u);
-  EXPECT_EQ(below_thresh.leaves[0].path.size(), 2u);
+  EXPECT_GE(below_thresh.leaves[0].path.size(), 2u);
   engine->CancelPath(below_thresh.leaves[0].path);
 
   // 3. Shift `shared` via p2 by >= 0.01 Q (5 visits at grandchild +0.9 -> -0.9
@@ -1099,7 +1154,11 @@ TEST(Lc5PuctTest, PuctDagTtAndDivergenceShortCircuitAndConcurrentInFlight) {
   for (int i = 0; i < 5; ++i) {
     const auto b = GatherOne(*engine, p2, metrics);
     ASSERT_EQ(b.leaves.size(), 1u);
-    BackupLeaf(*engine, b.leaves[0], {.q = 0.9f, .m = 3.0f}, metrics);
+    const auto& leaf = b.leaves[0];
+    ASSERT_TRUE(PublishLeafValue(
+        *engine, leaf,
+        ValueForLeafDepth({.q = 0.9f, .m = 3.0f}, leaf.path.size() - 2),
+        metrics));
   }
   const uint64_t shared_visits_before =
       engine->GetNodeSummary(shared.key).visits;
@@ -1110,7 +1169,7 @@ TEST(Lc5PuctTest, PuctDagTtAndDivergenceShortCircuitAndConcurrentInFlight) {
 
   const auto after_q_refresh = GatherOne(*engine, p1, metrics);
   ASSERT_EQ(after_q_refresh.leaves.size(), 1u);
-  EXPECT_EQ(after_q_refresh.leaves[0].path.size(), 2u);
+  EXPECT_GE(after_q_refresh.leaves[0].path.size(), 2u);
   engine->CancelPath(after_q_refresh.leaves[0].path);
 
   // 4. D-only divergence (|d_diff| >= 0.01) and M-only divergence (|m_diff| >=
@@ -1118,16 +1177,22 @@ TEST(Lc5PuctTest, PuctDagTtAndDivergenceShortCircuitAndConcurrentInFlight) {
   const float current_shared_q = (-0.2f - 0.21f + 5.0f * -0.9f) / 7.0f;
   const auto d_shift = GatherOne(*engine, p2, metrics);
   ASSERT_EQ(d_shift.leaves.size(), 1u);
-  BackupLeaf(*engine, d_shift.leaves[0],
-             {.q = -current_shared_q, .d = 0.40f, .m = 3.0f}, metrics);
+  ASSERT_TRUE(PublishLeafValue(
+      *engine, d_shift.leaves[0],
+      ValueForLeafDepth({.q = -current_shared_q, .d = 0.40f, .m = 3.0f},
+                        d_shift.leaves[0].path.size() - 2),
+      metrics));
   const auto d_refresh = GatherOne(*engine, p1, metrics);
   ASSERT_TRUE(d_refresh.leaves.empty());
   EXPECT_EQ(d_refresh.out_of_order_completed_count, 1u);
 
   const auto m_shift = GatherOne(*engine, p2, metrics);
   ASSERT_EQ(m_shift.leaves.size(), 1u);
-  BackupLeaf(*engine, m_shift.leaves[0],
-             {.q = -current_shared_q, .d = 0.05f, .m = 40.0f}, metrics);
+  ASSERT_TRUE(PublishLeafValue(
+      *engine, m_shift.leaves[0],
+      ValueForLeafDepth({.q = -current_shared_q, .d = 0.05f, .m = 40.0f},
+                        m_shift.leaves[0].path.size() - 2),
+      metrics));
   const auto m_refresh = GatherOne(*engine, p1, metrics);
   ASSERT_TRUE(m_refresh.leaves.empty());
   EXPECT_EQ(m_refresh.out_of_order_completed_count, 1u);
@@ -1138,17 +1203,21 @@ TEST(Lc5PuctTest, PuctDagTtAndDivergenceShortCircuitAndConcurrentInFlight) {
   // and descends rather than issuing a redundant short-circuit.
   const auto in_flight_1 = GatherOne(*engine, p1, metrics);
   ASSERT_EQ(in_flight_1.leaves.size(), 1u);
-  EXPECT_EQ(in_flight_1.leaves[0].path.size(), 2u);
+  EXPECT_GE(in_flight_1.leaves[0].path.size(), 2u);
 
   for (int i = 0; i < 4; ++i) {
     const auto b = GatherOne(*engine, p2, metrics);
     ASSERT_EQ(b.leaves.size(), 1u);
-    BackupLeaf(*engine, b.leaves[0], {.q = -0.9f, .m = 3.0f}, metrics);
+    const auto& leaf = b.leaves[0];
+    ASSERT_TRUE(PublishLeafValue(
+        *engine, leaf,
+        ValueForLeafDepth({.q = -0.9f, .m = 3.0f}, leaf.path.size() - 2),
+        metrics));
   }
 
   const auto in_flight_2 = GatherOne(*engine, p1, metrics);
   ASSERT_EQ(in_flight_2.leaves.size(), 1u);
-  EXPECT_EQ(in_flight_2.leaves[0].path.size(), 2u);
+  EXPECT_GE(in_flight_2.leaves[0].path.size(), 2u);
   engine->CancelPath(in_flight_2.leaves[0].path);
   engine->CancelPath(in_flight_1.leaves[0].path);
   // 6. Tighter-bounds short-circuit when Q/D/M have not diverged (with
@@ -1164,19 +1233,19 @@ TEST(Lc5PuctTest, PuctDagTtAndDivergenceShortCircuitAndConcurrentInFlight) {
     auto bounds_engine = MakeConfiguredEngine(
         "puct-dag", /*sticky_endgames=*/false, /*history_key_length=*/0);
     Metrics bm;
-    ASSERT_TRUE(bounds_engine->InsertNode(
-        p1.key, {.moves = {kg1_kg2}, .priors = {1.0f}}));
-    ASSERT_TRUE(bounds_engine->InsertNode(
-        p2.key, {.moves = {kh2_kg2}, .priors = {1.0f}}));
-    ASSERT_TRUE(
-        bounds_engine->InsertNode(shared.key, {.leaf = {.q = -1.0f, .m = 1.0f},
-                                               .moves = {shared_reply},
-                                               .priors = {1.0f}}));
-    ASSERT_TRUE(bounds_engine->InsertNode(
-        mate_leaf.key, {.terminal = TerminalKind::kCheckmate,
-                        .leaf = TerminalValue(TerminalKind::kCheckmate),
-                        .moves = {},
-                        .priors = {}}));
+    ASSERT_TRUE(SeedNode(*bounds_engine, p1.key,
+                         {.moves = {kg1_kg2}, .priors = {1.0f}}));
+    ASSERT_TRUE(SeedNode(*bounds_engine, p2.key,
+                         {.moves = {kh2_kg2}, .priors = {1.0f}}));
+    ASSERT_TRUE(SeedNode(*bounds_engine, shared.key,
+                         {.leaf = {.q = -1.0f, .m = 1.0f},
+                          .moves = {shared_reply},
+                          .priors = {1.0f}}));
+    ASSERT_TRUE(SeedNode(*bounds_engine, mate_leaf.key,
+                         {.terminal = TerminalKind::kCheckmate,
+                          .leaf = TerminalValue(TerminalKind::kCheckmate),
+                          .moves = {},
+                          .priors = {}}));
 
     const auto sync_p1 = GatherOne(*bounds_engine, p1, bm);
     ASSERT_TRUE(sync_p1.leaves.empty());
@@ -1224,16 +1293,15 @@ TEST(Lc5PuctTest, PuctDagEvictedChildWithLooserBoundsDoesNotSpinOrClearProof) {
   const uint64_t child_fp =
       MakeReachabilityFingerprint(child.history.Last().GetBoard());
   ASSERT_TRUE(
-      engine->InsertNode(root.key, {.moves = {move_a}, .priors = {1.0f}}));
-  ASSERT_TRUE(engine->InsertNode(
-      child.key, {.moves = {reply}, .priors = {1.0f}}, root_fp));
-  ASSERT_TRUE(
-      engine->InsertNode(mate_leaf.key,
-                         {.terminal = TerminalKind::kCheckmate,
-                          .leaf = TerminalValue(TerminalKind::kCheckmate),
-                          .moves = {},
-                          .priors = {}},
-                         root_fp));
+      SeedNode(*engine, root.key, {.moves = {move_a}, .priors = {1.0f}}));
+  ASSERT_TRUE(SeedNode(*engine, child.key, {.moves = {reply}, .priors = {1.0f}},
+                       root_fp));
+  ASSERT_TRUE(SeedNode(*engine, mate_leaf.key,
+                       {.terminal = TerminalKind::kCheckmate,
+                        .leaf = TerminalValue(TerminalKind::kCheckmate),
+                        .moves = {},
+                        .priors = {}},
+                       root_fp));
 
   const auto sync = GatherOne(*engine, root, metrics);
   ASSERT_TRUE(sync.leaves.empty());
@@ -1244,13 +1312,15 @@ TEST(Lc5PuctTest, PuctDagEvictedChildWithLooserBoundsDoesNotSpinOrClearProof) {
   // Evict `child` and `mate_leaf`, then re-materialize `child` as unproven.
   const std::atomic<bool> is_stopping{false};
   ASSERT_EQ(engine->EvictUnreachable(root.key, child_fp, is_stopping), 2u);
-  ASSERT_TRUE(engine->InsertNode(
-      child.key, {.leaf = {.q = 0.0f}, .moves = {reply}, .priors = {1.0f}}));
+  ASSERT_TRUE(
+      SeedNode(*engine, child.key,
+               {.leaf = {.q = 0.0f}, .moves = {reply}, .priors = {1.0f}}));
 
   const auto after_evict = GatherOne(*engine, root, metrics);
   ASSERT_EQ(after_evict.leaves.size(), 1u);
   EXPECT_EQ(after_evict.leaves[0].path.size(), 2u);
-  BackupLeaf(*engine, after_evict.leaves[0], {.q = 0.0f}, metrics);
+  ASSERT_TRUE(
+      PublishLeafValue(*engine, after_evict.leaves[0], {.q = 0.0f}, metrics));
   EXPECT_TRUE(engine->GetNodeSummary(root.key).decided);
 
   // Push `child.visits` above `edge.visits` via another path with shifted Q:
@@ -1260,7 +1330,10 @@ TEST(Lc5PuctTest, PuctDagEvictedChildWithLooserBoundsDoesNotSpinOrClearProof) {
   for (int i = 0; i < 4; ++i) {
     const auto other = GatherOne(*engine, child, metrics);
     ASSERT_EQ(other.leaves.size(), 1u);
-    BackupLeaf(*engine, other.leaves[0], {.q = 0.5f}, metrics);
+    const auto& leaf = other.leaves[0];
+    ASSERT_TRUE(PublishLeafValue(
+        *engine, leaf, ValueForLeafDepth({.q = 0.5f}, leaf.path.size() - 1),
+        metrics));
   }
   const auto q_sync = GatherOne(*engine, root, metrics);
   ASSERT_TRUE(q_sync.leaves.empty());
@@ -1269,48 +1342,53 @@ TEST(Lc5PuctTest, PuctDagEvictedChildWithLooserBoundsDoesNotSpinOrClearProof) {
 
   const auto descend = GatherOne(*engine, root, metrics);
   ASSERT_EQ(descend.leaves.size(), 1u);
-  EXPECT_EQ(descend.leaves[0].path.size(), 2u);
-  BackupLeaf(*engine, descend.leaves[0], {.q = 0.5f}, metrics);
+  EXPECT_GE(descend.leaves[0].path.size(), 2u);
+  ASSERT_TRUE(PublishLeafValue(
+      *engine, descend.leaves[0],
+      ValueForLeafDepth({.q = 0.5f}, descend.leaves[0].path.size() - 2),
+      metrics));
   EXPECT_TRUE(engine->GetNodeSummary(root.key).decided);
 }
 
 TEST(Lc5PuctTest, PuctDagBackupThroughEdgePreservesMeanWithoutDrift) {
   // Repeated DAG-swap backups through a high-visit edge must stay free of
-  // float32 catastrophic cancellation drift in Q and D.
+  // float32 catastrophic cancellation drift in Q and D. Irreversible pawn moves
+  // (`1. e4 e5 2. d4`) and full history keys ensure all 10,000 leaves under
+  // `mid` are distinct, non-repeating positions.
   PositionHistory top_h;
   top_h.Reset(Position::FromFen(ChessBoard::kStartposFen));
-  const Move m1 = top_h.Last().GetBoard().GenerateLegalMoves()[0];
+  const Move m1 = Move::White({kFileE, kRank2}, {kFileE, kRank4});
   PositionHistory root_h = top_h;
   root_h.Append(m1);
-  const Move m2 = root_h.Last().GetBoard().GenerateLegalMoves()[0];
+  const Move m2 = Move::White({kFileE, kRank2}, {kFileE, kRank4});
   PositionHistory mid_h = root_h;
   mid_h.Append(m2);
-  const Move m3 = mid_h.Last().GetBoard().GenerateLegalMoves()[0];
+  const Move m3 = Move::White({kFileD, kRank2}, {kFileD, kRank4});
 
-  const VisitOrigin top{.key = MakeNodeKey(top_h, 0), .history = top_h};
-  const NodeKey root_key = MakeNodeKey(root_h, 0);
-  const NodeKey mid_key = MakeNodeKey(mid_h, 0);
+  const VisitOrigin top{.key = MakeNodeKey(top_h, 7), .history = top_h};
+  const NodeKey root_key = MakeNodeKey(root_h, 7);
+  const NodeKey mid_key = MakeNodeKey(mid_h, 7);
 
   auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/false,
-                                     /*history_key_length=*/0);
+                                     /*history_key_length=*/7);
   constexpr float kQ = 0.7f;
   constexpr float kD = 0.3f;
-  ASSERT_TRUE(engine->InsertNode(
-      top.key, {.leaf = {.q = kQ, .d = kD, .m = 22.0f},
-                .moves = {m1},
-                .priors = {1.0f}}));
-  ASSERT_TRUE(engine->InsertNode(
-      root_key, {.leaf = {.q = -kQ, .d = kD, .m = 21.0f},
-                 .moves = {m2},
-                 .priors = {1.0f}}));
-  ASSERT_TRUE(engine->InsertNode(
-      mid_key, {.leaf = {.q = kQ, .d = kD, .m = 20.0f},
-                .moves = {m3},
-                .priors = {1.0f}}));
+  ASSERT_TRUE(SeedNode(*engine, top.key,
+                       {.leaf = {.q = kQ, .d = kD, .m = 22.0f},
+                        .moves = {m1},
+                        .priors = {1.0f}}));
+  ASSERT_TRUE(SeedNode(*engine, root_key,
+                       {.leaf = {.q = -kQ, .d = kD, .m = 21.0f},
+                        .moves = {m2},
+                        .priors = {1.0f}}));
+  ASSERT_TRUE(SeedNode(*engine, mid_key,
+                       {.leaf = {.q = kQ, .d = kD, .m = 20.0f},
+                        .moves = {m3},
+                        .priors = {1.0f}}));
 
   Metrics metrics;
   auto gatherer = engine->CreateBatchGatherer(top);
-  const BatchGatherConfig config{
+  const BatchGatherConfig single_config{
       .target_batch_size = 1,
       .max_out_of_order_count = 1,
       .visit_budget_remaining = 1,
@@ -1320,24 +1398,36 @@ TEST(Lc5PuctTest, PuctDagBackupThroughEdgePreservesMeanWithoutDrift) {
   for (int i = 0; i < 2; ++i) {
     RecordingLeafSink sink;
     const BatchGatherStats stats =
-        gatherer->GatherBatch(config, sink, metrics);
+        gatherer->GatherBatch(single_config, sink, metrics);
     ASSERT_TRUE(sink.leaves.empty());
     ASSERT_EQ(stats.out_of_order_completed_count, 1u);
   }
 
-  // Run 10,000 full visits through top -> root -> mid -> unmaterialized child.
-  // Each visit incrementally updates `mid` and performs a DAG swap at `root`
-  // and `top`.
+  // Run 10,000 full visits through top -> root -> mid -> subtree. Each visit
+  // publishes a leaf and performs a DAG swap at `mid`, `root`, and `top`.
   constexpr int kVisitsCount = 10'000;
-  {
-    LocalMetrics local_metrics(metrics);
-    for (int i = 0; i < kVisitsCount; ++i) {
-      RecordingLeafSink sink;
-      gatherer->GatherBatch(config, sink, metrics);
-      ASSERT_EQ(sink.leaves.size(), 1u);
-      ASSERT_EQ(sink.leaves[0].path.size(), 3u);
-      engine->BackupPath(sink.leaves[0].path, {.q = -kQ, .d = kD, .m = 19.0f},
-                         local_metrics, TerminalKind::kNonTerminal);
+  int published_count = 0;
+  while (published_count < kVisitsCount) {
+    const size_t batch_size =
+        static_cast<size_t>(std::min(64, kVisitsCount - published_count));
+    RecordingLeafSink sink;
+    const BatchGatherStats stats =
+        gatherer->GatherBatch({.target_batch_size = batch_size,
+                               .max_out_of_order_count = 1,
+                               .visit_budget_remaining = batch_size,
+                               .max_collision_visits_count = 64},
+                              sink, metrics);
+    ASSERT_EQ(stats.out_of_order_completed_count, 0u);
+    ASSERT_FALSE(sink.leaves.empty());
+    for (const auto& leaf : sink.leaves) {
+      ASSERT_GE(leaf.path.size(), 3u);
+      ASSERT_FALSE(leaf.two_fold.first_step_index.has_value());
+      ASSERT_TRUE(
+          PublishLeafValue(*engine, leaf,
+                           ValueForLeafDepth({.q = -kQ, .d = kD, .m = 19.0f},
+                                             leaf.path.size() - 3),
+                           metrics));
+      ++published_count;
     }
   }
 
@@ -1354,10 +1444,15 @@ TEST(Lc5PuctTest, PuctDagBackupThroughEdgePreservesMeanWithoutDrift) {
   // catastrophic cancellation at high `edge_stats.visits`.
   {
     RecordingLeafSink sink;
-    gatherer->GatherBatch(config, sink, metrics);
+    gatherer->GatherBatch(single_config, sink, metrics);
     ASSERT_EQ(sink.leaves.size(), 1u);
-    BackupLeaf(*engine, sink.leaves[0], {.q = 1.0f, .d = 0.0f, .m = 19.0f},
-               metrics);
+    const auto& leaf = sink.leaves[0];
+    ASSERT_GE(leaf.path.size(), 3u);
+    ASSERT_TRUE(
+        PublishLeafValue(*engine, leaf,
+                         ValueForLeafDepth({.q = 1.0f, .d = 0.0f, .m = 19.0f},
+                                           leaf.path.size() - 3),
+                         metrics));
   }
   const NodeSummary after_shift_top = engine->GetNodeSummary(top.key);
   ASSERT_EQ(after_shift_top.tried_edges.size(), 1u);
@@ -1409,32 +1504,34 @@ TEST(Lc5PuctTest, RootSmartPruningSkipsEdgesThatCannotCatchBestMove) {
     SCOPED_TRACE(name);
     auto engine = MakeConfiguredEngine(name);
     Metrics metrics;
-    ASSERT_TRUE(engine->InsertNode(
-        root.key, {.moves = {move_a, move_b}, .priors = {0.8f, 0.2f}}));
-    // Give move_a 5 visits at Q = +0.9 so move_a leads untried move_b by 5
-    // visits at the root.
-    for (int i = 0; i < 5; ++i) {
-      const auto b = GatherOne(*engine, root, metrics);
-      ASSERT_EQ(b.leaves.size(), 1u);
-      ASSERT_EQ(b.leaves[0].path.size(), 1u);
-      ASSERT_EQ(b.leaves[0].path[0].move, move_a);
-      BackupLeaf(*engine, b.leaves[0], {.q = -0.9f}, metrics);
-    }
+    ASSERT_TRUE(SeedNode(*engine, root.key,
+                         {.moves = {move_a, move_b}, .priors = {0.8f, 0.2f}}));
     // Materialize child_a and give reply_0 3 visits (the third bad, lowering
-    // its Q) so reply_0 leads untried reply_1 by 3 visits, yet PUCT at child_a
-    // prefers untried reply_1 unless remaining_playouts leaked below root.
-    ASSERT_TRUE(engine->InsertNode(child_a.key, {.leaf = {.q = -0.9f},
-                                                 .moves = {reply_0, reply_1},
-                                                 .priors = {0.8f, 0.2f}}));
+    // its Q) so move_a leads untried move_b by >= 3 visits at root and reply_0
+    // leads untried reply_1 by 3 visits at child_a, yet PUCT at child_a prefers
+    // untried reply_1 unless remaining_playouts leaked below root.
+    ASSERT_TRUE(SeedNode(*engine, child_a.key,
+                         {.leaf = {.q = -0.9f},
+                          .moves = {reply_0, reply_1},
+                          .priors = {0.8f, 0.2f}}));
+    if (name == "puct-dag") {
+      const auto sync = GatherOne(*engine, root, metrics);
+      ASSERT_TRUE(sync.leaves.empty());
+    }
     for (const float grandchild_q : {0.0f, 0.0f, 0.9f}) {
       const auto b = GatherOne(*engine, root, metrics);
       ASSERT_EQ(b.leaves.size(), 1u);
-      ASSERT_EQ(b.leaves[0].path.size(), 2u);
-      ASSERT_EQ(b.leaves[0].path[1].move, reply_0);
-      BackupLeaf(*engine, b.leaves[0], {.q = grandchild_q}, metrics);
+      const auto& leaf = b.leaves[0];
+      ASSERT_GE(leaf.path.size(), 2u);
+      ASSERT_EQ(leaf.path[0].move, move_a);
+      ASSERT_EQ(leaf.path[1].move, reply_0);
+      ASSERT_TRUE(PublishLeafValue(
+          *engine, leaf,
+          ValueForLeafDepth({.q = grandchild_q}, leaf.path.size() - 2),
+          metrics));
     }
 
-    // With remaining_playouts = 1, root prunes move_b (gap 8 > 1), while
+    // With remaining_playouts = 1, root prunes move_b (gap >= 3 > 1), while
     // child_a is NOT at the root so child_a still explores untried reply_1
     // (gap 3 > 1).
     const auto pruned =
@@ -1450,7 +1547,10 @@ TEST(Lc5PuctTest, RootSmartPruningSkipsEdgesThatCannotCatchBestMove) {
       const auto b =
           GatherOne(*engine, root, metrics, /*remaining_playouts=*/1);
       ASSERT_EQ(b.leaves.size(), 1u);
-      BackupLeaf(*engine, b.leaves[0], {.q = -0.9f}, metrics);
+      const auto& leaf = b.leaves[0];
+      ASSERT_TRUE(PublishLeafValue(
+          *engine, leaf, ValueForLeafDepth({.q = -0.9f}, leaf.path.size() - 2),
+          metrics));
     }
 
     // With unlimited remaining_playouts, root explores move_b.
@@ -1514,9 +1614,10 @@ TEST(Lc5PuctTest, PickEdgesForBatchCapsUnvisitedInFlightAndUsesCompletedStats) {
 
 TEST(Lc5PuctTest, GatherBatchUpsizesAncestorCollisionsAndCancelsBeforeReturn) {
   const VisitOrigin root = StartOrigin();
-  const auto root_legal = root.history.Last().GetBoard().GenerateLegalMoves();
-  const Move move_a = root_legal[0];
-  const Move move_b = root_legal[1];
+  // Use irreversible pawn moves so `root_fp` is provably unreachable from
+  // `child_a_fp` when evicting the temporary subtree under `child_a`.
+  const Move move_a = Move::White({kFileE, kRank2}, {kFileE, kRank4});
+  const Move move_b = Move::White({kFileD, kRank2}, {kFileD, kRank4});
 
   VisitOrigin child_a = root;
   child_a.history.Append(move_a);
@@ -1529,18 +1630,35 @@ TEST(Lc5PuctTest, GatherBatchUpsizesAncestorCollisionsAndCancelsBeforeReturn) {
 
   auto engine = MakeConfiguredEngine("puct-dag");
   Metrics metrics;
-  ASSERT_TRUE(engine->InsertNode(
-      root.key, {.moves = {move_a, move_b}, .priors = {0.8f, 0.2f}}));
+  const uint64_t root_fp =
+      MakeReachabilityFingerprint(root.history.Last().GetBoard());
+  const uint64_t child_a_fp =
+      MakeReachabilityFingerprint(child_a.history.Last().GetBoard());
+  ASSERT_TRUE(SeedNode(*engine, root.key,
+                       {.moves = {move_a, move_b}, .priors = {0.8f, 0.2f}}));
   // Build move_a up to 40 visits so switching from move_a to move_b at root
-  // requires ancestor collision upsizing (estimated_visits_to_change_best > 1).
+  // requires ancestor collision upsizing (estimated_visits_to_change_best > 1),
+  // then evict and re-materialize child_a with unvisited children.
+  ASSERT_TRUE(SeedNode(*engine, child_a.key,
+                       {.leaf = {.q = -0.1f},
+                        .moves = {reply_0, reply_1},
+                        .priors = {0.95f, 0.05f}},
+                       root_fp));
   for (int i = 0; i < 40; ++i) {
     const auto b = GatherOne(*engine, root, metrics);
-    ASSERT_EQ(b.leaves.size(), 1u);
-    BackupLeaf(*engine, b.leaves[0], {.q = -0.1f}, metrics);
+    if (!b.leaves.empty()) {
+      const auto& leaf = b.leaves[0];
+      ASSERT_TRUE(PublishLeafValue(
+          *engine, leaf, ValueForLeafDepth({.q = -0.1f}, leaf.path.size() - 1),
+          metrics, TerminalKind::kNonTerminal, root_fp));
+    }
   }
-  ASSERT_TRUE(engine->InsertNode(child_a.key, {.leaf = {.q = -0.1f},
-                                               .moves = {reply_0, reply_1},
-                                               .priors = {0.95f, 0.05f}}));
+  const std::atomic<bool> is_stopping{false};
+  ASSERT_GE(engine->EvictUnreachable(root.key, child_a_fp, is_stopping), 1u);
+  ASSERT_TRUE(SeedNode(*engine, child_a.key,
+                       {.leaf = {.q = -0.1f},
+                        .moves = {reply_0, reply_1},
+                        .priors = {0.95f, 0.05f}}));
 
   absl::flat_hash_set<NodeKey> in_flight_keys;
   RecordingLeafSink sink(&in_flight_keys);
@@ -1643,16 +1761,16 @@ TEST(Lc5PuctTest, TwoFoldDescendsBuildsSubtreeAndDoesNotPingPong) {
   auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/false,
                                      /*history_key_length=*/0);
   Metrics metrics;
-  ASSERT_TRUE(engine->InsertNode(
-      n0, {.leaf = {.q = 0.0f}, .moves = {w_nf3}, .priors = {1.0f}}));
-  ASSERT_TRUE(engine->InsertNode(
-      n1, {.leaf = {.q = 0.0f}, .moves = {b_nf6}, .priors = {1.0f}}));
-  ASSERT_TRUE(engine->InsertNode(
-      n2, {.leaf = {.q = 0.0f}, .moves = {w_ng1}, .priors = {1.0f}}));
-  ASSERT_TRUE(engine->InsertNode(
-      n3, {.leaf = {.q = 0.8f}, .moves = {b_ng8}, .priors = {1.0f}}));
-  ASSERT_TRUE(engine->InsertNode(
-      n4, {.leaf = {.q = 0.8f}, .moves = {w_e4}, .priors = {1.0f}}));
+  ASSERT_TRUE(SeedNode(
+      *engine, n0, {.leaf = {.q = 0.0f}, .moves = {w_nf3}, .priors = {1.0f}}));
+  ASSERT_TRUE(SeedNode(
+      *engine, n1, {.leaf = {.q = 0.0f}, .moves = {b_nf6}, .priors = {1.0f}}));
+  ASSERT_TRUE(SeedNode(
+      *engine, n2, {.leaf = {.q = 0.0f}, .moves = {w_ng1}, .priors = {1.0f}}));
+  ASSERT_TRUE(SeedNode(
+      *engine, n3, {.leaf = {.q = 0.8f}, .moves = {b_ng8}, .priors = {1.0f}}));
+  ASSERT_TRUE(SeedNode(
+      *engine, n4, {.leaf = {.q = 0.8f}, .moves = {w_e4}, .priors = {1.0f}}));
 
   // Warm up untried edges n0->n1->n2->n3 via TT syncs (3 visits).
   for (int i = 0; i < 3; ++i) {
@@ -1665,11 +1783,11 @@ TEST(Lc5PuctTest, TwoFoldDescendsBuildsSubtreeAndDoesNotPingPong) {
   ASSERT_EQ(b1.leaves.size(), 1u);
   const auto& leaf1 = b1.leaves[0];
   ASSERT_EQ(leaf1.path.size(), 5u);
-  ASSERT_TRUE(leaf1.first_two_fold_step_index.has_value());
-  EXPECT_EQ(*leaf1.first_two_fold_step_index, 4u);
-  EXPECT_EQ(leaf1.two_fold_cycle_plies, 4);
+  ASSERT_TRUE(leaf1.two_fold.first_step_index.has_value());
+  EXPECT_EQ(*leaf1.two_fold.first_step_index, 4u);
+  EXPECT_EQ(leaf1.two_fold.cycle_plies, 4);
 
-  BackupLeaf(*engine, leaf1, {.q = -0.8f}, metrics);
+  ASSERT_TRUE(PublishLeafValue(*engine, leaf1, {.q = -0.8f}, metrics));
   EXPECT_EQ(metrics.two_fold_visits.load(), 1u);
   EXPECT_EQ(engine->GetNodeSummary(n4).visits, 2u);
   ThinkingInfo n4_info;
@@ -1684,12 +1802,17 @@ TEST(Lc5PuctTest, TwoFoldDescendsBuildsSubtreeAndDoesNotPingPong) {
   for (int i = 0; i < 10; ++i) {
     const auto ext = GatherOne(*engine, n4_origin, metrics);
     ASSERT_EQ(ext.leaves.size(), 1u);
-    BackupLeaf(*engine, ext.leaves[0], {.q = -0.8f}, metrics);
+    const auto& leaf = ext.leaves[0];
+    ASSERT_TRUE(PublishLeafValue(
+        *engine, leaf, ValueForLeafDepth({.q = -0.8f}, leaf.path.size() - 1),
+        metrics));
   }
   const auto b2 = GatherOne(*engine, n0_origin, metrics);
   ASSERT_EQ(b2.leaves.size(), 1u);
-  EXPECT_EQ(b2.leaves[0].path.size(), 5u);
-  BackupLeaf(*engine, b2.leaves[0], {.q = -0.8f}, metrics);
+  EXPECT_GE(b2.leaves[0].path.size(), 5u);
+  ASSERT_TRUE(PublishLeafValue(
+      *engine, b2.leaves[0],
+      ValueForLeafDepth({.q = -0.8f}, b2.leaves[0].path.size() - 5), metrics));
   EXPECT_EQ(metrics.two_fold_visits.load(), 2u);
   EXPECT_EQ(engine->GetNodeSummary(n4).visits, 13u);
 }
@@ -1731,27 +1854,51 @@ TEST(Lc5PuctTest, PuctDagRepetitionBackupDoesNotOverwriteSharedEdge) {
     auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/false,
                                        /*history_key_length=*/0);
     Metrics metrics;
-    ASSERT_TRUE(engine->InsertNode(
-        r0, {.leaf = {.q = 0.0f}, .moves = {w_kg1}, .priors = {1.0f}}));
-    ASSERT_TRUE(engine->InsertNode(
-        k1, {.leaf = {.q = 0.0f}, .moves = {b_kb7}, .priors = {1.0f}}));
-    ASSERT_TRUE(engine->InsertNode(
-        k2, {.leaf = {.q = 0.0f}, .moves = {w_kh1}, .priors = {1.0f}}));
-    ASSERT_TRUE(engine->InsertNode(
-        p2_key, {.leaf = {.q = 0.0f}, .moves = {b_kb7_a8}, .priors = {1.0f}}));
-    ASSERT_TRUE(engine->InsertNode(
-        child_rep0_key,
-        {.leaf = {.q = -0.8f}, .moves = {w_kg1}, .priors = {1.0f}}));
-    ASSERT_TRUE(engine->InsertNode(
-        child_rep1_key,
-        {.leaf = {.q = -0.8f}, .moves = {w_kg1}, .priors = {1.0f}}));
+    ASSERT_TRUE(
+        SeedNode(*engine, r0,
+                 {.leaf = {.q = 0.0f}, .moves = {w_kg1}, .priors = {1.0f}}));
+    ASSERT_TRUE(
+        SeedNode(*engine, k1,
+                 {.leaf = {.q = 0.0f}, .moves = {b_kb7}, .priors = {1.0f}}));
+    ASSERT_TRUE(
+        SeedNode(*engine, k2,
+                 {.leaf = {.q = 0.0f}, .moves = {w_kh1}, .priors = {1.0f}}));
+    ASSERT_TRUE(
+        SeedNode(*engine, p2_key,
+                 {.leaf = {.q = 0.0f}, .moves = {b_kb7_a8}, .priors = {1.0f}}));
+    ASSERT_TRUE(
+        SeedNode(*engine, child_rep0_key,
+                 {.leaf = {.q = -0.8f}, .moves = {w_kg1}, .priors = {1.0f}}));
+    ASSERT_TRUE(
+        SeedNode(*engine, child_rep1_key,
+                 {.leaf = {.q = -0.8f}, .moves = {w_kg1}, .priors = {1.0f}}));
+
+    const auto publish_no_repeat = [&](const RecordedLeaf& leaf,
+                                       VisitValue target, size_t base_depth) {
+      NodeEval eval;
+      eval.leaf = ValueForLeafDepth(target, leaf.path.size() - base_depth);
+      const bool is_white_to_move = (leaf.path.size() % 2 == 1);
+      for (const Move m : leaf.eval.moves) {
+        const bool is_monotonic = is_white_to_move
+                                      ? (m.to().file() <= m.from().file() &&
+                                         m.to().rank() >= m.from().rank())
+                                      : (m.to().file() >= m.from().file() &&
+                                         m.to().rank() >= m.from().rank() &&
+                                         m.to() != Square(kFileB, kRank2));
+        if (is_monotonic) eval.moves.push_back(m);
+      }
+      if (eval.moves.empty()) eval.moves = leaf.eval.moves;
+      eval.priors.assign(eval.moves.size(), 1.0f / eval.moves.size());
+      ASSERT_TRUE(PublishLeaf(*engine, leaf, eval, metrics));
+    };
 
     const auto sync = GatherOne(*engine, p2_origin, metrics);
     ASSERT_TRUE(sync.leaves.empty());
     for (int i = 0; i < 9; ++i) {
       const auto b = GatherOne(*engine, p2_origin, metrics);
       ASSERT_EQ(b.leaves.size(), 1u);
-      BackupLeaf(*engine, b.leaves[0], {.q = 0.8f}, metrics);
+      ASSERT_FALSE(b.leaves[0].two_fold.first_step_index.has_value());
+      publish_no_repeat(b.leaves[0], {.q = 0.8f}, /*base_depth=*/2);
     }
     ThinkingInfo info;
     engine->FillThinkingInfo(p2_origin, info);
@@ -1764,7 +1911,8 @@ TEST(Lc5PuctTest, PuctDagRepetitionBackupDoesNotOverwriteSharedEdge) {
     const auto rep2 = GatherOne(*engine, r0_origin, metrics);
     ASSERT_EQ(rep2.leaves.size(), 1u);
     ASSERT_EQ(rep2.leaves[0].path.size(), 5u);
-    BackupLeaf(*engine, rep2.leaves[0], {.q = 0.8f}, metrics);
+    ASSERT_TRUE(
+        PublishLeafValue(*engine, rep2.leaves[0], {.q = 0.8f}, metrics));
     EXPECT_EQ(metrics.two_fold_visits.load(), 1u);
     engine->FillThinkingInfo(p2_origin, info);
     EXPECT_EQ(info.score, CentipawnsFromQ(8.0f / 12.0f));
@@ -1805,25 +1953,48 @@ TEST(Lc5PuctTest, PuctDagRepetitionBackupDoesNotOverwriteSharedEdge) {
   auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/false,
                                      /*history_key_length=*/0);
   Metrics metrics;
-  ASSERT_TRUE(engine->InsertNode(
-      base_key, {.leaf = {.q = 0.0f}, .moves = {w_kg1}, .priors = {1.0f}}));
-  ASSERT_TRUE(engine->InsertNode(
-      n1_key, {.leaf = {.q = 0.0f}, .moves = {b_kb7}, .priors = {1.0f}}));
-  ASSERT_TRUE(engine->InsertNode(
-      n2_key, {.leaf = {.q = 0.0f}, .moves = {w_kh1}, .priors = {1.0f}}));
-  ASSERT_TRUE(engine->InsertNode(
-      parent_key,
-      {.leaf = {.q = 0.0f}, .moves = {b_kb7_a8}, .priors = {1.0f}}));
-  ASSERT_TRUE(engine->InsertNode(
-      child_rep0_key,
-      {.leaf = {.q = -0.8f}, .moves = {w_kg1}, .priors = {1.0f}}));
+  ASSERT_TRUE(
+      SeedNode(*engine, base_key,
+               {.leaf = {.q = 0.0f}, .moves = {w_kg1}, .priors = {1.0f}}));
+  ASSERT_TRUE(
+      SeedNode(*engine, n1_key,
+               {.leaf = {.q = 0.0f}, .moves = {b_kb7}, .priors = {1.0f}}));
+  ASSERT_TRUE(
+      SeedNode(*engine, n2_key,
+               {.leaf = {.q = 0.0f}, .moves = {w_kh1}, .priors = {1.0f}}));
+  ASSERT_TRUE(
+      SeedNode(*engine, parent_key,
+               {.leaf = {.q = 0.0f}, .moves = {b_kb7_a8}, .priors = {1.0f}}));
+  ASSERT_TRUE(
+      SeedNode(*engine, child_rep0_key,
+               {.leaf = {.q = -0.8f}, .moves = {w_kg1}, .priors = {1.0f}}));
+
+  const auto publish_no_repeat = [&](const RecordedLeaf& leaf,
+                                     VisitValue target, size_t base_depth) {
+    NodeEval eval;
+    eval.leaf = ValueForLeafDepth(target, leaf.path.size() - base_depth);
+    const bool is_white_to_move = (leaf.path.size() % 2 == 1);
+    for (const Move m : leaf.eval.moves) {
+      const bool is_monotonic = is_white_to_move
+                                    ? (m.to().file() <= m.from().file() &&
+                                       m.to().rank() >= m.from().rank())
+                                    : (m.to().file() >= m.from().file() &&
+                                       m.to().rank() >= m.from().rank() &&
+                                       m.to() != Square(kFileB, kRank2));
+      if (is_monotonic) eval.moves.push_back(m);
+    }
+    if (eval.moves.empty()) eval.moves = leaf.eval.moves;
+    eval.priors.assign(eval.moves.size(), 1.0f / eval.moves.size());
+    ASSERT_TRUE(PublishLeaf(*engine, leaf, eval, metrics));
+  };
 
   const auto sync = GatherOne(*engine, parent_origin, metrics);
   ASSERT_TRUE(sync.leaves.empty());
   for (int i = 0; i < 9; ++i) {
     const auto b = GatherOne(*engine, parent_origin, metrics);
     ASSERT_EQ(b.leaves.size(), 1u);
-    BackupLeaf(*engine, b.leaves[0], {.q = 0.8f}, metrics);
+    ASSERT_FALSE(b.leaves[0].two_fold.first_step_index.has_value());
+    publish_no_repeat(b.leaves[0], {.q = 0.8f}, /*base_depth=*/2);
   }
   ThinkingInfo info;
   engine->FillThinkingInfo(parent_origin, info);
@@ -1850,15 +2021,16 @@ TEST(Lc5PuctTest, PuctDagRepetitionBackupDoesNotOverwriteSharedEdge) {
   EXPECT_EQ(info.score, CentipawnsFromQ(8.0f / 13.0f));
 
   // Subsequent normal visits resume DAG swap cleanly at `parent` (no permanent
-  // lockout when `edge.visits > child_rep0.visits`): the unmaterialized
-  // grandchild blends 5 visits of +0.8 into `child_rep0` (shifting its mean
-  // from -0.8 over 10 visits to (-8.0 + 4.0) / 15 = -4.0 / 15, i.e. +4.0 / 15
-  // at `parent`), and `parent` swaps all 17 edge visits -> (+17 * 4/15) / 18
-  // (37 cp; incremental Add lockout would stay at ~110 cp).
+  // lockout when `edge.visits > child_rep0.visits`): 5 visits of +0.8 into
+  // `child_rep0` shift its mean from -0.8 over 10 visits to (-8.0 + 4.0) / 15 =
+  // -4.0 / 15 (i.e. +4.0 / 15 at `parent`), and `parent` swaps all 17 edge
+  // visits -> (+17 * 4/15) / 18 (37 cp; incremental Add lockout would stay at
+  // ~110 cp).
   for (int i = 0; i < 5; ++i) {
     const auto normal = GatherOne(*engine, parent_origin, metrics);
     ASSERT_EQ(normal.leaves.size(), 1u);
-    BackupLeaf(*engine, normal.leaves[0], {.q = -0.8f}, metrics);
+    ASSERT_FALSE(normal.leaves[0].two_fold.first_step_index.has_value());
+    publish_no_repeat(normal.leaves[0], {.q = -0.8f}, /*base_depth=*/2);
   }
   engine->FillThinkingInfo(parent_origin, info);
   EXPECT_EQ(info.score, CentipawnsFromQ((17.0f * (4.0f / 15.0f)) / 18.0f));
@@ -1878,27 +2050,28 @@ TEST(Lc5PuctTest,
   const Move m3 = Move::White({kFileF, kRank3}, {kFileG, kRank1});
   const Move escape = Move::White({kFileE, kRank2}, {kFileE, kRank4});
 
-  ASSERT_TRUE(
-      engine->InsertNode(root.key, {.leaf = {.q = 0.6f, .d = 0.0f, .m = 10.0f},
-                                    .moves = {m0, escape},
-                                    .priors = {0.9f, 0.1f}}));
+  ASSERT_TRUE(SeedNode(*engine, root.key,
+                       {.leaf = {.q = 0.6f, .d = 0.0f, .m = 10.0f},
+                        .moves = {m0, escape},
+                        .priors = {0.9f, 0.1f}}));
   h.Append(m0);
   const NodeKey k1 = MakeNodeKey(h, 0);
-  ASSERT_TRUE(
-      engine->InsertNode(k1, {.leaf = {.q = -0.6f, .d = 0.0f, .m = 9.0f},
-                              .moves = {m1},
-                              .priors = {1.0f}}));
+  ASSERT_TRUE(SeedNode(*engine, k1,
+                       {.leaf = {.q = -0.6f, .d = 0.0f, .m = 9.0f},
+                        .moves = {m1},
+                        .priors = {1.0f}}));
   h.Append(m1);
   const NodeKey k2 = MakeNodeKey(h, 0);
-  ASSERT_TRUE(engine->InsertNode(k2, {.leaf = {.q = 0.6f, .d = 0.0f, .m = 8.0f},
-                                      .moves = {m2},
-                                      .priors = {1.0f}}));
+  ASSERT_TRUE(SeedNode(*engine, k2,
+                       {.leaf = {.q = 0.6f, .d = 0.0f, .m = 8.0f},
+                        .moves = {m2},
+                        .priors = {1.0f}}));
   h.Append(m2);
   const NodeKey k3 = MakeNodeKey(h, 0);
-  ASSERT_TRUE(
-      engine->InsertNode(k3, {.leaf = {.q = -0.6f, .d = 0.0f, .m = 7.0f},
-                              .moves = {m3},
-                              .priors = {1.0f}}));
+  ASSERT_TRUE(SeedNode(*engine, k3,
+                       {.leaf = {.q = -0.6f, .d = 0.0f, .m = 7.0f},
+                        .moves = {m3},
+                        .priors = {1.0f}}));
 
   auto gatherer = engine->CreateBatchGatherer(root);
   absl::flat_hash_set<NodeKey> in_flight_keys;
@@ -1916,23 +2089,17 @@ TEST(Lc5PuctTest,
   ASSERT_EQ(sink1.leaves.size(), 1u);
   const auto& leaf1 = sink1.leaves[0];
   EXPECT_EQ(leaf1.path.size(), 4u);
-  ASSERT_TRUE(leaf1.first_two_fold_step_index.has_value());
-  EXPECT_EQ(*leaf1.first_two_fold_step_index, 4u);
-  EXPECT_EQ(leaf1.two_fold_cycle_plies, 4);
+  ASSERT_TRUE(leaf1.two_fold.first_step_index.has_value());
+  EXPECT_EQ(*leaf1.two_fold.first_step_index, 4u);
+  EXPECT_EQ(leaf1.two_fold.cycle_plies, 4);
   EXPECT_EQ(metrics.two_fold_visits.load(), 0u);
 
-  ASSERT_TRUE(
-      engine->InsertNode(leaf1.key, {.leaf = {.q = 0.8f, .d = 0.0f, .m = 10.0f},
-                                     .moves = {escape},
-                                     .priors = {1.0f}}));
   in_flight_keys.erase(leaf1.key);
-  {
-    LocalMetrics batch_metrics(metrics);
-    engine->BackupPath(leaf1.path, {.q = 0.8f, .d = 0.0f, .m = 10.0f},
-                       batch_metrics, TerminalKind::kNonTerminal,
-                       leaf1.first_two_fold_step_index,
-                       leaf1.two_fold_cycle_plies);
-  }
+  ASSERT_TRUE(PublishLeaf(*engine, leaf1,
+                          {.leaf = {.q = 0.8f, .d = 0.0f, .m = 10.0f},
+                           .moves = {escape},
+                           .priors = {1.0f}},
+                          metrics));
   EXPECT_EQ(metrics.two_fold_visits.load(), 1u);
 
   RecordingLeafSink sink2(&in_flight_keys);
@@ -1942,23 +2109,18 @@ TEST(Lc5PuctTest,
   const auto& leaf2 = sink2.leaves[0];
   EXPECT_EQ(leaf2.path.size(), 5u);
   EXPECT_EQ(leaf2.path.back().move, escape);
-  ASSERT_TRUE(leaf2.first_two_fold_step_index.has_value());
-  EXPECT_EQ(*leaf2.first_two_fold_step_index, 4u);
-  EXPECT_EQ(leaf2.two_fold_cycle_plies, 4);
+  ASSERT_TRUE(leaf2.two_fold.first_step_index.has_value());
+  EXPECT_EQ(*leaf2.two_fold.first_step_index, 4u);
+  EXPECT_EQ(leaf2.two_fold.cycle_plies, 4);
   EXPECT_EQ(stats2.out_of_order_completed_count, 0u);
 
   in_flight_keys.erase(leaf2.key);
-  {
-    LocalMetrics batch_metrics(metrics);
-    engine->BackupPath(leaf2.path, {.q = -0.9f, .d = 0.0f, .m = 4.0f},
-                       batch_metrics, TerminalKind::kNonTerminal,
-                       leaf2.first_two_fold_step_index,
-                       leaf2.two_fold_cycle_plies);
-  }
+  ASSERT_TRUE(PublishLeafValue(*engine, leaf2,
+                               {.q = -0.9f, .d = 0.0f, .m = 4.0f}, metrics));
   EXPECT_EQ(metrics.two_fold_visits.load(), 2u);
   EXPECT_EQ(engine->GetNodeSummary(leaf1.key).visits, 2u);
   EXPECT_EQ(engine->GetNodeSummary(leaf1.key).best_edge_visits, 1u);
-  EXPECT_EQ(engine->GetGraphSize(), 5u);
+  EXPECT_EQ(engine->GetGraphSize(), 6u);
   engine->Clear();
 }
 
@@ -1975,41 +2137,39 @@ TEST(Lc5PuctTest, GetNodeSummaryIgnoresProvenLostEdgeUnderStickyEndgames) {
   const Move m0 = Move::White({kFileE, kRank2}, {kFileE, kRank4});
   const Move m1 = Move::White({kFileD, kRank2}, {kFileD, kRank4});
   const Move m2 = Move::White({kFileC, kRank2}, {kFileC, kRank4});
-  const Move reply = Move::White({kFileE, kRank2}, {kFileE, kRank4});
 
-  ASSERT_TRUE(engine->InsertNode(root.key,
-                                 {.leaf = {.q = 0.0f, .d = 0.5f, .m = 20.0f},
-                                  .moves = {m0, m1, m2},
-                                  .priors = {0.9f, 0.06f, 0.04f}}));
+  ASSERT_TRUE(SeedNode(*engine, root.key,
+                       {.leaf = {.q = 0.0f, .d = 0.5f, .m = 20.0f},
+                        .moves = {m0, m1, m2},
+                        .priors = {0.9f, 0.06f, 0.04f}}));
 
-  // Child under m0 has one reply; give m0 4 high-Q visits and then prove reply
-  // checkmates root (proving m0 lost for root with 5 total visits).
+  // Child under m0 has 5 legal replies: give the first 4 high-Q visits for
+  // root and then prove the 5th checkmates root (proving m0 lost for root with
+  // 5 total visits).
   PositionHistory h0 = root_history;
   h0.Append(m0);
-  ASSERT_TRUE(engine->InsertNode(MakeNodeKey(h0, 0),
-                                 {.leaf = {.q = 0.0f, .d = 0.5f, .m = 19.0f},
-                                  .moves = {reply},
-                                  .priors = {1.0f}}));
-  PositionHistory h0r = h0;
-  h0r.Append(reply);
-  const NodeKey k0r = MakeNodeKey(h0r, 0);
+  const auto h0_legal = h0.Last().GetBoard().GenerateLegalMoves();
+  ASSERT_GE(h0_legal.size(), 5u);
+  ASSERT_TRUE(SeedNode(*engine, MakeNodeKey(h0, 0),
+                       {.leaf = {.q = 0.0f, .d = 0.5f, .m = 19.0f},
+                        .moves = {h0_legal[0], h0_legal[1], h0_legal[2],
+                                  h0_legal[3], h0_legal[4]},
+                        .priors = {0.2f, 0.2f, 0.2f, 0.2f, 0.2f}}));
 
   Metrics metrics;
   for (int visit = 0; visit < 5; ++visit) {
     const auto batch = GatherOne(*engine, root, metrics);
     ASSERT_EQ(batch.leaves.size(), 1u);
+    ASSERT_EQ(batch.leaves[0].path.size(), 2u);
     ASSERT_EQ(batch.leaves[0].path.front().move, m0);
-    const bool is_prove = (visit == 4);
-    if (is_prove) {
-      NodeEval mate_eval;
-      mate_eval.terminal = TerminalKind::kCheckmate;
-      mate_eval.leaf = TerminalValue(TerminalKind::kCheckmate);
-      ASSERT_TRUE(engine->InsertNode(k0r, mate_eval));
-      BackupLeaf(*engine, batch.leaves[0], mate_eval.leaf, metrics,
-                 TerminalKind::kCheckmate);
+    if (visit == 4) {
+      ASSERT_TRUE(PublishLeafValue(*engine, batch.leaves[0],
+                                   TerminalValue(TerminalKind::kCheckmate),
+                                   metrics, TerminalKind::kCheckmate));
     } else {
-      BackupLeaf(*engine, batch.leaves[0], {.q = 0.9f, .d = 0.0f, .m = 18.0f},
-                 metrics);
+      ASSERT_TRUE(PublishLeafValue(*engine, batch.leaves[0],
+                                   {.q = 0.9f, .d = 0.0f, .m = 18.0f},
+                                   metrics));
     }
   }
 
@@ -2017,15 +2177,17 @@ TEST(Lc5PuctTest, GetNodeSummaryIgnoresProvenLostEdgeUnderStickyEndgames) {
   // visit.
   PositionHistory h1 = root_history;
   h1.Append(m1);
-  ASSERT_TRUE(engine->InsertNode(MakeNodeKey(h1, 0),
-                                 {.leaf = {.q = 0.0f, .d = 0.4f, .m = 20.0f},
-                                  .moves = {reply},
-                                  .priors = {1.0f}}));
+  const auto h1_legal = h1.Last().GetBoard().GenerateLegalMoves();
+  ASSERT_GE(h1_legal.size(), 2u);
+  ASSERT_TRUE(SeedNode(*engine, MakeNodeKey(h1, 0),
+                       {.leaf = {.q = 0.0f, .d = 0.4f, .m = 20.0f},
+                        .moves = {h1_legal[0], h1_legal[1]},
+                        .priors = {0.6f, 0.4f}}));
   for (int visit = 0; visit < 3; ++visit) {
     const auto batch = GatherOne(*engine, root, metrics);
     ASSERT_EQ(batch.leaves.size(), 1u);
-    BackupLeaf(*engine, batch.leaves[0], {.q = 0.0f, .d = 0.4f, .m = 20.0f},
-               metrics);
+    ASSERT_TRUE(PublishLeafValue(*engine, batch.leaves[0],
+                                 {.q = 0.0f, .d = 0.4f, .m = 20.0f}, metrics));
   }
 
   const NodeSummary sticky_summary = engine->GetNodeSummary(root.key);
@@ -2067,10 +2229,10 @@ TEST(Lc5PuctTest, GatherBatchAccountsAllCollisionsWhenRoundExhaustsBudget) {
   const Move m1 = Move::White({kFileD, kRank2}, {kFileD, kRank4});
   const Move m2 = Move::White({kFileC, kRank2}, {kFileC, kRank4});
 
-  ASSERT_TRUE(engine->InsertNode(root.key,
-                                 {.leaf = {.q = 0.0f, .d = 0.5f, .m = 20.0f},
-                                  .moves = {m0, m1, m2},
-                                  .priors = {0.4f, 0.35f, 0.25f}}));
+  ASSERT_TRUE(SeedNode(*engine, root.key,
+                       {.leaf = {.q = 0.0f, .d = 0.5f, .m = 20.0f},
+                        .moves = {m0, m1, m2},
+                        .priors = {0.4f, 0.35f, 0.25f}}));
 
   absl::flat_hash_set<NodeKey> in_flight_keys;
   for (const Move move : {m0, m1, m2}) {
@@ -2130,8 +2292,9 @@ TEST(Lc5PuctTest, GatherBatchInlineCacheHitSortsPriorsAndBacksUpOutOfOrder) {
   const VisitOrigin root{.key = MakeNodeKey(root_history, 0),
                          .history = root_history};
   const Move move = Move::White({kFileE, kRank2}, {kFileE, kRank4});
-  ASSERT_TRUE(engine->InsertNode(
-      root.key, {.leaf = {.q = 0.0f}, .moves = {move}, .priors = {1.0f}}));
+  ASSERT_TRUE(
+      SeedNode(*engine, root.key,
+               {.leaf = {.q = 0.0f}, .moves = {move}, .priors = {1.0f}}));
 
   PositionHistory child_history = root_history;
   child_history.Append(move);
@@ -2187,8 +2350,9 @@ TEST(Lc5PuctTest, GatherBatchInlineInsertRejectionCancelsPathWithoutSpinning) {
   const VisitOrigin root{.key = MakeNodeKey(root_history, 0),
                          .history = root_history};
   const Move move = Move::White({kFileE, kRank2}, {kFileE, kRank4});
-  ASSERT_TRUE(engine->InsertNode(
-      root.key, {.leaf = {.q = 0.0f}, .moves = {move}, .priors = {1.0f}}));
+  ASSERT_TRUE(
+      SeedNode(*engine, root.key,
+               {.leaf = {.q = 0.0f}, .moves = {move}, .priors = {1.0f}}));
 
   PositionHistory child_history = root_history;
   child_history.Append(move);
@@ -2200,11 +2364,11 @@ TEST(Lc5PuctTest, GatherBatchInlineInsertRejectionCancelsPathWithoutSpinning) {
 
     LeafSubmitResult SubmitLeaf(const PendingLeaf& leaf,
                                 NodeEval& eval) override {
-      // Simulate another writer inserting the node before PublishEvaluatedLeaf.
-      EXPECT_TRUE(engine_.InsertNode(
-          leaf.key, {.leaf = {.q = 0.5f},
-                     .moves = {eval.moves.front()},
-                     .priors = {1.0f}}));
+      // Simulate another writer publishing the node before the gatherer does.
+      EXPECT_TRUE(SeedNode(engine_, leaf.key,
+                           {.leaf = {.q = 0.5f},
+                            .moves = {eval.moves.front()},
+                            .priors = {1.0f}}));
       eval.leaf = {.q = -0.9f};
       eval.priors.assign(eval.moves.size(), 1.0f / eval.moves.size());
       return LeafSubmitResult::kCacheHit;
@@ -2246,9 +2410,9 @@ TEST(Lc5PuctTest, GatherBatchMidRoundStopReleasesRemainingStackFrames) {
                          .history = root_history};
   const Move m0 = Move::White({kFileE, kRank2}, {kFileE, kRank4});
   const Move m1 = Move::White({kFileD, kRank2}, {kFileD, kRank4});
-  ASSERT_TRUE(engine->InsertNode(root.key, {.leaf = {.q = 0.0f},
-                                            .moves = {m0, m1},
-                                            .priors = {0.5f, 0.5f}}));
+  ASSERT_TRUE(SeedNode(
+      *engine, root.key,
+      {.leaf = {.q = 0.0f}, .moves = {m0, m1}, .priors = {0.5f, 0.5f}}));
 
   // Give both root moves 1 visit and materialize their children so a multivisit
   // round pushes BOTH sibling frames onto dfs_stack_.
@@ -2256,12 +2420,11 @@ TEST(Lc5PuctTest, GatherBatchMidRoundStopReleasesRemainingStackFrames) {
   for (int i = 0; i < 2; ++i) {
     const auto b = GatherOne(*engine, root, metrics);
     ASSERT_EQ(b.leaves.size(), 1u);
-    ASSERT_TRUE(engine->InsertNode(
-        b.leaves[0].key,
-        {.leaf = {.q = 0.0f},
-         .moves = {b.leaves[0].eval.moves.front()},
-         .priors = {1.0f}}));
-    BackupLeaf(*engine, b.leaves[0], {.q = 0.0f}, metrics);
+    ASSERT_TRUE(PublishLeaf(*engine, b.leaves[0],
+                            {.leaf = {.q = 0.0f},
+                             .moves = {b.leaves[0].eval.moves.front()},
+                             .priors = {1.0f}},
+                            metrics));
   }
 
   class ImmediateStopSink final : public LeafSink {
@@ -2354,30 +2517,51 @@ TEST(Lc5PuctTest,
   const NodeKey gg_key = MakeNodeKey(gg_history, 0);
 
   Metrics metrics;
-  ASSERT_TRUE(engine->InsertNode(root.key, {.moves = {move_a, move_b},
-                                            .priors = {0.8f, 0.2f}}));
+  const uint64_t root_fp =
+      MakeReachabilityFingerprint(root_history.Last().GetBoard());
+  const uint64_t child_a_fp =
+      MakeReachabilityFingerprint(child_a_history.Last().GetBoard());
+  ASSERT_TRUE(SeedNode(*engine, root.key,
+                       {.moves = {move_a, move_b}, .priors = {0.8f, 0.2f}}));
   // Build root -> move_a to 25 visits so root's estimated_visits_to_change_best
-  // is well above 1.
+  // is well above 1, then evict child_a's temporary subtree and re-materialize
+  // child_a with unvisited children.
+  ASSERT_TRUE(SeedNode(*engine, child_a_key,
+                       {.leaf = {.q = -0.1f},
+                        .moves = {reply_0, reply_1},
+                        .priors = {0.8f, 0.2f}},
+                       root_fp));
   for (int i = 0; i < 25; ++i) {
     const auto b = GatherOne(*engine, root, metrics);
     ASSERT_EQ(b.leaves.size(), 1u);
-    BackupLeaf(*engine, b.leaves[0], {.q = -0.1f}, metrics);
+    const auto& leaf = b.leaves[0];
+    ASSERT_TRUE(PublishLeafValue(
+        *engine, leaf, ValueForLeafDepth({.q = -0.1f}, leaf.path.size() - 1),
+        metrics, TerminalKind::kNonTerminal, root_fp));
   }
+  const std::atomic<bool> is_stopping{false};
+  ASSERT_GE(engine->EvictUnreachable(root.key, child_a_fp, is_stopping), 1u);
   // Materialize child_a with unvisited reply_0 (0.8) and reply_1 (0.2):
   // at in_flight == 1, reply_0 (0.8 / 2 = 0.4) still beats reply_1 (0.2),
   // whereas upsizing reply_0 to in_flight == 4 would drop it to 0.16 < 0.2.
-  ASSERT_TRUE(engine->InsertNode(child_a_key, {.leaf = {.q = -0.1f},
-                                               .moves = {reply_0, reply_1},
-                                               .priors = {0.8f, 0.2f}}));
-  // Materialize grandchild with a heavily visited g0 (high max_limit).
-  ASSERT_TRUE(engine->InsertNode(grandchild.key, {.leaf = {.q = 0.0f},
-                                                  .moves = {g0, g1},
-                                                  .priors = {0.9f, 0.1f}}));
+  ASSERT_TRUE(SeedNode(*engine, child_a_key,
+                       {.leaf = {.q = -0.1f},
+                        .moves = {reply_0, reply_1},
+                        .priors = {0.8f, 0.2f}}));
+  // Materialize grandchild with a heavily visited g0 (high max_limit), then
+  // evict temporary leaves under g0 so gg_key is unmaterialized again.
+  ASSERT_TRUE(SeedNode(
+      *engine, grandchild.key,
+      {.leaf = {.q = 0.0f}, .moves = {g0, g1}, .priors = {0.9f, 0.1f}}));
   for (int i = 0; i < 20; ++i) {
     const auto b = GatherOne(*engine, grandchild, metrics);
     ASSERT_EQ(b.leaves.size(), 1u);
-    BackupLeaf(*engine, b.leaves[0], {.q = 0.0f}, metrics);
+    const auto& leaf = b.leaves[0];
+    ASSERT_TRUE(PublishLeafValue(
+        *engine, leaf, ValueForLeafDepth({.q = 0.0f}, leaf.path.size() - 1),
+        metrics, TerminalKind::kNonTerminal, root_fp));
   }
+  ASSERT_GE(engine->EvictUnreachable(root.key, child_a_fp, is_stopping), 1u);
 
   // Mark gg_key already in flight and gather 1 leaf (round_limit = 1).
   absl::flat_hash_set<NodeKey> in_flight_keys{gg_key};
@@ -2411,8 +2595,8 @@ TEST(Lc5PuctTest, GatherBatchReleasesAllReservationsWhenLeafSinkThrows) {
   const auto legal = root_h.Last().GetBoard().GenerateLegalMoves();
   const Move move_a = legal[0];
   const Move move_b = legal[1];
-  ASSERT_TRUE(engine->InsertNode(
-      root.key, {.moves = {move_a, move_b}, .priors = {0.6f, 0.4f}}));
+  ASSERT_TRUE(SeedNode(*engine, root.key,
+                       {.moves = {move_a, move_b}, .priors = {0.6f, 0.4f}}));
 
   auto gatherer = engine->CreateBatchGatherer(root);
   const BatchGatherConfig config{

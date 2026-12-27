@@ -113,16 +113,15 @@ struct PuctDag : PuctPolicy<PuctDag> {
   // resume cleanly after repetition splits or once a re-materialized child is
   // re-searched.
   static BackupValue BackupThroughEdge(Node<PuctDag>& node,
-                                       TriedEdge<PuctDag>& edge,
+                                       EdgeStats& edge_stats,
                                        const BackupValue& backup) {
     if (backup.is_repetition ||
-        (edge.stats.visits > 0 &&
-         backup.child_visits <= std::max<uint32_t>(1, edge.stats.visits / 2))) {
+        (edge_stats.visits > 0 &&
+         backup.child_visits <= std::max<uint32_t>(1, edge_stats.visits / 2))) {
       node.stats.Add(backup.value);
-      edge.stats.Add(backup.value);
+      edge_stats.Add(backup.value);
     } else {
       ValueStats& stats = node.stats;
-      ValueStats& edge_stats = edge.stats;
       const VisitValue& value = backup.value;
       const double n = static_cast<double>(edge_stats.visits++);
       const double total = static_cast<double>(++stats.visits);
@@ -143,7 +142,7 @@ struct PuctDag : PuctPolicy<PuctDag> {
       edge_stats.d = value.d;
       edge_stats.m = value.m;
     }
-    TightenEdgeBounds(node, edge, backup.bounds);
+    TightenEdgeBounds(node, edge_stats, backup.bounds);
     return MakeCurrentBackup(node);
   }
 };

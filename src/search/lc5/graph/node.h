@@ -65,6 +65,9 @@ struct Node;
 template <typename P>
 struct TriedEdge {
   TriedEdge() = default;
+  TriedEdge(const TriedEdge&) = default;
+  TriedEdge(TriedEdge&&) = default;
+  TriedEdge& operator=(const TriedEdge&) = delete;
 
   uint32_t in_flight() const { return in_flight_; }
 
@@ -72,6 +75,8 @@ struct TriedEdge {
 
  private:
   friend struct Node<P>;
+  TriedEdge& operator=(TriedEdge&&) = default;
+
   // Active reservations (in-flight leaves plus temporary gather-time collision
   // visits). Widened to uint32_t so large multivisit collision budgets cannot
   // overflow.
@@ -139,9 +144,12 @@ struct Node {
   std::span<const LegalEdge> edges() const {
     return {edges_data_.get(), edges_count_};
   }
-  std::span<TriedEdge<P>> tried() { return {tried_data_.get(), tried_count_}; }
-  std::span<const TriedEdge<P>> tried() const {
+  std::span<const TriedEdge<P>> tried() const noexcept {
     return {tried_data_.get(), tried_count_};
+  }
+  typename P::EdgeStats& tried_stats(size_t edge_index) noexcept {
+    assert(edge_index < tried_count_);
+    return tried_data_[edge_index].stats;
   }
 
   // Monotonically grows `tried_` to at least `min_count` (<= edges().size()).
@@ -156,9 +164,8 @@ struct Node {
                                                 ? size_t{2}
                                                 : size_t{tried_capacity_} * 2));
       auto next = std::make_unique<TriedEdge<P>[]>(new_capacity);
-      if (tried_count_ > 0) {
-        std::move(tried_data_.get(), tried_data_.get() + tried_count_,
-                  next.get());
+      for (size_t i = 0; i < tried_count_; ++i) {
+        next[i] = std::move(tried_data_[i]);
       }
       tried_data_ = std::move(next);
       tried_capacity_ = static_cast<uint8_t>(new_capacity);

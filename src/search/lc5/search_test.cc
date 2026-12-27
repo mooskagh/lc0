@@ -98,6 +98,14 @@ VisitOrigin Origin(std::string_view fen = ChessBoard::kStartposFen) {
   return {.key = MakeNodeKey(history, 7), .history = std::move(history)};
 }
 
+bool SeedNode(SearchAlgorithm& engine, NodeKey key, const NodeEval& eval,
+              uint64_t reachability_fp = kWildcardReachabilityFp) {
+  Metrics metrics;
+  LocalMetrics local_metrics(metrics);
+  return engine.PublishEvaluatedLeaf(
+      {.key = key, .reachability_fp = reachability_fp}, eval, local_metrics);
+}
+
 // Pre-inserts `root` with `count` non-terminal legal moves at uniform prior.
 // With FPU = 0 and positive backend leaf Q (negative at root), root visits fan
 // out 1-to-1 across the returned child origins in exact edge order.
@@ -121,8 +129,8 @@ std::vector<VisitOrigin> InsertUniformRootChildren(SearchAlgorithm& engine,
     children.push_back(std::move(child));
   }
   EXPECT_EQ(moves.size(), count);
-  EXPECT_TRUE(engine.InsertNode(
-      root.key,
+  EXPECT_TRUE(SeedNode(
+      engine, root.key,
       {.moves = moves,
        .priors = std::vector<float>(moves.size(), 1.0f / moves.size())}));
   return children;
@@ -650,8 +658,9 @@ TEST(Lc5SearchTest, NextBatchReselectsChildAfterBackup) {
   for (const bool child_bad_for_root : {true, false}) {
     SCOPED_TRACE(child_bad_for_root);
     auto engine = MakeTestEngine();
-    engine->InsertNode(root.key,
-                       {.moves = {moves[0], moves[1]}, .priors = {0.8f, 0.2f}});
+    ASSERT_TRUE(
+        SeedNode(*engine, root.key,
+                 {.moves = {moves[0], moves[1]}, .priors = {0.8f, 0.2f}}));
     ControlledBackend backend;
     // Positive child Q flips to negative on the root's edge.
     backend.q = child_bad_for_root ? 0.9f : -0.9f;
@@ -768,9 +777,10 @@ TEST(Lc5SearchTest, TwoFoldDrawBacksUpToRoot) {
   VisitOrigin cur = Origin();
   for (size_t i = 0; i < kNodes; ++i) {
     const Move move = cur.history.Last().GetBoard().GenerateLegalMoves()[0];
-    engine->InsertNode(cur.key, {.leaf = {.q = 0.5f, .d = 0.0f, .m = 10.0f},
-                                 .moves = {move},
-                                 .priors = {1.0f}});
+    ASSERT_TRUE(SeedNode(*engine, cur.key,
+                         {.leaf = {.q = 0.5f, .d = 0.0f, .m = 10.0f},
+                          .moves = {move},
+                          .priors = {1.0f}}));
     origins.push_back(cur);
     cur.history.Append(move);
     cur.key = MakeNodeKey(cur.history, 7);
@@ -778,18 +788,18 @@ TEST(Lc5SearchTest, TwoFoldDrawBacksUpToRoot) {
   struct RecordedLeaf {
     NodeKey key{};
     std::vector<PathStep> path{};
-    std::optional<size_t> first_two_fold_step_index{};
-    int two_fold_cycle_plies = 0;
+    TwoFoldContext two_fold{};
+    NodeEval eval{};
   };
   class RecordingLeafSink final : public LeafSink {
    public:
     LeafSubmitResult SubmitLeaf(const PendingLeaf& pending,
-                                NodeEval&) override {
+                                NodeEval& eval) override {
       leaves.push_back({
           .key = pending.key,
           .path = {pending.path.begin(), pending.path.end()},
-          .first_two_fold_step_index = pending.first_two_fold_step_index,
-          .two_fold_cycle_plies = pending.two_fold_cycle_plies,
+          .two_fold = pending.two_fold,
+          .eval = std::move(eval),
       });
       return LeafSubmitResult::kQueued;
     }
@@ -810,10 +820,14 @@ TEST(Lc5SearchTest, TwoFoldDrawBacksUpToRoot) {
   const auto& leaf = leaf_sink.leaves[0];
   ASSERT_EQ(leaf.path.size(), kNodes);
   EXPECT_EQ(leaf.key, cur.key);
+  NodeEval leaf_eval = leaf.eval;
+  leaf_eval.leaf = draw;
+  leaf_eval.priors.assign(leaf_eval.moves.size(),
+                          1.0f / leaf_eval.moves.size());
   LocalMetrics backup_metrics(metrics);
-  engine->BackupPath(leaf.path, draw, backup_metrics,
-                     TerminalKind::kNonTerminal, leaf.first_two_fold_step_index,
-                     leaf.two_fold_cycle_plies);
+  ASSERT_TRUE(engine->PublishEvaluatedLeaf(
+      {.key = leaf.key, .path = leaf.path, .two_fold = leaf.two_fold},
+      leaf_eval, backup_metrics));
 
   for (size_t i = 0; i < kNodes; ++i) {
     SCOPED_TRACE(i);
@@ -937,8 +951,8 @@ TEST(Lc5SearchTest, DrawByRuleRootPlaysLegalMoveEvenAfterReuse) {
       if (mode != Mode::kFresh) {
         // Materialize `root` as a non-root child first so it becomes an
         // edge-less draw-by-rule terminal stub.
-        ASSERT_TRUE(engine->InsertNode(parent.key,
-                                       {.moves = {move}, .priors = {1.0f}}));
+        ASSERT_TRUE(
+            SeedNode(*engine, parent.key, {.moves = {move}, .priors = {1.0f}}));
         RecordingResponder warmup;
         SearchSession parent_session(engine.get(), &backend, &warmup,
                                      TestSettings(), TimeManager::MoveBudget{},
@@ -1025,7 +1039,8 @@ TEST(Lc5SearchTest, BlockedBackendStopAndAbortDrainReservations) {
     const auto moves = root.history.Last().GetBoard().GenerateLegalMoves();
     // A 1-move root sends 1 leaf for its child while further visits in the
     // round collide and cancel before the batch is dispatched.
-    engine->InsertNode(root.key, {.moves = {moves[0]}, .priors = {1.0f}});
+    ASSERT_TRUE(
+        SeedNode(*engine, root.key, {.moves = {moves[0]}, .priors = {1.0f}}));
     SearchSession session(engine.get(), &backend, &responder, TestSettings(),
                           TimeManager::MoveBudget{}, root,
                           GoParams{.nodes = 4, .infinite = true},
@@ -1342,12 +1357,9 @@ TEST(Lc5SearchTest, AbortDuringRespondBestMoveDoesNotMutateTimeManager) {
         const VisitOrigin& root) override {
       return inner_->CreateBatchGatherer(root);
     }
-    void BackupPath(std::span<const PathStep> path, const VisitValue& value,
-                    LocalMetrics& metrics, TerminalKind terminal,
-                    std::optional<size_t> first_two_fold_step_index,
-                    int two_fold_cycle_plies) override {
-      inner_->BackupPath(path, value, metrics, terminal,
-                         first_two_fold_step_index, two_fold_cycle_plies);
+    bool PublishEvaluatedLeaf(const EvaluatedLeaf& leaf, const NodeEval& eval,
+                              LocalMetrics& metrics) override {
+      return inner_->PublishEvaluatedLeaf(leaf, eval, metrics);
     }
     void CancelPath(std::span<const PathStep> path) override {
       inner_->CancelPath(path);
@@ -1362,10 +1374,6 @@ TEST(Lc5SearchTest, AbortDuringRespondBestMoveDoesNotMutateTimeManager) {
     }
     size_t GetGraphSize() const override { return inner_->GetGraphSize(); }
     void PrepareRoot(NodeKey root) override { inner_->PrepareRoot(root); }
-    bool InsertNode(NodeKey key, const NodeEval& eval,
-                    uint64_t reachability_fp) override {
-      return inner_->InsertNode(key, eval, reachability_fp);
-    }
     size_t EvictUnreachable(NodeKey keep, uint64_t root_fp,
                             const std::atomic<bool>& is_stopping) override {
       return inner_->EvictUnreachable(keep, root_fp, is_stopping);
@@ -1545,7 +1553,8 @@ TEST(Lc5SearchTest, ThinkingInfoEmittedOnDepthSeldepthAndBestMoveChanges) {
   // Equal priors break ties to m0 first, and keep m1 ahead once m0 gets one bad
   // evaluation instead of m0's higher prior reclaiming the lead before the
   // 10ms controller poll.
-  engine->InsertNode(root.key, {.moves = {m0, m1}, .priors = {0.5f, 0.5f}});
+  ASSERT_TRUE(
+      SeedNode(*engine, root.key, {.moves = {m0, m1}, .priors = {0.5f, 0.5f}}));
 
   // Pause at input 2 before Fill() so visit 1's backup is reported first, then
   // switch q so visit 2 flips the root's best move well before the 1s timer.
@@ -1732,8 +1741,10 @@ TEST(Lc5SearchTest, EvictionWorkerSkipsEmptyAndDuplicateTargetsAndInvalidates) {
         const VisitOrigin&) override {
       return nullptr;
     }
-    void BackupPath(std::span<const PathStep>, const VisitValue&, LocalMetrics&,
-                    TerminalKind, std::optional<size_t>, int) override {}
+    bool PublishEvaluatedLeaf(const EvaluatedLeaf&, const NodeEval&,
+                              LocalMetrics&) override {
+      return false;
+    }
     void CancelPath(std::span<const PathStep>) override {}
     void FillThinkingInfo(const VisitOrigin&, ThinkingInfo&) const override {}
     NodeSummary GetNodeSummary(NodeKey) const override { return {}; }
@@ -1741,9 +1752,6 @@ TEST(Lc5SearchTest, EvictionWorkerSkipsEmptyAndDuplicateTargetsAndInvalidates) {
       return graph_size_.load(std::memory_order_relaxed);
     }
     void PrepareRoot(NodeKey) override {}
-    bool InsertNode(NodeKey, const NodeEval&, uint64_t) override {
-      return false;
-    }
     size_t EvictUnreachable(NodeKey, uint64_t root_fp,
                             const std::atomic<bool>& is_stopping) override {
       {
@@ -1997,7 +2005,8 @@ TEST(Lc5SearchTest, CollisionBudgetFlushesForcedLineAndFillsBroadBatch) {
     const auto root = Origin();
     const Move only_move =
         root.history.Last().GetBoard().GenerateLegalMoves()[0];
-    engine->InsertNode(root.key, {.moves = {only_move}, .priors = {1.0f}});
+    ASSERT_TRUE(
+        SeedNode(*engine, root.key, {.moves = {only_move}, .priors = {1.0f}}));
     auto settings = TestSettings();
     settings.minibatch_size = 32;
     SearchSession session(engine.get(), &backend, &responder, settings,
@@ -2021,8 +2030,8 @@ TEST(Lc5SearchTest, ReusedForcedRootStopsImmediatelyWithoutEvaluating) {
   const auto root = Origin();
   const Move only_move =
       root.history.Last().GetBoard().GenerateLegalMoves()[0];
-  ASSERT_TRUE(engine->InsertNode(root.key,
-                                 {.moves = {only_move}, .priors = {1.0f}}));
+  ASSERT_TRUE(
+      SeedNode(*engine, root.key, {.moves = {only_move}, .priors = {1.0f}}));
   SearchSession session(engine.get(), &backend, &responder, TestSettings(),
                         TimeManager::MoveBudget{}, root, GoParams{.nodes = 10},
                         std::chrono::steady_clock::now());
@@ -2220,7 +2229,7 @@ TEST(Lc5SearchTest, DeepPathLeavesUseFlatPathStorageCleanly) {
     }
     ASSERT_TRUE(is_found);
     ASSERT_TRUE(
-        engine->InsertNode(current.key, {.moves = {chosen}, .priors = {1.0f}}));
+        SeedNode(*engine, current.key, {.moves = {chosen}, .priors = {1.0f}}));
     seen_hashes.insert(next.key.hash);
     current = std::move(next);
   }

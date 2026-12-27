@@ -115,10 +115,11 @@ concept GraphPolicy =
     std::default_initializable<typename P::BackupValue> &&
     std::movable<typename P::BackupValue> &&
     requires(
-        const Node<P>& const_node, Node<P>& node, TriedEdge<P>& edge,
-        const typename P::EdgeStats& edge_stats,
-        const typename P::Params& params, const typename P::BackupValue& backup,
-        const NodeEval& eval, int visits_to_distribute, int& max_limit_io,
+        const Node<P>& const_node, Node<P>& node,
+        const typename P::EdgeStats& const_edge_stats,
+        typename P::EdgeStats& edge_stats, const typename P::Params& params,
+        const typename P::BackupValue& backup, const NodeEval& eval,
+        int visits_to_distribute, int& max_limit_io,
         uint64_t remaining_playouts, std::vector<BatchEdgePick<P>>& picks_out) {
       { P::MakeNodeStats(eval) } -> std::same_as<typename P::NodeStats>;
       { P::BackupTerminal(node) } -> std::same_as<typename P::BackupValue>;
@@ -126,14 +127,14 @@ concept GraphPolicy =
         P::TryBackupProven(node, params)
       } -> std::same_as<std::optional<typename P::BackupValue>>;
       {
-        P::GetDivergentChildBackup(const_node, edge_stats, params)
+        P::GetDivergentChildBackup(const_node, const_edge_stats, params)
       } -> std::same_as<std::optional<typename P::BackupValue>>;
       {
         P::PickEdgesForBatch(const_node, params, visits_to_distribute,
                              max_limit_io, remaining_playouts, picks_out)
       } -> std::same_as<void>;
       {
-        P::BackupThroughEdge(node, edge, backup)
+        P::BackupThroughEdge(node, edge_stats, backup)
       } -> std::same_as<typename P::BackupValue>;
     };
 
@@ -355,7 +356,7 @@ typename P::BackupValue GameGraph<P>::BackupThroughEdgeByIndex(
   absl::MutexLock lock(shard.mutex);
   Node& node = FindOrAssert(shard.nodes, key);
   node.ReleaseEdge(edge_index, /*delta=*/1);
-  return P::BackupThroughEdge(node, node.tried()[edge_index], backup);
+  return P::BackupThroughEdge(node, node.tried_stats(edge_index), backup);
 }
 
 template <GraphPolicy P>

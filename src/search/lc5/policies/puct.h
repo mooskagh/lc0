@@ -212,14 +212,14 @@ struct PuctPolicy {
                                      const Params& params);
 
  protected:
-  // Tightens `edge`'s bounds with `bounds` and, if they changed, recomputes
-  // `node`'s bounds from its edges.
-  static void TightenEdgeBounds(Node<Self>& node, TriedEdge<Self>& edge,
+  // Tightens `edge_stats`'s bounds with `bounds` and, if they changed,
+  // recomputes `node`'s bounds from its edges.
+  static void TightenEdgeBounds(Node<Self>& node, EdgeStats& edge_stats,
                                 const GameResultBounds& bounds) {
     assert(!node.edges().empty());
-    const GameResultBounds tightened = edge.stats.bounds.Tighten(bounds);
-    if (edge.stats.bounds != tightened) {
-      edge.stats.bounds = tightened;
+    const GameResultBounds tightened = edge_stats.bounds.Tighten(bounds);
+    if (edge_stats.bounds != tightened) {
+      edge_stats.bounds = tightened;
       node.stats.bounds = ComputeBoundsFromEdges(node);
     }
   }

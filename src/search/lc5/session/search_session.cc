@@ -160,8 +160,7 @@ class SessionLeafSink final : public LeafSink {
     batch_.path_steps.insert(batch_.path_steps.end(), pending.path.begin(),
                              pending.path.end());
     leaf.is_root = pending.is_root;
-    leaf.first_two_fold_step_index = pending.first_two_fold_step_index;
-    leaf.two_fold_cycle_plies = pending.two_fold_cycle_plies;
+    leaf.two_fold = pending.two_fold;
     in_flight_keys_.insert(pending.key);
     return LeafSubmitResult::kQueued;
   }
@@ -561,10 +560,12 @@ void SearchSession::FinishCompletedBatch(GatheredBatch& batch) {
   LocalMetrics batch_metrics(metrics_);
   for (const auto& leaf : batch.leaves) {
     in_flight_keys_.erase(leaf.key);
-    if (PublishEvaluatedLeaf(*algorithm_, leaf.key, leaf.eval,
-                             leaf.reachability_fp, batch.PathFor(leaf),
-                             leaf.first_two_fold_step_index,
-                             leaf.two_fold_cycle_plies, batch_metrics)) {
+    if (algorithm_->PublishEvaluatedLeaf(
+            {.key = leaf.key,
+             .path = batch.PathFor(leaf),
+             .reachability_fp = leaf.reachability_fp,
+             .two_fold = leaf.two_fold},
+            leaf.eval, batch_metrics)) {
       if (leaf.is_root) is_root_materialized = true;
       ++completed_count;
     }

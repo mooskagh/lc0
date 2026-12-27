@@ -55,11 +55,11 @@ struct TestPolicy : PuctPolicy<TestPolicy> {
   }
 
   static BackupValue BackupThroughEdge(Node<TestPolicy>& node,
-                                       TriedEdge<TestPolicy>& edge,
+                                       EdgeStats& edge_stats,
                                        const BackupValue& backup) {
     node.stats.Add(backup.value);
-    edge.stats.Add(backup.value);
-    TightenEdgeBounds(node, edge, backup.bounds);
+    edge_stats.Add(backup.value);
+    TightenEdgeBounds(node, edge_stats, backup.bounds);
     return {backup.value.Parent(), node.stats.bounds.Parent()};
   }
 };
@@ -68,6 +68,10 @@ using Graph = GameGraph<TestPolicy>;
 using BatchSelectResult = lc5::BatchSelectResult<TestPolicy>;
 using BatchEdgePick = lc5::BatchEdgePick<TestPolicy>;
 static_assert(std::is_trivially_copyable_v<TriedEdge<TestPolicy>>);
+static_assert(std::is_copy_constructible_v<TriedEdge<TestPolicy>>);
+static_assert(std::is_move_constructible_v<TriedEdge<TestPolicy>>);
+static_assert(!std::is_copy_assignable_v<TriedEdge<TestPolicy>>);
+static_assert(!std::is_move_assignable_v<TriedEdge<TestPolicy>>);
 static_assert(sizeof(TriedEdge<TestPolicy>) == 24);
 static_assert(sizeof(Node<TestPolicy>) == 56);
 static_assert(sizeof(std::pair<const NodeKey, Node<TestPolicy>>) == 64);
@@ -1047,10 +1051,10 @@ TEST(Lc5GraphTest, NonPrefixEdgeReservationExpandsTriedCleanly) {
       return {.value = value.Parent(), .bounds = node.stats.bounds.Parent()};
     }
     static BackupValue BackupThroughEdge(Node<NonPrefixPolicy>& node,
-                                         TriedEdge<NonPrefixPolicy>& edge,
+                                         EdgeStats& edge_stats,
                                          const BackupValue& backup) {
       node.stats.Add(backup.value);
-      edge.stats.Add(backup.value);
+      edge_stats.Add(backup.value);
       return {backup.value.Parent(), node.stats.bounds.Parent()};
     }
   };
@@ -1122,10 +1126,10 @@ TEST(Lc5GraphTest, CustomNonValueStatsPolicyWorksWithGameGraph) {
       return std::nullopt;
     }
     static BackupValue BackupThroughEdge(Node<CustomPolicy>& node,
-                                         TriedEdge<CustomPolicy>& edge,
+                                         EdgeStats& edge_stats,
                                          const BackupValue& backup) {
       ++node.stats.sample_count;
-      ++edge.stats.traversal_count;
+      ++edge_stats.traversal_count;
       node.stats.is_pinned |= backup.is_pin;
       return backup;
     }
@@ -1242,11 +1246,11 @@ TEST(Lc5GraphTest, SelectEdgesForBatchReturnsDivergedWithoutReserving) {
       return {.value = value.Parent(), .bounds = node.stats.bounds.Parent()};
     }
     static BackupValue BackupThroughEdge(Node<DivergingPolicy>& node,
-                                         TriedEdge<DivergingPolicy>& edge,
+                                         EdgeStats& edge_stats,
                                          const BackupValue& backup) {
       node.stats.Add(backup.value);
-      edge.stats.Add(backup.value);
-      TightenEdgeBounds(node, edge, backup.bounds);
+      edge_stats.Add(backup.value);
+      TightenEdgeBounds(node, edge_stats, backup.bounds);
       return {backup.value.Parent(), node.stats.bounds.Parent()};
     }
   };
@@ -1346,10 +1350,10 @@ TEST(Lc5GraphTest, SelectEdgesForBatchAppliesMixedMultiEdgeReservations) {
       return {.value = value.Parent(), .bounds = node.stats.bounds.Parent()};
     }
     static BackupValue BackupThroughEdge(Node<MixedPicksPolicy>& node,
-                                         TriedEdge<MixedPicksPolicy>& edge,
+                                         EdgeStats& edge_stats,
                                          const BackupValue& backup) {
       node.stats.Add(backup.value);
-      edge.stats.Add(backup.value);
+      edge_stats.Add(backup.value);
       return {backup.value.Parent(), node.stats.bounds.Parent()};
     }
   };

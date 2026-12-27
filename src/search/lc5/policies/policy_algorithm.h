@@ -92,19 +92,21 @@ class PolicyAlgorithm final : public SearchAlgorithm {
   std::unique_ptr<BatchGatherer> CreateBatchGatherer(
       const VisitOrigin& root) override;
 
-  void BackupPath(
-      std::span<const PathStep> path, const VisitValue& value,
-      LocalMetrics& metrics, TerminalKind terminal,
-      std::optional<size_t> first_two_fold_step_index = std::nullopt,
-      int two_fold_cycle_plies = 0) override {
-    if (terminal != TerminalKind::kNonTerminal) {
+  bool PublishEvaluatedLeaf(const EvaluatedLeaf& leaf, const NodeEval& eval,
+                            LocalMetrics& metrics) override {
+    if (!graph_.InsertNode(leaf.key, eval, leaf.reachability_fp)) {
+      ++metrics.publications_rejected_count;
+      ReleasePathInFlight(leaf.path, /*visit_count=*/1);
+      return false;
+    }
+    ++metrics.graph_nodes_created_count;
+    if (eval.terminal != TerminalKind::kNonTerminal) {
       ++metrics.terminal_visits_count;
     }
-    BackupPathSteps(path, P::MakeInsertedLeafBackup(value, terminal),
-                    /*leaf_steps_count=*/0,
-                    {.first_step_index = first_two_fold_step_index,
-                     .cycle_plies = two_fold_cycle_plies},
-                    metrics);
+    BackupPathSteps(leaf.path,
+                    P::MakeInsertedLeafBackup(eval.leaf, eval.terminal),
+                    /*leaf_steps_count=*/0, leaf.two_fold, metrics);
+    return true;
   }
 
   void CancelPath(std::span<const PathStep> path) override {
@@ -161,11 +163,6 @@ class PolicyAlgorithm final : public SearchAlgorithm {
 
   void PrepareRoot(NodeKey root) override { graph_.EraseDrawByRuleNode(root); }
 
-  bool InsertNode(NodeKey key, const NodeEval& eval,
-                  uint64_t reachability_fp = kWildcardReachabilityFp) override {
-    return graph_.InsertNode(key, eval, reachability_fp);
-  }
-
   size_t EvictUnreachable(NodeKey keep, uint64_t root_fp,
                           const std::atomic<bool>& is_stopping) override {
     if (graph_.Size() == 0) return 0;
@@ -173,10 +170,6 @@ class PolicyAlgorithm final : public SearchAlgorithm {
   }
 
  private:
-  struct TwoFoldContext {
-    std::optional<size_t> first_step_index{};
-    int cycle_plies = 0;
-  };
   class PolicyBatchGatherer;
 
   static constexpr size_t kMaxPvLength = 256;
@@ -554,8 +547,7 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
           .path = full_path_,
           .history = &scratch_history_,
           .is_root = is_root,
-          .first_two_fold_step_index = two_fold.first_step_index,
-          .two_fold_cycle_plies = two_fold.cycle_plies,
+          .two_fold = two_fold,
       };
       const LeafSubmitResult result = state.leaf_sink.SubmitLeaf(pending, eval);
 
@@ -573,11 +565,13 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
       assert(result == LeafSubmitResult::kCacheHit);
     }
 
-    const bool is_published = PublishEvaluatedLeaf(
-        algorithm_, node_key, eval,
-        MakeReachabilityFingerprint(scratch_history_.Last().GetBoard()),
-        full_path_, two_fold.first_step_index, two_fold.cycle_plies,
-        state.local_metrics);
+    const bool is_published = algorithm_.PublishEvaluatedLeaf(
+        {.key = node_key,
+         .path = full_path_,
+         .reachability_fp =
+             MakeReachabilityFingerprint(scratch_history_.Last().GetBoard()),
+         .two_fold = two_fold},
+        eval, state.local_metrics);
     state.active_visits_count = 0;
     if (is_published) {
       ++state.stats.out_of_order_completed_count;

@@ -105,6 +105,15 @@ struct BatchGatherStats {
   size_t out_of_order_completed_count = 0;
 };
 
+// In-search two-fold repetition context along a selection path: when
+// `first_step_index` is set, real values back up below that ply and a
+// path-local repetition draw is substituted above it (unless proven under
+// StickyEndgames).
+struct TwoFoldContext {
+  std::optional<size_t> first_step_index{};
+  int cycle_plies = 0;
+};
+
 // Unmaterialized non-terminal leaf handed from BatchGatherer::GatherBatch to
 // LeafSink::SubmitLeaf. Views (`path`, `history`) are valid only for the
 // duration of the SubmitLeaf call.
@@ -113,10 +122,16 @@ struct PendingLeaf {
   std::span<const PathStep> path{};
   const PositionHistory* history = nullptr;
   bool is_root = false;
-  // Path depth (`path.size()`) of the first in-search two-fold repetition
-  // encountered along `path`.
-  std::optional<size_t> first_two_fold_step_index{};
-  int two_fold_cycle_plies = 0;
+  TwoFoldContext two_fold{};
+};
+
+// Evaluated leaf metadata handed to SearchAlgorithm::PublishEvaluatedLeaf.
+// `path` is empty when publishing an unparented root node.
+struct EvaluatedLeaf {
+  NodeKey key{};
+  std::span<const PathStep> path{};
+  uint64_t reachability_fp = kWildcardReachabilityFp;
+  TwoFoldContext two_fold{};
 };
 
 enum class LeafSubmitResult : uint8_t {
@@ -187,16 +202,13 @@ class SearchAlgorithm {
   // changes `HistoryKeyLength`.
   virtual std::unique_ptr<BatchGatherer> CreateBatchGatherer(
       const VisitOrigin& root) = 0;
-  // Backs up `value` along `path` after InsertNode (O(1) per ply via
-  // edge_index), releasing all edge reservations. When
-  // `first_two_fold_step_index` is set, real values back up below that ply and
-  // a path-local repetition draw is substituted above it (unless proven under
-  // StickyEndgames).
-  virtual void BackupPath(
-      std::span<const PathStep> path, const VisitValue& value,
-      LocalMetrics& metrics, TerminalKind terminal,
-      std::optional<size_t> first_two_fold_step_index = std::nullopt,
-      int two_fold_cycle_plies = 0) = 0;
+  // Atomically installs `eval` at `leaf.key` (counting `eval.leaf` as its first
+  // visit) and backs up along `leaf.path` (releasing all edge reservations), or
+  // records a rejected publication and cancels `leaf.path` if `leaf.key` is
+  // already materialized. Returns true if the node was inserted and backed up.
+  virtual bool PublishEvaluatedLeaf(const EvaluatedLeaf& leaf,
+                                    const NodeEval& eval,
+                                    LocalMetrics& metrics) = 0;
   // Releases all edge reservations on `path` (O(1) per ply via edge_index)
   // without committing a visit.
   virtual void CancelPath(std::span<const PathStep> path) = 0;
@@ -210,35 +222,11 @@ class SearchAlgorithm {
   virtual size_t GetGraphSize() const = 0;
   // Drops `root` if it is an unexpanded draw-by-rule stub; called while idle.
   virtual void PrepareRoot(NodeKey root) = 0;
-  // Inserts a node from `eval` (counting `eval.leaf` as its first visit).
-  // Returns false if already present.
-  virtual bool InsertNode(
-      NodeKey key, const NodeEval& eval,
-      uint64_t reachability_fp = kWildcardReachabilityFp) = 0;
   // Globally sweeps unreserved non-`keep` nodes provably unreachable from
   // `root_fp` and compacts sparse shards. Stops promptly if `is_stopping`
   // becomes true.
   virtual size_t EvictUnreachable(NodeKey keep, uint64_t root_fp,
                                   const std::atomic<bool>& is_stopping) = 0;
 };
-
-// Installs `eval` at `key` and backs up along `path`, or records a rejected
-// publication and cancels `path` if `key` is already materialized. Returns true
-// if the node was inserted and backed up.
-inline bool PublishEvaluatedLeaf(
-    SearchAlgorithm& algorithm, NodeKey key, const NodeEval& eval,
-    uint64_t reachability_fp, std::span<const PathStep> path,
-    std::optional<size_t> first_two_fold_step_index, int two_fold_cycle_plies,
-    LocalMetrics& metrics) {
-  if (!algorithm.InsertNode(key, eval, reachability_fp)) {
-    ++metrics.publications_rejected_count;
-    algorithm.CancelPath(path);
-    return false;
-  }
-  ++metrics.graph_nodes_created_count;
-  algorithm.BackupPath(path, eval.leaf, metrics, eval.terminal,
-                       first_two_fold_step_index, two_fold_cycle_plies);
-  return true;
-}
 
 }  // namespace lczero::lc5
