@@ -29,6 +29,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <charconv>
 #include <condition_variable>
@@ -54,6 +55,7 @@
 #include "search/lc5/search_algorithm.h"
 #include "search/lc5/session/search_session.h"
 #include "search/lc5/time_manager.h"
+#include "utils/exception.h"
 
 namespace lczero::lc5 {
 namespace {
@@ -770,14 +772,17 @@ TEST(Lc5SearchTest, StickyEndgamesPlaysMateAndStopsEarly) {
 }
 
 TEST(Lc5SearchTest, TwoFoldDrawBacksUpToRoot) {
-  // Path: 4 materialized nodes, then an unmaterialized leaf skipped on backup.
-  constexpr size_t kNodes = 4;
-  const VisitValue draw{.q = 0.0f, .d = 1.0f, .m = 0.0f};
+  // Path: 1. Nf3 Nf6 2. Ng1 Ng8 repeats startpos at ply 4 (cycle = 4).
+  const std::array<Move, 4> cycle_moves = {
+      Move::White({kFileG, kRank1}, {kFileF, kRank3}),
+      Move::White({kFileG, kRank1}, {kFileF, kRank3}),
+      Move::White({kFileF, kRank3}, {kFileG, kRank1}),
+      Move::White({kFileF, kRank3}, {kFileG, kRank1}),
+  };
   auto engine = MakeTestEngine();
   std::vector<VisitOrigin> origins;
   VisitOrigin cur = Origin();
-  for (size_t i = 0; i < kNodes; ++i) {
-    const Move move = cur.history.Last().GetBoard().GenerateLegalMoves()[0];
+  for (const Move move : cycle_moves) {
     ASSERT_TRUE(SeedNode(*engine, cur.key,
                          {.leaf = {.q = 0.5f, .d = 0.0f, .m = 10.0f},
                           .moves = {move},
@@ -786,6 +791,9 @@ TEST(Lc5SearchTest, TwoFoldDrawBacksUpToRoot) {
     cur.history.Append(move);
     cur.key = MakeNodeKey(cur.history, 7);
   }
+  ASSERT_EQ(cur.history.Last().GetRepetitions(), 1);
+  ASSERT_EQ(cur.history.Last().GetPliesSincePrevRepetition(), 4);
+
   struct RecordedLeaf {
     NodeKey key{};
     std::vector<PathStep> path{};
@@ -819,18 +827,27 @@ TEST(Lc5SearchTest, TwoFoldDrawBacksUpToRoot) {
       ->GatherBatch(config, leaf_sink, metrics);
   ASSERT_EQ(leaf_sink.leaves.size(), 1u);
   const auto& leaf = leaf_sink.leaves[0];
-  ASSERT_EQ(leaf.path.size(), kNodes);
+  ASSERT_EQ(leaf.path.size(), cycle_moves.size());
   EXPECT_EQ(leaf.key, cur.key);
+  ASSERT_TRUE(leaf.two_fold.first_step_index.has_value());
+  EXPECT_EQ(*leaf.two_fold.first_step_index, 4u);
+  EXPECT_EQ(leaf.two_fold.cycle_plies, 4);
+
+  // Publish a strongly non-draw leaf value: in-search two-fold substitution
+  // must replace it with a repetition draw along the entire path to the root.
   NodeEval leaf_eval = leaf.eval;
-  leaf_eval.leaf = draw;
+  leaf_eval.leaf = {.q = 0.9f, .d = 0.0f, .m = 20.0f};
   leaf_eval.priors.assign(leaf_eval.moves.size(),
                           1.0f / leaf_eval.moves.size());
-  LocalMetrics backup_metrics(metrics);
-  ASSERT_TRUE(engine->PublishEvaluatedLeaf(
-      {.key = leaf.key, .path = leaf.path, .two_fold = leaf.two_fold},
-      leaf_eval, backup_metrics));
+  {
+    LocalMetrics backup_metrics(metrics);
+    ASSERT_TRUE(engine->PublishEvaluatedLeaf(
+        {.key = leaf.key, .path = leaf.path, .two_fold = leaf.two_fold},
+        leaf_eval, backup_metrics));
+  }
+  EXPECT_EQ(metrics.two_fold_visits_count.load(), 1u);
 
-  for (size_t i = 0; i < kNodes; ++i) {
+  for (size_t i = 0; i < cycle_moves.size(); ++i) {
     SCOPED_TRACE(i);
     const NodeSummary stats = engine->GetNodeSummary(origins[i].key);
     ASSERT_TRUE(stats.materialized);
@@ -1376,8 +1393,9 @@ TEST(Lc5SearchTest, AbortDuringRespondBestMoveDoesNotMutateTimeManager) {
     }
     size_t GetGraphSize() const override { return inner_->GetGraphSize(); }
     void PrepareRoot(NodeKey root) override { inner_->PrepareRoot(root); }
-    size_t EvictUnreachable(NodeKey keep, uint64_t root_fp,
-                            const std::atomic<bool>& is_stopping) override {
+    EvictionResult EvictUnreachable(
+        NodeKey keep, uint64_t root_fp,
+        const std::atomic<bool>& is_stopping) override {
       return inner_->EvictUnreachable(keep, root_fp, is_stopping);
     }
 
@@ -1617,7 +1635,10 @@ TEST(Lc5SearchTest, MultiMoveUnreachableEviction) {
     const uint64_t fp0 =
         MakeReachabilityFingerprint(pos0.history.Last().GetBoard());
     const std::atomic<bool> is_stopping{false};
-    EXPECT_EQ(engine->EvictUnreachable(pos0.key, fp0, is_stopping), 0u);
+    const EvictionResult no_evict =
+        engine->EvictUnreachable(pos0.key, fp0, is_stopping);
+    EXPECT_EQ(no_evict.evicted_count, 0u);
+    EXPECT_TRUE(no_evict.is_completed);
 
     const auto pos1 =
         Origin("rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq - 0 1");
@@ -1629,7 +1650,10 @@ TEST(Lc5SearchTest, MultiMoveUnreachableEviction) {
     s1.Wait();
     const uint64_t fp1 =
         MakeReachabilityFingerprint(pos1.history.Last().GetBoard());
-    EXPECT_GT(engine->EvictUnreachable(pos1.key, fp1, is_stopping), 0u);
+    const EvictionResult swept =
+        engine->EvictUnreachable(pos1.key, fp1, is_stopping);
+    EXPECT_GT(swept.evicted_count, 0u);
+    EXPECT_TRUE(swept.is_completed);
     EXPECT_FALSE(engine->GetNodeSummary(pos0.key).materialized);
     EXPECT_TRUE(engine->GetNodeSummary(pos1.key).materialized);
     ExpectNoLeakedReservations(*engine);
@@ -1754,8 +1778,9 @@ TEST(Lc5SearchTest, EvictionWorkerSkipsEmptyAndDuplicateTargetsAndInvalidates) {
       return graph_size_.load(std::memory_order_relaxed);
     }
     void PrepareRoot(NodeKey) override {}
-    size_t EvictUnreachable(NodeKey, uint64_t root_fp,
-                            const std::atomic<bool>& is_stopping) override {
+    EvictionResult EvictUnreachable(
+        NodeKey, uint64_t root_fp,
+        const std::atomic<bool>& is_stopping) override {
       {
         std::lock_guard lock(mutex_);
         swept_fps_.push_back(root_fp);
@@ -1765,8 +1790,9 @@ TEST(Lc5SearchTest, EvictionWorkerSkipsEmptyAndDuplicateTargetsAndInvalidates) {
         while (!is_stopping.load(std::memory_order_acquire)) {
           std::this_thread::yield();
         }
+        return {.evicted_count = 0, .is_completed = false};
       }
-      return 0;
+      return {.evicted_count = 0, .is_completed = true};
     }
 
     void SetGraphSize(size_t size) {
@@ -1812,11 +1838,10 @@ TEST(Lc5SearchTest, EvictionWorkerSkipsEmptyAndDuplicateTargetsAndInvalidates) {
   EXPECT_EQ(spy.SweepCount(), 0u);
 
   // Advancing to a new fingerprint triggers a single sweep and records kFp1 as
-  // clean.
+  // clean, even if Pause() is called immediately after EvictUnreachable
+  // returns.
   worker.SetTarget({.algorithm = &spy, .keep = NodeKey{3}, .root_fp = kFp1});
   ASSERT_TRUE(spy.WaitForSweepCount(1u));
-  // Let the worker finish recording `swept_` after EvictUnreachable returns.
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
   worker.Pause();
   EXPECT_EQ(spy.LastSweptFp(), kFp1);
 
@@ -1836,7 +1861,6 @@ TEST(Lc5SearchTest, EvictionWorkerSkipsEmptyAndDuplicateTargetsAndInvalidates) {
   spy.SetBlockOnSweep(false);
   worker.SetTarget({.algorithm = &spy, .keep = NodeKey{3}, .root_fp = kFp1});
   ASSERT_TRUE(spy.WaitForSweepCount(3u));
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
   worker.Pause();
   EXPECT_EQ(spy.SweepCount(), 3u);
   EXPECT_EQ(spy.LastSweptFp(), kFp1);
@@ -2253,6 +2277,152 @@ TEST(Lc5SearchTest, DeepPathLeavesUseFlatPathStorageCleanly) {
   EXPECT_GE(CommentMetric(responder.thinking.back(), "bak_steps"), kChainDepth);
   EXPECT_EQ(CommentMetric(responder.thinking.back(), "created"), 4u);
   ExpectNoLeakedReservations(*engine);
+}
+
+TEST(Lc5SearchTest, Lc5EngineAdaptiveTimeManagementMultiMoveAndSmartPruning) {
+  // Backend with a dominant first-move prior so adaptive smart pruning stops
+  // move 2 cleanly well before the hard time cap.
+  class SkewedPriorBackend final : public Backend {
+   public:
+    BackendAttributes GetAttributes() const override {
+      return {.has_mlh = true,
+              .has_wdl = true,
+              .runs_on_cpu = true,
+              .suggested_num_search_threads = 1,
+              .recommended_batch_size = 8,
+              .maximum_batch_size = 8};
+    }
+    std::unique_ptr<BackendComputation> CreateComputation() override {
+      return std::make_unique<Computation>();
+    }
+
+   private:
+    class Computation final : public BackendComputation {
+     public:
+      size_t UsedBatchSize() const override { return pending_.size(); }
+      AddInputResult AddInput(const EvalPosition& /*pos*/,
+                              EvalResultPtr result) override {
+        pending_.push_back(result);
+        return ENQUEUED_FOR_EVAL;
+      }
+      void ComputeBlocking() override {
+        for (const EvalResultPtr& result : pending_) {
+          *result.q = 0.0f;
+          *result.d = 0.5f;
+          *result.m = 20.0f;
+          if (!result.p.empty()) {
+            const float rest =
+                result.p.size() > 1
+                    ? 0.001f / static_cast<float>(result.p.size() - 1)
+                    : 0.0f;
+            absl::c_fill(result.p, rest);
+            result.p[0] = result.p.size() > 1 ? 0.999f : 1.0f;
+          }
+        }
+      }
+
+     private:
+      std::vector<EvalResultPtr> pending_;
+    };
+  };
+
+  OptionsParser parser;
+  Settings::Populate(&parser);
+  PopulatePolicyOptions(&parser);
+  parser.SetUciOption("EvalThreads", "1");
+  parser.SetUciOption("MinibatchSize", "8");
+  parser.SetUciOption("MoveOverheadMs", "0");
+  parser.SetUciOption("SmartPruningFactor", "4.0");
+
+  SkewedPriorBackend backend;
+  RecordingResponder responder;
+  Lc5Engine engine(&responder, &parser.GetOptionsDict());
+  engine.SetBackend(&backend);
+
+  // Move 1: timed game first move capped by nodes so TimeManager::Finish()
+  // commits cross-move state (clearing first-move flag and seeding EMA NPS).
+  GameState state{.startpos = Position::FromFen(ChessBoard::kStartposFen),
+                  .moves = {}};
+  engine.SetPosition(state);
+  engine.StartClock();
+  engine.StartSearch(GoParams{.wtime = 5'000, .btime = 5'000, .nodes = 300});
+  engine.WaitSearch();
+  ASSERT_EQ(responder.bestmoves.size(), 1u);
+
+  // Move 2: adaptive TimeManager mode with no node cap; dominant prior triggers
+  // smart pruning early stop well below the 1750 ms hard cap.
+  const Move move1 = responder.bestmoves[0].bestmove;
+  Move reply = Move::White({kFileE, kRank7}, {kFileE, kRank5});
+  reply.Flip();
+  state.moves = {move1, reply};
+  engine.SetPosition(state);
+  const auto move2_start = std::chrono::steady_clock::now();
+  engine.StartClock();
+  engine.StartSearch(GoParams{.wtime = 5'000, .btime = 5'000, .movestogo = 10});
+  engine.WaitSearch();
+  const auto move2_elapsed = std::chrono::steady_clock::now() - move2_start;
+
+  ASSERT_EQ(responder.bestmoves.size(), 2u);
+  EXPECT_LT(move2_elapsed, std::chrono::milliseconds(1500));
+  ASSERT_FALSE(responder.thinking.empty());
+  const auto& final = responder.thinking.back();
+  EXPECT_GT(final.nodes, 256);
+  EXPECT_GT(CommentMetric(final, "completed_batches"), 0u);
+  EXPECT_TRUE(final.comment.ends_with(" final"));
+}
+
+TEST(Lc5SearchTest, Lc5EngineSetBackendClearsGraphEvenForSamePointer) {
+  OptionsParser parser;
+  Settings::Populate(&parser);
+  PopulatePolicyOptions(&parser);
+  parser.SetUciOption("EvalThreads", "1");
+
+  ControlledBackend backend;
+  RecordingResponder responder;
+  Lc5Engine engine(&responder, &parser.GetOptionsDict());
+  engine.SetBackend(&backend);
+
+  const GameState state{.startpos = Position::FromFen(ChessBoard::kStartposFen),
+                        .moves = {}};
+  engine.SetPosition(state);
+  engine.StartSearch(GoParams{.nodes = 20});
+  engine.WaitSearch();
+  EXPECT_EQ(responder.thinking.back().nodes, 20);
+  ASSERT_GE(CommentMetric(responder.thinking.back(), "graph"), 20u);
+
+  // Re-searching without re-setting backend reuses the existing graph.
+  engine.SetPosition(state);
+  engine.StartSearch(GoParams{.nodes = 1});
+  engine.WaitSearch();
+  EXPECT_EQ(responder.thinking.back().nodes, 21);
+
+  // Calling SetBackend with the exact same pointer must drop the graph.
+  engine.SetBackend(&backend);
+  engine.SetPosition(state);
+  engine.StartSearch(GoParams{.nodes = 5});
+  engine.WaitSearch();
+  const auto& after_reset = responder.thinking.back();
+  EXPECT_EQ(after_reset.nodes, 5);
+  EXPECT_EQ(CommentMetric(after_reset, "graph"), 5u);
+  EXPECT_EQ(CommentMetric(after_reset, "created"), 5u);
+}
+
+TEST(Lc5SearchTest, Lc5EngineStartSearchRejectsUnsupportedGoParams) {
+  OptionsParser parser;
+  Settings::Populate(&parser);
+  PopulatePolicyOptions(&parser);
+
+  ControlledBackend backend;
+  RecordingResponder responder;
+  Lc5Engine engine(&responder, &parser.GetOptionsDict());
+  engine.SetBackend(&backend);
+  engine.SetPosition(GameState{
+      .startpos = Position::FromFen(ChessBoard::kStartposFen), .moves = {}});
+
+  EXPECT_THROW(engine.StartSearch(GoParams{.depth = 5}), Exception);
+  EXPECT_THROW(engine.StartSearch(GoParams{.mate = 3}), Exception);
+  EXPECT_THROW(engine.StartSearch(GoParams{.searchmoves = {"e2e4"}}),
+               Exception);
 }
 
 }  // namespace

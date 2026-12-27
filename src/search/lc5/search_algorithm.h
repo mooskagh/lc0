@@ -125,6 +125,12 @@ struct PendingLeaf {
   TwoFoldContext two_fold{};
 };
 
+// Outcome of a single SearchAlgorithm::EvictUnreachable sweep.
+struct EvictionResult {
+  size_t evicted_count = 0;
+  bool is_completed = false;
+};
+
 // Evaluated leaf metadata handed to SearchAlgorithm::PublishEvaluatedLeaf.
 // `path` is empty when publishing an unparented root node.
 struct EvaluatedLeaf {
@@ -224,9 +230,9 @@ class SearchAlgorithm {
   virtual void PrepareRoot(NodeKey root) = 0;
   // Globally sweeps unreserved non-`keep` nodes provably unreachable from
   // `root_fp` and compacts sparse shards. Stops promptly if `is_stopping`
-  // becomes true.
-  virtual size_t EvictUnreachable(NodeKey keep, uint64_t root_fp,
-                                  const std::atomic<bool>& is_stopping) = 0;
+  // becomes true; `is_completed` is true only if all shards finished.
+  virtual EvictionResult EvictUnreachable(
+      NodeKey keep, uint64_t root_fp, const std::atomic<bool>& is_stopping) = 0;
 };
 
 }  // namespace lczero::lc5

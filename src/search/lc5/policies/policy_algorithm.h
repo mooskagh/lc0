@@ -166,10 +166,14 @@ class PolicyAlgorithm final : public SearchAlgorithm {
 
   void PrepareRoot(NodeKey root) override { graph_.EraseDrawByRuleNode(root); }
 
-  size_t EvictUnreachable(NodeKey keep, uint64_t root_fp,
-                          const std::atomic<bool>& is_stopping) override {
-    if (graph_.Size() == 0) return 0;
-    return graph_.EvictUnreachableNodes(keep, root_fp, is_stopping);
+  EvictionResult EvictUnreachable(
+      NodeKey keep, uint64_t root_fp,
+      const std::atomic<bool>& is_stopping) override {
+    if (graph_.Size() == 0) return {.evicted_count = 0, .is_completed = true};
+    const auto result =
+        graph_.EvictUnreachableNodes(keep, root_fp, is_stopping);
+    return {.evicted_count = result.evicted_count,
+            .is_completed = result.is_completed};
   }
 
  private:

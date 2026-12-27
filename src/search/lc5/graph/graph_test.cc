@@ -398,9 +398,10 @@ TEST(Lc5GraphTest, DuplicatePublicationDoesNotDisturbExistingNode) {
   graph.ReleaseEdgeInFlight(key, picks[0].edge_index, 1);
 
   const std::atomic<bool> is_stopping{false};
-  ASSERT_EQ(
-      graph.EvictUnreachableNodes(/*keep=*/NodeKey{999}, fp_e4, is_stopping),
-      1u);
+  const auto evicted =
+      graph.EvictUnreachableNodes(/*keep=*/NodeKey{999}, fp_e4, is_stopping);
+  ASSERT_EQ(evicted.evicted_count, 1u);
+  EXPECT_TRUE(evicted.is_completed);
   EXPECT_FALSE(HasNode(graph, key));
   EXPECT_TRUE(graph.InsertNode(key, replacement));
 
@@ -548,17 +549,23 @@ TEST(Lc5GraphTest, SizeCountsEvalInsertionAndSuccessfulErasure) {
   EXPECT_EQ(graph.Size(), 1u);
   EXPECT_FALSE(graph.InsertNode(key, eval, fp_start));
   EXPECT_EQ(graph.Size(), 1u);
-  EXPECT_EQ(graph.EvictUnreachableNodes(key, fp_e4, is_stopping), 0u);
+  EXPECT_EQ(graph.EvictUnreachableNodes(key, fp_e4, is_stopping).evicted_count,
+            0u);
   EXPECT_EQ(graph.Size(), 1u);
-  EXPECT_EQ(graph.EvictUnreachableNodes(NodeKey{999}, fp_e4, is_stopping), 1u);
+  EXPECT_EQ(graph.EvictUnreachableNodes(NodeKey{999}, fp_e4, is_stopping)
+                .evicted_count,
+            1u);
   EXPECT_EQ(graph.Size(), 0u);
-  EXPECT_EQ(graph.EvictUnreachableNodes(NodeKey{999}, fp_e4, is_stopping), 0u);
+  EXPECT_EQ(graph.EvictUnreachableNodes(NodeKey{999}, fp_e4, is_stopping)
+                .evicted_count,
+            0u);
   EXPECT_EQ(graph.Size(), 0u);
   EXPECT_TRUE(graph.InsertNode(key, eval, fp_start));
   EXPECT_EQ(graph.Size(), 1u);
   EXPECT_TRUE(graph.InsertNode(NodeKey{456}, eval, fp_start));
   EXPECT_EQ(graph.Size(), 2u);
-  EXPECT_EQ(graph.EvictUnreachableNodes(key, fp_e4, is_stopping), 1u);
+  EXPECT_EQ(graph.EvictUnreachableNodes(key, fp_e4, is_stopping).evicted_count,
+            1u);
   EXPECT_EQ(graph.Size(), 1u);
 }
 
@@ -577,14 +584,18 @@ TEST(Lc5GraphTest, ClearResetsSizeAndAllowsReuse) {
   EXPECT_EQ(graph.Size(), 32u);
   graph.Clear();
   EXPECT_EQ(graph.Size(), 0u);
-  EXPECT_EQ(graph.EvictUnreachableNodes(NodeKey{999}, fp_e4, is_stopping), 0u);
+  EXPECT_EQ(graph.EvictUnreachableNodes(NodeKey{999}, fp_e4, is_stopping)
+                .evicted_count,
+            0u);
   graph.Clear();
   EXPECT_EQ(graph.Size(), 0u);
   EXPECT_TRUE(graph.InsertNode(NodeKey{0}, eval, fp_start));
   EXPECT_EQ(graph.Size(), 1u);
   graph.InsertNode(NodeKey{1}, eval, fp_start);
   EXPECT_EQ(graph.Size(), 2u);
-  EXPECT_EQ(graph.EvictUnreachableNodes(NodeKey{1}, fp_e4, is_stopping), 1u);
+  EXPECT_EQ(
+      graph.EvictUnreachableNodes(NodeKey{1}, fp_e4, is_stopping).evicted_count,
+      1u);
   EXPECT_EQ(graph.Size(), 1u);
   graph.Clear();
   EXPECT_EQ(graph.Size(), 0u);
@@ -859,9 +870,10 @@ TEST(Lc5GraphTest, EvictUnreachableNodesSkipsReservedNodes) {
             BatchSelectResult::kEdgesPicked);
   EXPECT_EQ(graph.ReadNode(reserved, &Graph::Node::in_flight), 1u);
   const std::atomic<bool> is_stopping{false};
-  EXPECT_EQ(
-      graph.EvictUnreachableNodes(/*keep=*/NodeKey{999}, fp_e4, is_stopping),
-      1u);
+  const auto evicted =
+      graph.EvictUnreachableNodes(/*keep=*/NodeKey{999}, fp_e4, is_stopping);
+  EXPECT_EQ(evicted.evicted_count, 1u);
+  EXPECT_TRUE(evicted.is_completed);
   EXPECT_FALSE(HasNode(graph, idle));
   EXPECT_TRUE(HasNode(graph, reserved));
   EXPECT_EQ(graph.Size(), 1u);
@@ -884,7 +896,9 @@ TEST(Lc5GraphTest, EvictUnreachableNodesErasesInPlaceAndProtectsKeep) {
   graph.BackupThroughEdgeByIndex(multi_visit, picks[0].edge_index, {});
 
   const std::atomic<bool> is_stopping{false};
-  EXPECT_EQ(graph.EvictUnreachableNodes(keep, fp_e4, is_stopping), 2u);
+  const auto evicted = graph.EvictUnreachableNodes(keep, fp_e4, is_stopping);
+  EXPECT_EQ(evicted.evicted_count, 2u);
+  EXPECT_TRUE(evicted.is_completed);
   EXPECT_FALSE(HasNode(graph, one_visit));
   EXPECT_FALSE(HasNode(graph, multi_visit));
   EXPECT_TRUE(HasNode(graph, keep));
@@ -903,6 +917,9 @@ TEST(Lc5GraphTest, ReachabilityFingerprintZeroFalseNegativesAndPrecision) {
       "1n2k3/P7/8/8/8/8/7p/4K1N1 b - - 0 1",
       "4k3/8/8/8/8/8/8/R3KB1R w KQ - 0 1",
       "4k3/8/8/4r3/8/8/8/3QKB2 b - - 0 1",
+      // Chess960 with asymmetric non-standard rook files and all castling
+      // rights immediately legal for both sides.
+      "r1k1r3/pppppppp/8/8/8/8/PPPPPPPP/1RK2R2 w BFae - 0 1",
   };
   for (const std::string_view fen : fens) {
     SCOPED_TRACE(fen);
@@ -997,9 +1014,10 @@ TEST(Lc5GraphTest, EvictUnreachableNodesSweepsAcrossAllShards) {
   }
 
   const std::atomic<bool> is_stopping{false};
-  EXPECT_EQ(graph.EvictUnreachableNodes(/*keep=*/NodeKey{kDeadCount}, fp_e4,
-                                        is_stopping),
-            kDeadCount);
+  const auto evicted = graph.EvictUnreachableNodes(/*keep=*/NodeKey{kDeadCount},
+                                                   fp_e4, is_stopping);
+  EXPECT_EQ(evicted.evicted_count, kDeadCount);
+  EXPECT_TRUE(evicted.is_completed);
   EXPECT_EQ(graph.Size(), kLiveCount);
 
   for (uint64_t i = 0; i < kDeadCount; ++i) {
@@ -1024,11 +1042,15 @@ TEST(Lc5GraphTest, EvictUnreachableNodesSweepsAndRespectsStopFlag) {
   ASSERT_TRUE(graph.InsertNode(live, eval, fp_e4));
 
   std::atomic<bool> is_stopping{true};
-  EXPECT_EQ(graph.EvictUnreachableNodes(live, fp_e4, is_stopping), 0u);
+  const auto stopped = graph.EvictUnreachableNodes(live, fp_e4, is_stopping);
+  EXPECT_EQ(stopped.evicted_count, 0u);
+  EXPECT_FALSE(stopped.is_completed);
   EXPECT_EQ(graph.Size(), kDeadCount + 1);
 
   is_stopping.store(false);
-  EXPECT_EQ(graph.EvictUnreachableNodes(live, fp_e4, is_stopping), kDeadCount);
+  const auto resumed = graph.EvictUnreachableNodes(live, fp_e4, is_stopping);
+  EXPECT_EQ(resumed.evicted_count, kDeadCount);
+  EXPECT_TRUE(resumed.is_completed);
   EXPECT_EQ(graph.Size(), 1u);
   EXPECT_TRUE(HasNode(graph, live));
 }
@@ -1218,9 +1240,10 @@ TEST(Lc5GraphTest, CustomNonValueStatsPolicyWorksWithGameGraph) {
   EXPECT_EQ(sample_count(pinned_key), 2u);
 
   const std::atomic<bool> is_stopping{false};
-  EXPECT_EQ(
-      graph.EvictUnreachableNodes(/*keep=*/NodeKey{999}, fp_e4, is_stopping),
-      1u);
+  const auto evicted =
+      graph.EvictUnreachableNodes(/*keep=*/NodeKey{999}, fp_e4, is_stopping);
+  EXPECT_EQ(evicted.evicted_count, 1u);
+  EXPECT_TRUE(evicted.is_completed);
   EXPECT_TRUE(HasNode(graph, pinned_key));
   EXPECT_FALSE(HasNode(graph, terminal_key));
 }
@@ -1436,13 +1459,16 @@ TEST(Lc5GraphTest, EvictUnreachableNodesWildcardAndSparseShardCompaction) {
 
   const std::atomic<bool> is_stopping{false};
   // Wildcard root fingerprint must return early without erasing any node.
-  EXPECT_EQ(graph.EvictUnreachableNodes(keep, kWildcardReachabilityFp,
-                                        is_stopping),
-            0u);
+  const auto wildcard =
+      graph.EvictUnreachableNodes(keep, kWildcardReachabilityFp, is_stopping);
+  EXPECT_EQ(wildcard.evicted_count, 0u);
+  EXPECT_TRUE(wildcard.is_completed);
   EXPECT_EQ(graph.Size(), kDeadCount + 1);
 
   // Full sweep evicts all dead nodes and compacts sparse shards cleanly.
-  EXPECT_EQ(graph.EvictUnreachableNodes(keep, fp_e4, is_stopping), kDeadCount);
+  const auto swept = graph.EvictUnreachableNodes(keep, fp_e4, is_stopping);
+  EXPECT_EQ(swept.evicted_count, kDeadCount);
+  EXPECT_TRUE(swept.is_completed);
   EXPECT_EQ(graph.Size(), 1u);
   EXPECT_TRUE(HasNode(graph, keep));
   EXPECT_FALSE(HasNode(graph, NodeKey{1}));
@@ -1476,7 +1502,10 @@ TEST(Lc5GraphTest, EvictUnreachableNodesCompactsAlreadyEmptyBloatedShards) {
 
   // Subsequent sweep must hit and compact the empty bloated shards cleanly.
   const std::atomic<bool> is_stopping{false};
-  EXPECT_EQ(graph.EvictUnreachableNodes(NodeKey{1}, fp_e4, is_stopping), 0u);
+  const auto swept =
+      graph.EvictUnreachableNodes(NodeKey{1}, fp_e4, is_stopping);
+  EXPECT_EQ(swept.evicted_count, 0u);
+  EXPECT_TRUE(swept.is_completed);
   EXPECT_EQ(graph.Size(), 0u);
 
   // Compacted shards remain usable for subsequent insertions.
@@ -1493,37 +1522,56 @@ TEST(Lc5GraphTest, EvictUnreachableNodesMidSweepStopAndResume) {
   const uint64_t fp_e4 =
       FpOf("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1");
 
-  // Use a large shard population so `EvictUnreachableNodes` hits both shard
-  // boundaries and mid-shard `scanned_count & 0xff == 0` checks while stopping.
-  constexpr uint64_t kDeadCount = 40000;
-  for (uint64_t i = 0; i < kDeadCount; ++i) {
-    ASSERT_TRUE(graph.InsertNode(NodeKey{i + 1}, eval, fp_start));
+  // Multiplicative inverse of GameGraph's Fibonacci shard hash mod 2^64, so
+  // `make_shard_key(shard, i)` deterministically lands in `shard`.
+  constexpr uint64_t kInvFibHash = 0xf1de83e19937733dull;
+  const auto make_shard_key = [](uint64_t shard_index, uint64_t seq) {
+    return NodeKey{((shard_index << 54) + seq) * kInvFibHash};
+  };
+
+  // Place 1 dead node in shard 0, 1024 dead nodes (> 256 mid-shard check
+  // stride) in shard 1, and `keep` in shard 2.
+  constexpr size_t kShard1DeadCount = 1024;
+  constexpr size_t kDeadCount = 1 + kShard1DeadCount;
+  constexpr size_t kTotalNodesCount = kDeadCount + 1;
+  ASSERT_TRUE(graph.InsertNode(make_shard_key(0, 1), eval, fp_start));
+  const NodeKey shard1_first_key = make_shard_key(1, 1);
+  for (size_t i = 0; i < kShard1DeadCount; ++i) {
+    ASSERT_TRUE(graph.InsertNode(make_shard_key(1, i + 1), eval, fp_start));
   }
-  const NodeKey keep{kDeadCount + 1};
+  const NodeKey keep = make_shard_key(2, 1);
   ASSERT_TRUE(graph.InsertNode(keep, eval, fp_e4));
 
+  // Hold shard 1's lock via `ReadNode` while the sweeper clears shard 0 and
+  // enters shard 1, then request stop so the sweep halts cleanly mid-sweep
+  // (hitting the `(++scanned_count & 0xff) == 0` mid-shard stop check once
+  // shard 1's lock is released).
   std::atomic<bool> is_stopping{false};
-  std::atomic<bool> is_started{false};
-  size_t erased_first_count = 0;
-  std::thread sweeper([&] {
-    is_started.store(true, std::memory_order_release);
-    erased_first_count = graph.EvictUnreachableNodes(keep, fp_e4, is_stopping);
-  });
-  while (!is_started.load(std::memory_order_acquire)) {
-    std::this_thread::yield();
-  }
-  is_stopping.store(true, std::memory_order_release);
+  Graph::EvictionResult first{};
+  std::thread sweeper;
+  ASSERT_TRUE(graph.ReadNode(shard1_first_key, [&](const Graph::Node&) {
+    sweeper = std::thread(
+        [&] { first = graph.EvictUnreachableNodes(keep, fp_e4, is_stopping); });
+    while (graph.Size() == kTotalNodesCount) {
+      std::this_thread::yield();
+    }
+    for (int i = 0; i < 64; ++i) std::this_thread::yield();
+    is_stopping.store(true, std::memory_order_release);
+  }));
   sweeper.join();
 
-  EXPECT_LE(erased_first_count, kDeadCount);
-  EXPECT_EQ(graph.Size(), kDeadCount + 1 - erased_first_count);
+  EXPECT_FALSE(first.is_completed);
+  EXPECT_GT(first.evicted_count, 0u);
+  EXPECT_LT(first.evicted_count, kDeadCount);
+  EXPECT_EQ(graph.Size(), kTotalNodesCount - first.evicted_count);
   EXPECT_TRUE(HasNode(graph, keep));
 
   // Resuming with `is_stopping = false` cleans up every remaining dead node.
   is_stopping.store(false, std::memory_order_release);
-  const size_t erased_second_count =
+  const Graph::EvictionResult second =
       graph.EvictUnreachableNodes(keep, fp_e4, is_stopping);
-  EXPECT_EQ(erased_first_count + erased_second_count, kDeadCount);
+  EXPECT_TRUE(second.is_completed);
+  EXPECT_EQ(first.evicted_count + second.evicted_count, kDeadCount);
   EXPECT_EQ(graph.Size(), 1u);
   EXPECT_TRUE(HasNode(graph, keep));
 }

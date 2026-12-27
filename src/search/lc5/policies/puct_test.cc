@@ -134,10 +134,11 @@ std::unique_ptr<SearchAlgorithm> MakeConfiguredEngine(
   return engine;
 }
 
-VisitOrigin StartOrigin() {
+VisitOrigin StartOrigin(int history_key_length = 7) {
   PositionHistory history;
   history.Reset(Position::FromFen(ChessBoard::kStartposFen));
-  return {.key = MakeNodeKey(history, 7), .history = std::move(history)};
+  return {.key = MakeNodeKey(history, history_key_length),
+          .history = std::move(history)};
 }
 
 size_t PickOneEdge(
@@ -453,6 +454,30 @@ TEST(Lc5PuctTest, TightenEdgeBoundsIsMonotonic) {
   TestPolicy::TightenEdgeBounds(node, edge_stats, WithPlies(kWin, 1));
   EXPECT_EQ(edge_stats.bounds, WithPlies(kWin, 1));
   EXPECT_EQ(node.stats.bounds, WithPlies(kWin, 1));
+
+  // Contradictory incoming bounds do not overwrite an existing proof.
+  TestPolicy::TightenEdgeBounds(node, edge_stats, WithPlies(kLoss, 1));
+  TestPolicy::TightenEdgeBounds(node, edge_stats, kDraw);
+  EXPECT_EQ(edge_stats.bounds, WithPlies(kWin, 1));
+  EXPECT_EQ(node.stats.bounds, WithPlies(kWin, 1));
+
+  // Proven losses are also monotonic: unproven, longer, and contradictory
+  // bounds are ignored, while shorter loss plies tighten the edge bound.
+  Node loss_node = MakeBoundedNode(1, {GameResultBounds{}});
+  ValueStats& loss_stats = loss_node.tried_stats(0);
+  TestPolicy::TightenEdgeBounds(loss_node, loss_stats, WithPlies(kLoss, 5));
+  EXPECT_EQ(loss_stats.bounds, WithPlies(kLoss, 5));
+  EXPECT_EQ(loss_node.stats.bounds, WithPlies(kLoss, 5));
+
+  TestPolicy::TightenEdgeBounds(loss_node, loss_stats, GameResultBounds{});
+  TestPolicy::TightenEdgeBounds(loss_node, loss_stats, WithPlies(kLoss, 7));
+  TestPolicy::TightenEdgeBounds(loss_node, loss_stats, WithPlies(kWin, 1));
+  EXPECT_EQ(loss_stats.bounds, WithPlies(kLoss, 5));
+  EXPECT_EQ(loss_node.stats.bounds, WithPlies(kLoss, 5));
+
+  TestPolicy::TightenEdgeBounds(loss_node, loss_stats, WithPlies(kLoss, 3));
+  EXPECT_EQ(loss_stats.bounds, WithPlies(kLoss, 3));
+  EXPECT_EQ(loss_node.stats.bounds, WithPlies(kLoss, 3));
 }
 
 TEST(Lc5PuctTest, MakeInsertedLeafBackupBuildsParentFrameForAllTerminals) {
@@ -1026,7 +1051,10 @@ TEST(Lc5PuctTest, BothPoliciesKeepProvenBoundsAcrossLooserBackups) {
     // Evict and re-materialize `child` as unproven, then send both repetition
     // and non-terminal (unproven) backups through the proven edge.
     const std::atomic<bool> is_stopping{false};
-    ASSERT_EQ(engine->EvictUnreachable(root.key, child_fp, is_stopping), 1u);
+    const EvictionResult evicted =
+        engine->EvictUnreachable(root.key, child_fp, is_stopping);
+    ASSERT_EQ(evicted.evicted_count, 1u);
+    EXPECT_TRUE(evicted.is_completed);
     ASSERT_TRUE(SeedNode(*engine, child.key,
                          {.leaf = {.q = 0.0f},
                           .moves = {reply_0, reply_1},
@@ -1050,7 +1078,7 @@ TEST(Lc5PuctTest, PuctDagEvictedChildBlendsIncrementallyUntilCaughtUp) {
   // When an evicted high-visit child is re-materialized with 1 visit (and again
   // on visit #2), PuctDag must blend incrementally instead of overwriting all N
   // prior edge visits with the noisy 1-visit raw eval.
-  const VisitOrigin root = StartOrigin();
+  const VisitOrigin root = StartOrigin(/*history_key_length=*/0);
   const Move move_a = M(kFileA, kFileA);
   VisitOrigin child = root;
   child.history.Append(move_a);
@@ -1088,7 +1116,10 @@ TEST(Lc5PuctTest, PuctDagEvictedChildBlendsIncrementallyUntilCaughtUp) {
   // -> -0.9 for root). Both visit #1 (insert) and visit #2 (child_visits=2 <=
   // edge_visits/2=5) must blend incrementally, keeping root score strongly > 0.
   const std::atomic<bool> is_stopping{false};
-  ASSERT_GE(engine->EvictUnreachable(root.key, child_fp, is_stopping), 1u);
+  const EvictionResult evicted =
+      engine->EvictUnreachable(root.key, child_fp, is_stopping);
+  ASSERT_GE(evicted.evicted_count, 1u);
+  EXPECT_TRUE(evicted.is_completed);
   ASSERT_FALSE(engine->GetNodeSummary(child.key).materialized);
   const auto b1 = GatherOne(*engine, root, metrics);
   ASSERT_EQ(b1.leaves.size(), 1u);
@@ -1305,7 +1336,7 @@ TEST(Lc5PuctTest, PuctDagEvictedChildWithLooserBoundsDoesNotSpinOrClearProof) {
   // Proven parent bound survives child eviction + unproven re-materialization
   // without spinning or losing `decided` (both when `child.visits <=
   // edge.visits` and after `child.visits > edge.visits`).
-  const VisitOrigin root = StartOrigin();
+  const VisitOrigin root = StartOrigin(/*history_key_length=*/0);
   const Move move_a = M(kFileA, kFileA);
   VisitOrigin child = root;
   child.history.Append(move_a);
@@ -1341,7 +1372,10 @@ TEST(Lc5PuctTest, PuctDagEvictedChildWithLooserBoundsDoesNotSpinOrClearProof) {
 
   // Evict `child` and `mate_leaf`, then re-materialize `child` as unproven.
   const std::atomic<bool> is_stopping{false};
-  ASSERT_EQ(engine->EvictUnreachable(root.key, child_fp, is_stopping), 2u);
+  const EvictionResult evicted =
+      engine->EvictUnreachable(root.key, child_fp, is_stopping);
+  ASSERT_EQ(evicted.evicted_count, 2u);
+  EXPECT_TRUE(evicted.is_completed);
   ASSERT_TRUE(
       SeedNode(*engine, child.key,
                {.leaf = {.q = 0.0f}, .moves = {reply}, .priors = {1.0f}}));
@@ -1684,7 +1718,10 @@ TEST(Lc5PuctTest, GatherBatchUpsizesAncestorCollisionsAndCancelsBeforeReturn) {
     }
   }
   const std::atomic<bool> is_stopping{false};
-  ASSERT_GE(engine->EvictUnreachable(root.key, child_a_fp, is_stopping), 1u);
+  const EvictionResult evicted =
+      engine->EvictUnreachable(root.key, child_a_fp, is_stopping);
+  ASSERT_GE(evicted.evicted_count, 1u);
+  EXPECT_TRUE(evicted.is_completed);
   ASSERT_TRUE(SeedNode(*engine, child_a.key,
                        {.leaf = {.q = -0.1f},
                         .moves = {reply_0, reply_1},
@@ -1747,6 +1784,8 @@ TEST(Lc5PuctTest, GatherBatchRespectsOutOfOrderEvalCap) {
   EXPECT_EQ(stats.out_of_order_completed_count, 5u);
   EXPECT_EQ(engine->GetNodeSummary(root.key).visits, 5u);
   EXPECT_TRUE(in_flight_keys.empty());
+  EXPECT_EQ(metrics.collision_events_count.load(), 0u);
+  EXPECT_EQ(metrics.collision_visits_count.load(), 0u);
 
   // 0 clamps to 1 so terminal/proven/cached subtrees cannot stall.
   BatchGatherConfig zero_ooo_config = config;
@@ -1757,6 +1796,8 @@ TEST(Lc5PuctTest, GatherBatchRespectsOutOfOrderEvalCap) {
   EXPECT_TRUE(zero_ooo_sink.leaves.empty());
   EXPECT_EQ(zero_ooo_stats.out_of_order_completed_count, 1u);
   EXPECT_EQ(engine->GetNodeSummary(root.key).visits, 6u);
+  EXPECT_EQ(metrics.collision_events_count.load(), 0u);
+  EXPECT_EQ(metrics.collision_visits_count.load(), 0u);
 }
 
 TEST(Lc5PuctTest, TwoFoldDescendsBuildsSubtreeAndDoesNotPingPong) {
@@ -2160,10 +2201,7 @@ TEST(Lc5PuctTest, GetNodeSummaryIgnoresProvenLostEdgeUnderStickyEndgames) {
   auto engine = MakeSearchAlgorithm("puct");
   engine->Configure(parser.GetOptionsDict(), kMlh);
 
-  PositionHistory root_history;
-  root_history.Reset(Position::FromFen(ChessBoard::kStartposFen));
-  const VisitOrigin root{.key = MakeNodeKey(root_history, 0),
-                         .history = root_history};
+  const VisitOrigin root = StartOrigin(/*history_key_length=*/0);
   const Move m0 = Move::White({kFileE, kRank2}, {kFileE, kRank4});
   const Move m1 = Move::White({kFileD, kRank2}, {kFileD, kRank4});
   const Move m2 = Move::White({kFileC, kRank2}, {kFileC, kRank4});
@@ -2176,7 +2214,7 @@ TEST(Lc5PuctTest, GetNodeSummaryIgnoresProvenLostEdgeUnderStickyEndgames) {
   // Child under m0 has 5 legal replies: give the first 4 high-Q visits for
   // root and then prove the 5th checkmates root (proving m0 lost for root with
   // 5 total visits).
-  PositionHistory h0 = root_history;
+  PositionHistory h0 = root.history;
   h0.Append(m0);
   const auto h0_legal = h0.Last().GetBoard().GenerateLegalMoves();
   ASSERT_GE(h0_legal.size(), 5u);
@@ -2205,7 +2243,7 @@ TEST(Lc5PuctTest, GetNodeSummaryIgnoresProvenLostEdgeUnderStickyEndgames) {
 
   // Now m0 is proven lost; give m1 two unproven visits and m2 one unproven
   // visit.
-  PositionHistory h1 = root_history;
+  PositionHistory h1 = root.history;
   h1.Append(m1);
   const auto h1_legal = h1.Last().GetBoard().GenerateLegalMoves();
   ASSERT_GE(h1_legal.size(), 2u);
@@ -2251,10 +2289,7 @@ TEST(Lc5PuctTest, GatherBatchAccountsAllCollisionsWhenRoundExhaustsBudget) {
   auto engine = MakeConfiguredEngine("puct", /*sticky_endgames=*/false,
                                      /*history_key_length=*/0);
 
-  PositionHistory root_history;
-  root_history.Reset(Position::FromFen(ChessBoard::kStartposFen));
-  const VisitOrigin root{.key = MakeNodeKey(root_history, 0),
-                         .history = root_history};
+  const VisitOrigin root = StartOrigin(/*history_key_length=*/0);
   const Move m0 = Move::White({kFileE, kRank2}, {kFileE, kRank4});
   const Move m1 = Move::White({kFileD, kRank2}, {kFileD, kRank4});
   const Move m2 = Move::White({kFileC, kRank2}, {kFileC, kRank4});
@@ -2266,7 +2301,7 @@ TEST(Lc5PuctTest, GatherBatchAccountsAllCollisionsWhenRoundExhaustsBudget) {
 
   absl::flat_hash_set<NodeKey> in_flight_keys;
   for (const Move move : {m0, m1, m2}) {
-    PositionHistory h = root_history;
+    PositionHistory h = root.history;
     h.Append(move);
     in_flight_keys.insert(MakeNodeKey(h, 0));
   }
@@ -2292,10 +2327,7 @@ TEST(Lc5PuctTest,
   auto engine = MakeConfiguredEngine("puct", /*sticky_endgames=*/false,
                                      /*history_key_length=*/0);
 
-  PositionHistory root_history;
-  root_history.Reset(Position::FromFen(ChessBoard::kStartposFen));
-  const VisitOrigin root{.key = MakeNodeKey(root_history, 0),
-                         .history = root_history};
+  const VisitOrigin root = StartOrigin(/*history_key_length=*/0);
 
   RecordingLeafSink sink;
   Metrics metrics;
@@ -2317,16 +2349,13 @@ TEST(Lc5PuctTest,
 TEST(Lc5PuctTest, GatherBatchInlineCacheHitSortsPriorsAndBacksUpOutOfOrder) {
   auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/false,
                                      /*history_key_length=*/0);
-  PositionHistory root_history;
-  root_history.Reset(Position::FromFen(ChessBoard::kStartposFen));
-  const VisitOrigin root{.key = MakeNodeKey(root_history, 0),
-                         .history = root_history};
+  const VisitOrigin root = StartOrigin(/*history_key_length=*/0);
   const Move move = Move::White({kFileE, kRank2}, {kFileE, kRank4});
   ASSERT_TRUE(
       SeedNode(*engine, root.key,
                {.leaf = {.q = 0.0f}, .moves = {move}, .priors = {1.0f}}));
 
-  PositionHistory child_history = root_history;
+  PositionHistory child_history = root.history;
   child_history.Append(move);
   const NodeKey child_key = MakeNodeKey(child_history, 0);
 
@@ -2375,16 +2404,13 @@ TEST(Lc5PuctTest, GatherBatchInlineCacheHitSortsPriorsAndBacksUpOutOfOrder) {
 TEST(Lc5PuctTest, GatherBatchInlineInsertRejectionCancelsPathWithoutSpinning) {
   auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/false,
                                      /*history_key_length=*/0);
-  PositionHistory root_history;
-  root_history.Reset(Position::FromFen(ChessBoard::kStartposFen));
-  const VisitOrigin root{.key = MakeNodeKey(root_history, 0),
-                         .history = root_history};
+  const VisitOrigin root = StartOrigin(/*history_key_length=*/0);
   const Move move = Move::White({kFileE, kRank2}, {kFileE, kRank4});
   ASSERT_TRUE(
       SeedNode(*engine, root.key,
                {.leaf = {.q = 0.0f}, .moves = {move}, .priors = {1.0f}}));
 
-  PositionHistory child_history = root_history;
+  PositionHistory child_history = root.history;
   child_history.Append(move);
   const NodeKey child_key = MakeNodeKey(child_history, 0);
 
@@ -2434,10 +2460,7 @@ TEST(Lc5PuctTest, GatherBatchInlineInsertRejectionCancelsPathWithoutSpinning) {
 TEST(Lc5PuctTest, GatherBatchMidRoundStopReleasesRemainingStackFrames) {
   auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/false,
                                      /*history_key_length=*/0);
-  PositionHistory root_history;
-  root_history.Reset(Position::FromFen(ChessBoard::kStartposFen));
-  const VisitOrigin root{.key = MakeNodeKey(root_history, 0),
-                         .history = root_history};
+  const VisitOrigin root = StartOrigin(/*history_key_length=*/0);
   const Move m0 = Move::White({kFileE, kRank2}, {kFileE, kRank4});
   const Move m1 = Move::White({kFileD, kRank2}, {kFileD, kRank4});
   ASSERT_TRUE(SeedNode(
@@ -2515,14 +2538,11 @@ TEST(Lc5PuctTest,
   // child_a -> reply_1 instead of jumping past move_a at the root.
   auto engine = MakeConfiguredEngine("puct", /*sticky_endgames=*/false,
                                      /*history_key_length=*/0);
-  PositionHistory root_history;
-  root_history.Reset(Position::FromFen(ChessBoard::kStartposFen));
-  const VisitOrigin root{.key = MakeNodeKey(root_history, 0),
-                         .history = root_history};
+  const VisitOrigin root = StartOrigin(/*history_key_length=*/0);
   const Move move_a = Move::White({kFileE, kRank2}, {kFileE, kRank4});
   const Move move_b = Move::White({kFileD, kRank2}, {kFileD, kRank4});
 
-  PositionHistory child_a_history = root_history;
+  PositionHistory child_a_history = root.history;
   child_a_history.Append(move_a);
   const NodeKey child_a_key = MakeNodeKey(child_a_history, 0);
   auto child_a_legal = child_a_history.Last().GetBoard().GenerateLegalMoves();
@@ -2548,7 +2568,7 @@ TEST(Lc5PuctTest,
 
   Metrics metrics;
   const uint64_t root_fp =
-      MakeReachabilityFingerprint(root_history.Last().GetBoard());
+      MakeReachabilityFingerprint(root.history.Last().GetBoard());
   const uint64_t child_a_fp =
       MakeReachabilityFingerprint(child_a_history.Last().GetBoard());
   ASSERT_TRUE(SeedNode(*engine, root.key,
@@ -2570,7 +2590,10 @@ TEST(Lc5PuctTest,
         metrics, TerminalKind::kNonTerminal, root_fp));
   }
   const std::atomic<bool> is_stopping{false};
-  ASSERT_GE(engine->EvictUnreachable(root.key, child_a_fp, is_stopping), 1u);
+  const EvictionResult evicted_child =
+      engine->EvictUnreachable(root.key, child_a_fp, is_stopping);
+  ASSERT_GE(evicted_child.evicted_count, 1u);
+  EXPECT_TRUE(evicted_child.is_completed);
   // Materialize child_a with unvisited reply_0 (0.8) and reply_1 (0.2):
   // at in_flight == 1, reply_0 (0.8 / 2 = 0.4) still beats reply_1 (0.2),
   // whereas upsizing reply_0 to in_flight == 4 would drop it to 0.16 < 0.2.
@@ -2591,7 +2614,10 @@ TEST(Lc5PuctTest,
         *engine, leaf, ValueForLeafDepth({.q = 0.0f}, leaf.path.size() - 1),
         metrics, TerminalKind::kNonTerminal, root_fp));
   }
-  ASSERT_GE(engine->EvictUnreachable(root.key, child_a_fp, is_stopping), 1u);
+  const EvictionResult evicted_gg =
+      engine->EvictUnreachable(root.key, child_a_fp, is_stopping);
+  ASSERT_GE(evicted_gg.evicted_count, 1u);
+  EXPECT_TRUE(evicted_gg.is_completed);
 
   // Mark gg_key already in flight and gather 1 leaf (round_limit = 1).
   absl::flat_hash_set<NodeKey> in_flight_keys{gg_key};
@@ -2619,10 +2645,8 @@ TEST(Lc5PuctTest,
 TEST(Lc5PuctTest, GatherBatchReleasesAllReservationsWhenLeafSinkThrows) {
   auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/false,
                                      /*history_key_length=*/0);
-  PositionHistory root_h;
-  root_h.Reset(Position::FromFen(ChessBoard::kStartposFen));
-  const VisitOrigin root{.key = MakeNodeKey(root_h, 0), .history = root_h};
-  const auto legal = root_h.Last().GetBoard().GenerateLegalMoves();
+  const VisitOrigin root = StartOrigin(/*history_key_length=*/0);
+  const auto legal = root.history.Last().GetBoard().GenerateLegalMoves();
   const Move move_a = legal[0];
   const Move move_b = legal[1];
   ASSERT_TRUE(SeedNode(*engine, root.key,
@@ -2695,9 +2719,7 @@ TEST(Lc5PuctTest, GatherBatchReleasesAllReservationsWhenLeafSinkThrows) {
 TEST(Lc5PuctTest, GatherBatchHandlesConcurrentRootBecomingInFlightCleanly) {
   auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/false,
                                      /*history_key_length=*/0);
-  PositionHistory root_h;
-  root_h.Reset(Position::FromFen(ChessBoard::kStartposFen));
-  const VisitOrigin root{.key = MakeNodeKey(root_h, 0), .history = root_h};
+  const VisitOrigin root = StartOrigin(/*history_key_length=*/0);
 
   // Simulate another concurrent gatherer queueing the unmaterialized root
   // between the outer while-loop check (1st call -> false) and

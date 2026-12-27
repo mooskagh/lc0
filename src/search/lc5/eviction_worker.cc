@@ -107,13 +107,13 @@ void EvictionWorker::RunLoopBlocking() {
       is_interrupt_requested_.store(false, std::memory_order_relaxed);
     }
 
-    target.algorithm->EvictUnreachable(target.keep, target.root_fp,
-                                       is_interrupt_requested_);
+    const EvictionResult result = target.algorithm->EvictUnreachable(
+        target.keep, target.root_fp, is_interrupt_requested_);
 
     {
       absl::MutexLock lock(mutex_);
       is_sweeping_ = false;
-      if (!is_interrupt_requested_.load(std::memory_order_relaxed)) {
+      if (result.is_completed) {
         swept_ = {target.algorithm, target.root_fp};
       }
     }

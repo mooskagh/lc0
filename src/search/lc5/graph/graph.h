@@ -153,6 +153,13 @@ class GameGraph {
   using Node = lc5::Node<P>;
   using BackupValue = typename P::BackupValue;
 
+  struct EvictionResult {
+    size_t evicted_count = 0;
+    bool is_completed = false;
+  };
+
+  // Sum of shard node counts using relaxed loads: exact when idle,
+  // approximate under concurrent mutations.
   size_t Size() const {
     size_t total_nodes_count = 0;
     for (const auto& shard : shards_) {
@@ -189,8 +196,8 @@ class GameGraph {
   // reservations).
   void Clear();
 
-  // Inserts a new node initialized from `eval` (packing and sorting edges by
-  // `PreferOnTie`, and counting `eval.leaf` as its first visit) if absent;
+  // Inserts a new node initialized from `eval` (initializing stats via
+  // `P::MakeNodeStats` and packing/sorting edges by `PreferOnTie`) if absent;
   // returns true if inserted, false if already present.
   bool InsertNode(NodeKey key, const NodeEval& eval,
                   uint64_t reachability_fp = kWildcardReachabilityFp);
@@ -214,9 +221,10 @@ class GameGraph {
 
   // Sweeps shards globally and erases unreserved non-`keep` nodes provably
   // unreachable from `root_fp`, shrinking sparse shards. Stops promptly if
-  // `is_stopping` becomes true.
-  size_t EvictUnreachableNodes(NodeKey keep, uint64_t root_fp,
-                               const std::atomic<bool>& is_stopping);
+  // `is_stopping` becomes true, returning `is_completed = false` when
+  // interrupted before scanning all shards.
+  EvictionResult EvictUnreachableNodes(NodeKey keep, uint64_t root_fp,
+                                       const std::atomic<bool>& is_stopping);
 
   // Erases the node if it is a draw-by-rule terminal stub with no reservations
   // (in_flight == 0); returns true if erased.
@@ -360,12 +368,16 @@ typename P::BackupValue GameGraph<P>::BackupThroughEdgeByIndex(
 }
 
 template <GraphPolicy P>
-size_t GameGraph<P>::EvictUnreachableNodes(
+typename GameGraph<P>::EvictionResult GameGraph<P>::EvictUnreachableNodes(
     NodeKey keep, uint64_t root_fp, const std::atomic<bool>& is_stopping) {
-  if (root_fp == kWildcardReachabilityFp) return 0;
+  if (root_fp == kWildcardReachabilityFp) {
+    return {.evicted_count = 0, .is_completed = true};
+  }
   size_t erased_count = 0;
   for (auto& shard : shards_) {
-    if (is_stopping.load(std::memory_order_acquire)) break;
+    if (is_stopping.load(std::memory_order_acquire)) {
+      return {.evicted_count = erased_count, .is_completed = false};
+    }
     absl::MutexLock lock(shard.mutex);
     if (shard.nodes.empty()) {
       if (shard.nodes.bucket_count() > 64) {
@@ -376,9 +388,11 @@ size_t GameGraph<P>::EvictUnreachableNodes(
 
     size_t shard_erased_count = 0;
     size_t scanned_count = 0;
+    bool is_interrupted = false;
     for (auto it = shard.nodes.begin(); it != shard.nodes.end();) {
       if ((++scanned_count & 0xff) == 0 &&
           is_stopping.load(std::memory_order_acquire)) {
+        is_interrupted = true;
         break;
       }
       auto cur = it++;
@@ -393,13 +407,16 @@ size_t GameGraph<P>::EvictUnreachableNodes(
       shard.nodes_count.store(shard.nodes.size(), std::memory_order_relaxed);
       erased_count += shard_erased_count;
     }
+    if (is_interrupted) {
+      return {.evicted_count = erased_count, .is_completed = false};
+    }
     if (shard.nodes.size() * 8 < shard.nodes.bucket_count() &&
         shard.nodes.bucket_count() > 64 &&
         !is_stopping.load(std::memory_order_acquire)) {
       shard.nodes.rehash(0);
     }
   }
-  return erased_count;
+  return {.evicted_count = erased_count, .is_completed = true};
 }
 
 template <GraphPolicy P>
