@@ -30,8 +30,7 @@
 #include <absl/synchronization/mutex.h>
 #include <absl/time/time.h>
 
-#include <algorithm>
-#include <array>
+#include <cassert>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -42,7 +41,6 @@
 #include <utility>
 #include <vector>
 
-#include "chess/position.h"
 #include "neural/backend.h"
 #include "search/lc5/graph/key.h"
 #include "search/lc5/graph/node_eval.h"
@@ -51,51 +49,54 @@
 namespace lczero::lc5 {
 
 // One unmaterialized leaf queued by SearchSession for NN evaluation.
-// Stores the last 8 positions inline (zero heap allocation per leaf); both
-// NN encoding and cache lookups only read at most the last 8 positions.
+// Path steps are stored contiguously in GatheredBatch::path_steps and indexed
+// by (path_offset, path_length) to avoid per-leaf path heap allocations.
 struct GatheredLeaf {
-  static constexpr size_t kMaxRecentPositions = 8;
-
-  NodeKey key{};
-  std::vector<PathStep> path{};
-  std::array<Position, kMaxRecentPositions> recent_positions{};
-  uint8_t recent_positions_count = 0;
-  bool is_root = false;
-  // Path depth (`path.size()`) of the first in-search two-fold repetition
-  // encountered along `path`.
-  std::optional<size_t> first_two_fold_step_index{};
-  int two_fold_cycle_plies = 0;
   NodeEval eval{};
-
-  std::span<const Position> recent_position_span() const {
-    return std::span<const Position>(recent_positions.data(),
-                                     recent_positions_count);
-  }
+  NodeKey key{};
+  uint64_t reachability_fp = kWildcardReachabilityFp;
+  // Path depth (`path_length`) of the first in-search two-fold repetition
+  // encountered along the leaf's path.
+  std::optional<size_t> first_two_fold_step_index{};
+  uint32_t path_offset = 0;
+  uint32_t path_length = 0;
+  int two_fold_cycle_plies = 0;
+  bool is_root = false;
 };
 
 // Whole batch collected by SearchSession and executed by EvalWorkerPool.
-// `leaves` is pre-reserved before any `AddInput` so `EvalPosition` and
-// `EvalResultPtr` references stay valid until `computation` is destroyed.
+// Recycled across gather iterations to keep `leaves` and `path_steps` storage
+// warm. `leaves` is reserved before the first `AddInput` so `EvalResultPtr`
+// targets stay valid until `computation` is destroyed.
 struct GatheredBatch {
   std::vector<GatheredLeaf> leaves{};
+  std::vector<PathStep> path_steps{};
+  // Declared after `leaves` so ~GatheredBatch destroys `computation` while
+  // `EvalResultPtr` targets inside `leaves` remain valid.
   std::unique_ptr<BackendComputation> computation{};
   bool is_evaluated = false;
-};
 
-// Copies up to the last 8 positions of `history` into `out` and returns the
-// number of positions copied.
-inline uint8_t CopyRecentPositions(
-    const PositionHistory& history,
-    std::array<Position, GatheredLeaf::kMaxRecentPositions>& out) {
-  const auto positions = history.GetPositions();
-  const size_t count =
-      std::min(positions.size(), GatheredLeaf::kMaxRecentPositions);
-  const size_t start = positions.size() - count;
-  for (size_t i = 0; i < count; ++i) {
-    out[i] = positions[start + i];
+  void ReserveForLeaves(size_t max_leaves_count) {
+    assert(!computation && leaves.empty());
+    if (leaves.capacity() < max_leaves_count) {
+      leaves.reserve(max_leaves_count);
+    }
   }
-  return static_cast<uint8_t>(count);
-}
+
+  std::span<const PathStep> PathFor(const GatheredLeaf& leaf) const {
+    return std::span<const PathStep>(path_steps)
+        .subspan(leaf.path_offset, leaf.path_length);
+  }
+
+  void Reset() {
+    // Destroy computation before clearing leaves (`AddInput` borrows pointers
+    // into `leaves` via `EvalResultPtr`).
+    computation.reset();
+    leaves.clear();
+    path_steps.clear();
+    is_evaluated = false;
+  }
+};
 
 // Thread-safe FIFO for completed GatheredBatches returned from EvalWorkerPool
 // back to the gatherer thread.

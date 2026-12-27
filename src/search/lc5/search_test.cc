@@ -298,6 +298,8 @@ class ControlledBackend final : public Backend {
     size_t UsedBatchSize() const override { return pending_.size(); }
     AddInputResult AddInput(const EvalPosition& pos,
                             EvalResultPtr result) override {
+      EXPECT_FALSE(pos.pos.empty());
+      EXPECT_EQ(pos.legal_moves.size(), result.p.size());
       const size_t index = backend_.inputs.fetch_add(1);
       {
         std::lock_guard lock(backend_.mutex_);
@@ -310,9 +312,6 @@ class ControlledBackend final : public Backend {
         backend_.Fill(result);
         return FETCHED_IMMEDIATELY;
       }
-      // Keep the input spans too: read them at compute time to exercise job
-      // storage lifetime, not just the output pointers.
-      positions_.push_back(pos);
       pending_.push_back(result);
       return ENQUEUED_FOR_EVAL;
     }
@@ -330,16 +329,13 @@ class ControlledBackend final : public Backend {
         });
       }
       backend_.computes.fetch_add(1);
-      for (size_t i = 0; i < pending_.size(); ++i) {
-        EXPECT_FALSE(positions_[i].pos.empty());
-        EXPECT_EQ(positions_[i].legal_moves.size(), pending_[i].p.size());
-        backend_.Fill(pending_[i]);
+      for (const auto& result : pending_) {
+        backend_.Fill(result);
       }
     }
 
    private:
     ControlledBackend& backend_;
-    std::vector<EvalPosition> positions_;
     std::vector<EvalResultPtr> pending_;
   };
   const Cache cache_;
@@ -2076,6 +2072,174 @@ TEST(Lc5SearchTest, NegativeNodeLimitClampsToZero) {
     EXPECT_EQ(backend.computations_created_count.load(), 0u);
     ExpectNoLeakedReservations(*engine);
   }
+}
+
+TEST(Lc5SearchTest, RecycledBatchResetsComputationAfterImmediateOnlyBatch) {
+  // Phase 1 (leaves 0..1): GetCachedEvaluation misses -> CreateComputation(),
+  //   then AddInput returns FETCHED_IMMEDIATELY so batch leaves stay empty.
+  // Phase 2 (leaves 2..3): GetCachedEvaluation hits -> verifies the recycled
+  //   staging batch reset its computation after Phase 1.
+  // Phase 3 (leaves 4..7): normal queued GPU batches reusing the recycled
+  //   batch across DrainCompletedBatches().
+  class PhasedBackend final : public Backend {
+   public:
+    BackendAttributes GetAttributes() const override {
+      return {.has_mlh = true,
+              .has_wdl = true,
+              .runs_on_cpu = true,
+              .suggested_num_search_threads = 1,
+              .recommended_batch_size = 2,
+              .maximum_batch_size = 2};
+    }
+
+    std::optional<EvalResult> GetCachedEvaluation(
+        const EvalPosition& pos) override {
+      EXPECT_FALSE(pos.pos.empty());
+      const size_t probe_index = cache_probes_count.fetch_add(1);
+      if (probe_index >= 1 && probe_index <= 2) {
+        return EvalResult{
+            .q = 0.25f,
+            .d = 0.5f,
+            .m = 3.0f,
+            .p = std::vector<float>(pos.legal_moves.size(),
+                                    1.0f / pos.legal_moves.size())};
+      }
+      return std::nullopt;
+    }
+
+    std::unique_ptr<BackendComputation> CreateComputation() override {
+      computations_created_count.fetch_add(1);
+      return std::make_unique<Computation>(*this);
+    }
+
+    std::atomic<size_t> cache_probes_count{0};
+    std::atomic<size_t> computations_created_count{0};
+    std::atomic<size_t> inputs_count{0};
+    std::atomic<size_t> computes_count{0};
+
+   private:
+    class Computation final : public BackendComputation {
+     public:
+      explicit Computation(PhasedBackend& backend) : backend_(backend) {}
+      size_t UsedBatchSize() const override { return pending_.size(); }
+      AddInputResult AddInput(const EvalPosition& pos,
+                              EvalResultPtr result) override {
+        EXPECT_FALSE(pos.pos.empty());
+        EXPECT_EQ(pos.legal_moves.size(), result.p.size());
+        const size_t input_index = backend_.inputs_count.fetch_add(1);
+        if (input_index < 2) {
+          Fill(result);
+          return FETCHED_IMMEDIATELY;
+        }
+        pending_.push_back(result);
+        return ENQUEUED_FOR_EVAL;
+      }
+      void ComputeBlocking() override {
+        backend_.computes_count.fetch_add(1);
+        for (const auto& result : pending_) Fill(result);
+      }
+
+     private:
+      static void Fill(EvalResultPtr result) {
+        *result.q = 0.25f;
+        *result.d = 0.5f;
+        *result.m = 3.0f;
+        absl::c_fill(result.p, 1.0f / result.p.size());
+      }
+
+      PhasedBackend& backend_;
+      std::vector<EvalResultPtr> pending_;
+    };
+  };
+
+  auto engine = MakeTestEngine();
+  PhasedBackend backend;
+  RecordingResponder responder;
+  const auto root = Origin();
+  const auto origins = InsertUniformRootChildren(*engine, root, 8);
+
+  auto settings = TestSettings();
+  settings.eval_threads = 1;
+  settings.minibatch_size = 2;
+  settings.max_out_of_order_evals_factor = 1.0f;
+
+  SearchSession session(engine.get(), &backend, &responder, settings,
+                        TimeManager::MoveBudget{}, root, GoParams{.nodes = 8},
+                        std::chrono::steady_clock::now());
+  session.Start();
+  session.Wait();
+
+  ExpectIdleFinalOutput(responder, 9);
+  // Probe 0 misses (Phase 1 -> FETCHED_IMMEDIATELY x2); probes 1..2 hit
+  // (Phase 2 -> proves Phase 1's computation was reset on the empty batch);
+  // probes 3..4 miss (Phase 3 -> two queued 2-leaf batches).
+  EXPECT_EQ(backend.cache_probes_count.load(), 5u);
+  EXPECT_EQ(backend.computations_created_count.load(), 3u);
+  EXPECT_EQ(backend.computes_count.load(), 2u);
+  const auto& final = responder.thinking.back();
+  EXPECT_EQ(CommentMetric(final, "cache"), 4u);
+  EXPECT_EQ(CommentMetric(final, "eps_evals"), 4u);
+  EXPECT_EQ(CommentMetric(final, "created"), 8u);
+  for (const auto& origin : origins) {
+    const NodeSummary stats = engine->GetNodeSummary(origin.key);
+    ASSERT_TRUE(stats.materialized);
+    EXPECT_EQ(stats.visits, 1u);
+  }
+  ExpectNoLeakedReservations(*engine);
+}
+
+TEST(Lc5SearchTest, DeepPathLeavesUseFlatPathStorageCleanly) {
+  constexpr size_t kChainDepth = 40;
+  auto engine = MakeTestEngine();
+  ControlledBackend backend;
+  RecordingResponder responder;
+  const auto root = Origin();
+
+  VisitOrigin current = root;
+  std::unordered_set<uint64_t> seen_hashes{current.key.hash};
+  for (size_t depth = 0; depth < kChainDepth; ++depth) {
+    const MoveList legal =
+        current.history.Last().GetBoard().GenerateLegalMoves();
+    Move chosen{};
+    bool is_found = false;
+    VisitOrigin next;
+    for (const Move move : legal) {
+      VisitOrigin candidate = current;
+      candidate.history.Append(move);
+      candidate.key = MakeNodeKey(candidate.history, 7);
+      if (candidate.history.Last().GetRepetitions() > 0) continue;
+      if (seen_hashes.contains(candidate.key.hash)) continue;
+      if (DetectTerminal(candidate.history.Last(), /*is_root=*/false)
+              .terminal != TerminalKind::kNonTerminal) {
+        continue;
+      }
+      chosen = move;
+      is_found = true;
+      next = std::move(candidate);
+      break;
+    }
+    ASSERT_TRUE(is_found);
+    ASSERT_TRUE(
+        engine->InsertNode(current.key, {.moves = {chosen}, .priors = {1.0f}}));
+    seen_hashes.insert(next.key.hash);
+    current = std::move(next);
+  }
+
+  auto settings = TestSettings();
+  settings.eval_threads = 1;
+  settings.minibatch_size = 4;
+  SearchSession session(engine.get(), &backend, &responder, settings,
+                        TimeManager::MoveBudget{}, root,
+                        GoParams{.nodes = 4, .infinite = true},
+                        std::chrono::steady_clock::now());
+  session.Start();
+  session.Wait();
+
+  ExpectIdleFinalOutput(responder, 5);
+  EXPECT_TRUE(engine->GetNodeSummary(current.key).materialized);
+  EXPECT_GE(CommentMetric(responder.thinking.back(), "bak_steps"), kChainDepth);
+  EXPECT_EQ(CommentMetric(responder.thinking.back(), "created"), 4u);
+  ExpectNoLeakedReservations(*engine);
 }
 
 }  // namespace

@@ -34,6 +34,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -65,6 +66,14 @@ uint64_t GetNodeLimit(const GoParams& go_params, const NodeSummary& root) {
 constexpr Move kInvalidMove =
     Move::WhitePromotion(kSquareH1, kSquareH1, kQueen);
 
+// Returns up to the last 8 positions of `history` without copying; both NN
+// encoding and cache lookups only read at most the last 8 positions.
+std::span<const Position> RecentPositions(const PositionHistory& history) {
+  constexpr size_t kMaxRecentPositions = 8;
+  const auto positions = history.GetPositions();
+  return positions.last(std::min(positions.size(), kMaxRecentPositions));
+}
+
 // Session-owned LeafSink bridging BatchGatherer::GatherBatch with Backend,
 // lazy BackendComputation creation, in_flight_keys_, stop, and idle-eval state.
 class SessionLeafSink final : public LeafSink {
@@ -79,11 +88,8 @@ class SessionLeafSink final : public LeafSink {
         in_flight_keys_(in_flight_keys),
         is_stopping_(is_stopping),
         active_eval_batches_count_(active_eval_batches_count),
-        metrics_(metrics) {
-    // Pre-reserve so BackendComputation::AddInput pointers into
-    // `batch_.leaves[i]` never invalidate due to vector reallocation.
-    batch_.leaves.reserve(max_leaves_count);
-  }
+        max_leaves_count_(max_leaves_count),
+        metrics_(metrics) {}
 
   ~SessionLeafSink() override {
     if (cache_hits_count_ > 0) {
@@ -108,44 +114,51 @@ class SessionLeafSink final : public LeafSink {
       return LeafSubmitResult::kStopped;
     }
 
-    assert(batch_.leaves.size() < batch_.leaves.capacity());
-    auto& leaf = batch_.leaves.emplace_back();
-    leaf.recent_positions_count =
-        CopyRecentPositions(*pending.history, leaf.recent_positions);
+    const std::span<const Position> recent_positions =
+        RecentPositions(*pending.history);
 
-    // Probe Backend::GetCachedEvaluation before creating a BackendComputation
-    // so batches consisting entirely of cache hits allocate no computation.
+    // Probe Backend::GetCachedEvaluation before reserving leaf storage or
+    // creating a BackendComputation so all-cached batches allocate neither.
     if (!batch_.computation) {
       if (auto cached = backend_->GetCachedEvaluation(EvalPosition{
-              .pos = leaf.recent_position_span(), .legal_moves = eval.moves})) {
+              .pos = recent_positions, .legal_moves = eval.moves})) {
         assert(eval.moves.empty() || cached->p.size() == eval.moves.size());
         eval.leaf = {.q = cached->q, .d = cached->d, .m = cached->m};
         eval.priors = std::move(cached->p);
-        batch_.leaves.pop_back();
         ++cache_hits_count_;
         return LeafSubmitResult::kCacheHit;
       }
+      batch_.ReserveForLeaves(max_leaves_count_);
       batch_.computation = backend_->CreateComputation();
     }
 
-    leaf.eval = std::move(eval);
-    leaf.eval.priors.resize(leaf.eval.moves.size());
+    assert(batch_.leaves.size() < batch_.leaves.capacity());
+    auto& leaf = batch_.leaves.emplace_back();
+    leaf.eval.terminal = eval.terminal;
+    leaf.eval.leaf = eval.leaf;
+    leaf.eval.priors.resize(eval.moves.size());
     const auto add_result = batch_.computation->AddInput(
-        EvalPosition{.pos = leaf.recent_position_span(),
-                     .legal_moves = leaf.eval.moves},
+        EvalPosition{.pos = recent_positions, .legal_moves = eval.moves},
         EvalResultPtr{.q = &leaf.eval.leaf.q,
                       .d = &leaf.eval.leaf.d,
                       .m = &leaf.eval.leaf.m,
                       .p = leaf.eval.priors});
     if (add_result == BackendComputation::FETCHED_IMMEDIATELY) {
-      eval = std::move(leaf.eval);
+      eval.leaf = leaf.eval.leaf;
+      eval.priors = std::move(leaf.eval.priors);
       batch_.leaves.pop_back();
       ++cache_hits_count_;
       return LeafSubmitResult::kCacheHit;
     }
 
+    leaf.eval.moves = std::move(eval.moves);
     leaf.key = pending.key;
-    leaf.path.assign(pending.path.begin(), pending.path.end());
+    leaf.reachability_fp =
+        MakeReachabilityFingerprint(pending.history->Last().GetBoard());
+    leaf.path_offset = static_cast<uint32_t>(batch_.path_steps.size());
+    leaf.path_length = static_cast<uint32_t>(pending.path.size());
+    batch_.path_steps.insert(batch_.path_steps.end(), pending.path.begin(),
+                             pending.path.end());
     leaf.is_root = pending.is_root;
     leaf.first_two_fold_step_index = pending.first_two_fold_step_index;
     leaf.two_fold_cycle_plies = pending.two_fold_cycle_plies;
@@ -159,6 +172,7 @@ class SessionLeafSink final : public LeafSink {
   absl::flat_hash_set<NodeKey>& in_flight_keys_;
   const std::atomic<bool>& is_stopping_;
   const std::atomic<size_t>* const active_eval_batches_count_;
+  const size_t max_leaves_count_;
   Metrics& metrics_;
   uint64_t cache_hits_count_ = 0;
 };
@@ -391,6 +405,7 @@ void SearchSession::RunGathererLoopBlocking() {
   const size_t max_ooo =
       static_cast<size_t>(settings_.max_out_of_order_evals_factor *
                           static_cast<float>(settings_.minibatch_size));
+  std::unique_ptr<GatheredBatch> staging_batch;
 
   for (;;) {
     // Always ingest completed batches first so freshly evaluated subtrees
@@ -442,27 +457,31 @@ void SearchSession::RunGathererLoopBlocking() {
 
     const size_t max_leaves_count = static_cast<size_t>(std::min<uint64_t>(
         gather_config.target_batch_size, gather_config.visit_budget_remaining));
-    auto batch = std::make_unique<GatheredBatch>();
+    if (!staging_batch) staging_batch = AcquireBatch();
     BatchGatherStats gather_stats;
     {
       // Scope `leaf_sink` tightly around GatherBatch so `metrics_.cache_hits`
       // is flushed before RecordCompletedVisits() / RequestStop() can wake the
       // controller thread.
-      SessionLeafSink leaf_sink(
-          backend_, *batch, in_flight_keys_, is_stopping_,
-          settings_.eval_threads > 1
-              ? &eval_workers_.active_eval_batches_count()
-              : nullptr,
-          max_leaves_count, metrics_);
+      SessionLeafSink leaf_sink(backend_, *staging_batch, in_flight_keys_,
+                                is_stopping_,
+                                settings_.eval_threads > 1
+                                    ? &eval_workers_.active_eval_batches_count()
+                                    : nullptr,
+                                max_leaves_count, metrics_);
       gather_stats = gatherer_->GatherBatch(gather_config, leaf_sink, metrics_);
     }
 
     if (gather_stats.out_of_order_completed_count > 0) {
-      RecordCompletedVisits(gather_stats.out_of_order_completed_count,
-                            /*is_batch_complete=*/batch->leaves.empty());
+      RecordCompletedVisits(
+          gather_stats.out_of_order_completed_count,
+          /*is_batch_complete=*/staging_batch->leaves.empty());
     }
 
-    if (batch->leaves.empty()) {
+    if (staging_batch->leaves.empty()) {
+      // Drop any computation created for FETCHED_IMMEDIATELY-only leaves while
+      // keeping `staging_batch` (and its warm capacity) for reuse.
+      staging_batch->Reset();
       if (IsStopping()) continue;
       if (gather_stats.out_of_order_completed_count == 0) {
         if (batches_in_flight_count_ > 0) {
@@ -477,21 +496,32 @@ void SearchSession::RunGathererLoopBlocking() {
     }
 
     if (IsStopping()) {
-      CancelBatchLeaves(*batch);
+      CancelBatchLeaves(*staging_batch);
       continue;
     }
 
     ++batches_in_flight_count_;
-    leaves_in_flight_count_.fetch_add(batch->leaves.size(),
+    leaves_in_flight_count_.fetch_add(staging_batch->leaves.size(),
                                       std::memory_order_relaxed);
     RaiseHighWater(metrics_.batches_in_flight_high_water,
                    batches_in_flight_count_);
-    eval_workers_.PushBatch(std::move(batch));
+    eval_workers_.PushBatch(std::move(staging_batch));
   }
 
   assert(batches_in_flight_count_ == 0);
   assert(leaves_in_flight_count_.load() == 0);
   assert(in_flight_keys_.empty());
+}
+
+std::unique_ptr<GatheredBatch> SearchSession::AcquireBatch() {
+  if (!recycled_batches_.empty()) {
+    auto batch = std::move(recycled_batches_.back());
+    recycled_batches_.pop_back();
+    assert(!batch->computation && batch->leaves.empty() &&
+           batch->path_steps.empty() && !batch->is_evaluated);
+    return batch;
+  }
+  return std::make_unique<GatheredBatch>();
 }
 
 void SearchSession::DrainCompletedBatches(bool is_blocking) {
@@ -502,31 +532,32 @@ void SearchSession::DrainCompletedBatches(bool is_blocking) {
     completed_batches_.DrainReady(drained_batches_scratch_);
   }
   for (auto& batch : drained_batches_scratch_) {
-    FinishCompletedBatch(std::move(batch));
+    FinishCompletedBatch(*batch);
+    batch->Reset();
+    recycled_batches_.push_back(std::move(batch));
   }
   drained_batches_scratch_.clear();
 }
 
-void SearchSession::FinishCompletedBatch(std::unique_ptr<GatheredBatch> batch) {
+void SearchSession::FinishCompletedBatch(GatheredBatch& batch) {
   assert(batches_in_flight_count_ > 0);
   --batches_in_flight_count_;
-  leaves_in_flight_count_.fetch_sub(batch->leaves.size(),
+  leaves_in_flight_count_.fetch_sub(batch.leaves.size(),
                                     std::memory_order_relaxed);
 
-  if (!batch->is_evaluated) {
-    CancelBatchLeaves(*batch);
+  if (!batch.is_evaluated) {
+    CancelBatchLeaves(batch);
     return;
   }
 
   uint64_t completed_count = 0;
   bool is_root_materialized = false;
   LocalMetrics batch_metrics(metrics_);
-  for (auto& leaf : batch->leaves) {
+  for (const auto& leaf : batch.leaves) {
     in_flight_keys_.erase(leaf.key);
-    const uint64_t reachability_fp = MakeReachabilityFingerprint(
-        leaf.recent_position_span().back().GetBoard());
-    if (PublishEvaluatedLeaf(*algorithm_, leaf.key, leaf.eval, reachability_fp,
-                             leaf.path, leaf.first_two_fold_step_index,
+    if (PublishEvaluatedLeaf(*algorithm_, leaf.key, leaf.eval,
+                             leaf.reachability_fp, batch.PathFor(leaf),
+                             leaf.first_two_fold_step_index,
                              leaf.two_fold_cycle_plies, batch_metrics)) {
       if (leaf.is_root) is_root_materialized = true;
       ++completed_count;
@@ -544,9 +575,9 @@ void SearchSession::CancelBatchLeaves(GatheredBatch& batch) {
   batch.computation.reset();
   for (const auto& leaf : batch.leaves) {
     in_flight_keys_.erase(leaf.key);
-    algorithm_->CancelPath(leaf.path);
+    algorithm_->CancelPath(batch.PathFor(leaf));
   }
-  batch.leaves.clear();
+  batch.Reset();
 }
 
 void SearchSession::RecordCompletedVisits(uint64_t delta_count,

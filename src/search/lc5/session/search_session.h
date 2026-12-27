@@ -77,8 +77,9 @@ class SearchSession {
   void RunGathererLoopBlocking();
 
   // Gatherer helpers (gatherer thread only).
+  std::unique_ptr<GatheredBatch> AcquireBatch();
   void DrainCompletedBatches(bool is_blocking);
-  void FinishCompletedBatch(std::unique_ptr<GatheredBatch> batch);
+  void FinishCompletedBatch(GatheredBatch& batch);
   void CancelBatchLeaves(GatheredBatch& batch);
   void RecordCompletedVisits(uint64_t delta_count, bool is_batch_complete);
 
@@ -137,6 +138,7 @@ class SearchSession {
   size_t batches_in_flight_count_ = 0;
   uint64_t visits_completed_local_ = 0;
   std::vector<std::unique_ptr<GatheredBatch>> drained_batches_scratch_;
+  std::vector<std::unique_ptr<GatheredBatch>> recycled_batches_;
 
   // Queues, workers, and threads.
   BatchCompletionQueue completed_batches_;
