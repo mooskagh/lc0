@@ -32,18 +32,30 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 
 #include "chess/callbacks.h"
+#include "chess/position.h"
 #include "neural/backend.h"
-#include "search/lc5/batch_gather.h"
 #include "search/lc5/graph/key.h"
 #include "search/lc5/graph/node_eval.h"
 #include "search/lc5/metrics.h"
-#include "search/lc5/visit.h"
 #include "utils/optionsdict.h"
 
 namespace lczero::lc5 {
+
+struct PathStep {
+  NodeKey key;
+  Move move;                // Reserved outgoing edge from `key`.
+  uint16_t edge_index = 0;  // Index of `move` in `node.edges`.
+};
+
+// Where a search visit starts selecting.
+struct VisitOrigin {
+  NodeKey key;
+  PositionHistory history;
+};
 
 // Summary of a node's search state (used for limits, info output, and early
 // stopping).
@@ -56,6 +68,74 @@ struct NodeSummary {
   Move best_move{};
   // The node's result is proven (and StickyEndgames is enabled).
   bool decided = false;
+};
+
+// Resolved per-batch budgets controlling a single SearchAlgorithm::GatherBatch
+// pass.
+struct BatchGatherConfig {
+  size_t target_batch_size = 1;
+  // Maximum inline out-of-order completions per batch (clamped to >= 1 so
+  // terminal, proven, and cached subtrees cannot stall).
+  size_t max_out_of_order_count = 1;
+  // Remaining total visit budget (NN leaves + OOO completions) allowed for this
+  // batch.
+  uint64_t visit_budget_remaining = std::numeric_limits<uint64_t>::max();
+  // Remaining playouts estimate (from time manager / node limit) used by root
+  // edge pruning.
+  uint64_t remaining_playouts = std::numeric_limits<uint64_t>::max();
+  // Maximum collision visits allowed for this batch (resolved by caller from
+  // Settings::CollisionScaling; clamped to >= 1).
+  int max_collision_visits_count = 1;
+};
+
+// Summary counters returned by SearchAlgorithm::GatherBatch.
+struct BatchGatherStats {
+  size_t out_of_order_completed_count = 0;
+  size_t collision_events_count = 0;
+  size_t collision_visits_count = 0;
+};
+
+// Unmaterialized non-terminal leaf handed from SearchAlgorithm::GatherBatch to
+// LeafSink::SubmitLeaf. Views (`path`, `history`) are valid only for the
+// duration of the SubmitLeaf call.
+struct PendingLeaf {
+  NodeKey key{};
+  absl::Span<const PathStep> path{};
+  const PositionHistory* history = nullptr;
+  bool is_root = false;
+  // Path depth (`path.size()`) of the first in-search two-fold repetition
+  // encountered along `path`.
+  std::optional<size_t> first_two_fold_step_index{};
+  int two_fold_cycle_plies = 0;
+};
+
+enum class LeafSubmitResult : uint8_t {
+  kQueued,    // Enqueued for async NN evaluation (now in flight).
+  kCacheHit,  // Resolved immediately from cache (`eval` populated).
+  kStopped,   // Caller is stopping; leaf was not enqueued.
+};
+
+// Session-owned boundary called by SearchAlgorithm::GatherBatch to coordinate
+// early stopping, cross-batch in-flight keys, and leaf evaluation/batching
+// without exposing Backend or EvalWorkerPool to SearchAlgorithm.
+class LeafSink {
+ public:
+  virtual ~LeafSink() = default;
+
+  // Checked between DFS rounds (e.g. session stopping, or eval workers idle
+  // with leaves already queued).
+  virtual bool ShouldStopGathering() const { return false; }
+
+  // True if `key` already has an NN evaluation in flight in this or an
+  // overlapping batch.
+  virtual bool IsInFlight(NodeKey /*key*/) const { return false; }
+
+  // Submits a non-terminal unmaterialized leaf (`eval.moves` populated).
+  // - kQueued: sink took ownership of `eval` and enqueued the leaf.
+  // - kCacheHit: sink populated `eval.leaf` and `eval.priors` immediately.
+  // - kStopped: caller is stopping; leaf was not queued.
+  virtual LeafSubmitResult SubmitLeaf(const PendingLeaf& leaf,
+                                      NodeEval& eval) = 0;
 };
 
 // The search-algorithm side of a visit: everything that reads or writes node

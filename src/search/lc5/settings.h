@@ -27,6 +27,8 @@
 
 #pragma once
 
+#include <cstdint>
+
 #include "neural/backend.h"
 #include "search/lc5/time_manager.h"
 #include "utils/optionsdict.h"
@@ -36,15 +38,22 @@ namespace lczero::lc5 {
 
 class Settings {
  public:
+  // Power-law collision budget curve (matching dag_classic): 1 visit at or
+  // below `scaling_start`, ramping smoothly to `max_visits` at `scaling_end`
+  // (`scaling_end <= 0` disables scaling).
+  struct CollisionScaling {
+    int max_visits = 80'000;
+    int scaling_start = 28;
+    int scaling_end = 145'000;
+    float scaling_power = 1.25f;
+
+    int MaxVisitsFor(uint64_t nodes_count) const;
+  };
+
   struct Resolved {
     int eval_threads;    // Concurrent evaluators.
     int minibatch_size;  // Target NN batch size.
-    // Bundled BatchGatherer collision scaling and OOO budget (matching
-    // dag_classic defaults).
-    int max_collision_visits;
-    int max_collision_visits_scaling_start;
-    int max_collision_visits_scaling_end;
-    float max_collision_visits_scaling_power;
+    CollisionScaling collision_scaling;
     float max_out_of_order_evals_factor;
   };
 

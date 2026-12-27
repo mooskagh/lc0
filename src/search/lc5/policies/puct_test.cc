@@ -1130,25 +1130,6 @@ TEST(Lc5PuctTest, RootSmartPruningSkipsEdgesThatCannotCatchBestMove) {
   }
 }
 
-TEST(Lc5PuctTest, CalculateCollisionsLeftMatchesDagClassicCurve) {
-  BatchGatherConfig config{};
-  EXPECT_EQ(CalculateCollisionsLeft(0, config), 1);
-  EXPECT_EQ(CalculateCollisionsLeft(28, config), 1);
-  EXPECT_EQ(CalculateCollisionsLeft(145000, config), 80000);
-  EXPECT_EQ(CalculateCollisionsLeft(500000, config), 80000);
-  // At N=50,000, ((50000 - 28) / (145000 - 28))^1.25 * 79999 + 1 ~= 21107.
-  const int at_50k = CalculateCollisionsLeft(50000, config);
-  EXPECT_GT(at_50k, 20000);
-  EXPECT_LT(at_50k, 22500);
-  // Scaling end == 0 disables scaling and returns max_collision_visits.
-  config.max_collision_visits_scaling_end = 0;
-  EXPECT_EQ(CalculateCollisionsLeft(1, config), 80000);
-  // Interpolated return still clamps to >= 1 when max_collision_visits == 0.
-  BatchGatherConfig zero_max{};
-  zero_max.max_collision_visits = 0;
-  EXPECT_EQ(CalculateCollisionsLeft(50000, zero_max), 1);
-}
-
 TEST(Lc5PuctTest, PickEdgesForBatchCapsUnvisitedInFlightAndUsesCompletedStats) {
   auto params = TestParams();
   params.cpuct = 1.0f;
@@ -1238,10 +1219,7 @@ TEST(Lc5PuctTest, GatherBatchUpsizesAncestorCollisionsAndCancelsBeforeReturn) {
       .max_out_of_order_count = 10,
       .visit_budget_remaining = 100,
       .remaining_playouts = 1000,
-      .max_collision_visits = 1000,
-      .max_collision_visits_scaling_start = 28,
-      .max_collision_visits_scaling_end = 0,
-      .max_collision_visits_scaling_power = 1.25f,
+      .max_collision_visits_count = 1000,
   };
 
   const BatchGatherStats stats =
@@ -1780,8 +1758,7 @@ TEST(Lc5PuctTest, GatherBatchAccountsAllCollisionsWhenRoundExhaustsBudget) {
       .max_out_of_order_count = 8,
       .visit_budget_remaining = 8,
       .remaining_playouts = 100,
-      .max_collision_visits = 3,
-      .max_collision_visits_scaling_end = 0,
+      .max_collision_visits_count = 3,
   };
 
   const BatchGatherStats stats =
@@ -1813,8 +1790,7 @@ TEST(Lc5PuctTest,
       .max_out_of_order_count = 8,
       .visit_budget_remaining = 100,
       .remaining_playouts = 100,
-      .max_collision_visits = 80'000,
-      .max_collision_visits_scaling_end = 0,
+      .max_collision_visits_count = 80'000,
   };
 
   const BatchGatherStats stats =
@@ -1925,7 +1901,7 @@ TEST(Lc5PuctTest, GatherBatchInlineInsertRejectionCancelsPathWithoutSpinning) {
       .max_out_of_order_count = 4,
       .visit_budget_remaining = 4,
       .remaining_playouts = 100,
-      .max_collision_visits = 1,
+      .max_collision_visits_count = 1,
   };
   const BatchGatherStats stats =
       engine->GatherBatch(root, config, scratch, sink, metrics);
@@ -1985,8 +1961,7 @@ TEST(Lc5PuctTest, GatherBatchMidRoundStopReleasesRemainingStackFrames) {
       .max_out_of_order_count = 4,
       .visit_budget_remaining = 10,
       .remaining_playouts = 100,
-      .max_collision_visits = 10,
-      .max_collision_visits_scaling_end = 0,
+      .max_collision_visits_count = 10,
   };
   const BatchGatherStats stats =
       engine->GatherBatch(root, config, scratch, sink, metrics);
@@ -2075,8 +2050,7 @@ TEST(Lc5PuctTest,
       .max_out_of_order_count = 10,
       .visit_budget_remaining = 10,
       .remaining_playouts = 1000,
-      .max_collision_visits = 1000,
-      .max_collision_visits_scaling_end = 0,
+      .max_collision_visits_count = 1000,
   };
   engine->GatherBatch(root, config, scratch, sink, metrics);
 

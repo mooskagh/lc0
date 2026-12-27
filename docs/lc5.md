@@ -39,7 +39,7 @@ Code: `session/search_session.cc`, `session/eval_worker_pool.cc`,
    branches, zero heap allocations per visit), `GatherBatch` distributes visits
    down the graph via DFS up to `MinibatchSize` NN leaves, `MaxOutOfOrderEvalsFactor`
    out-of-order completions, remaining visit budget, or the collision budget
-   `CalculateCollisionsLeft(min(root_visits, remaining_playouts))`:
+   `Settings::CollisionScaling::MaxVisitsFor(min(root_visits, remaining_playouts))`:
    - At each visited node, `GameGraph::SelectEdgesForBatch` delegates to
      `P::PickEdgesForBatch` when provided (the closed-form `estimated_visits_to_change_best`
      allocator for `PuctPolicy`), or falls back automatically to looping
@@ -188,27 +188,24 @@ Reading the `info` line:
 
 Three subdirectories: `graph/` is the node data model, `session/` is the
 `SearchSession` / `EvalWorkerPool` machinery, and `policies/` holds the search
-policies. The root holds the engine, settings, batch-gather types, eviction
-worker, time manager, and the `SearchAlgorithm` seam between `session/` and
-`policies/`.
+policies. The root holds the engine, settings, eviction worker, time manager,
+and the `SearchAlgorithm` seam between `session/` and `policies/`.
 
 | File | What's there |
 |---|---|
 | `engine.h/.cc` | UCI glue: owns `SearchAlgorithm` (and its graph), `EvictionWorker`, starts a `SearchSession` per `go`, carries saved time. |
-| `search_algorithm.h` | `SearchAlgorithm` interface: `GatherBatch`, `BackupPath`, `CancelPath`, `RunVisit`, eviction, reporting. |
-| `batch_gather.h` | `BatchGatherConfig`, `GatheredLeaf`, `GatheredBatch`, `CalculateCollisionsLeft`, `CopyRecentPositions`. |
-| `visit.h` | `PathStep` (with O(1) `edge_index`), `VisitOrigin`, `Visit`. |
-| `settings.h/.cc` | Machinery options, collision scaling options, and automatic resolution. |
+| `search_algorithm.h` | `SearchAlgorithm` seam (`GatherBatch`, `BackupPath`, `CancelPath`, eviction, reporting), `LeafSink`, `BatchGatherConfig`/`Stats`, `PathStep`, `VisitOrigin`, `PublishEvaluatedLeaf`. |
+| `settings.h/.cc` | Machinery options, `CollisionScaling` curve, and automatic resolution. |
 | `metrics.h/.cc` | Debug counters bumped by both `session/` and `policies/`. |
 | `time_manager.h/.cc` | Per-move deadline, smart pruning's visit estimate, saved time. |
 | `eviction_worker.h/.cc` | Persistent background unreachable-node sweeper owned by `Lc5Engine`. |
 | `session/search_session.h/.cc` | `SearchSession`: controller, early stop, `info`/`bestmove`, double-buffered gather/finish loop. |
 | `session/eval_worker_pool.h/.cc` | `EvalWorkerPool`: runs whole `GatheredBatch`es concurrently across `EvalThreads`. |
-| `session/messages.h` | `NodeEval` terminal/prior helpers shared by session and policies. |
+| `session/messages.h` | Session-internal batch/leaf DTOs (`GatheredLeaf`, `GatheredBatch`, `CopyRecentPositions`) and queues (`BatchCompletionQueue`, `ControllerSignal`). |
 | `session/work_queue.h` | Closable MPMC queue for batches. |
 | `graph/graph.h` | `GameGraph<P>`: sharded node map, `BatchEdgePick<P>`, `SelectEdgesForBatch` (with generic `PickEdgeToVisit` fallback), O(1) indexed reservations/backup, unreachable-node eviction. |
 | `graph/key.h`, `graph/value.h`, `graph/prior.h` | Node keys; value stats, bounds, perspective flips; fp16 priors. |
-| `graph/node.h`, `graph/node_eval.h` | Node, edge and tried-edge state; node evaluations and terminal kinds. |
+| `graph/node.h`, `graph/node_eval.h` | Node, edge and tried-edge state; node evaluations, terminal kinds, and `DetectTerminal`. |
 | `policies/policy_algorithm.h` | `PolicyAlgorithm<P>` implements `SearchAlgorithm` on `GameGraph<P>`: multivisit `GatherBatch` DFS, collision upsizing/cancellation, backup, PV walk. |
 | `policies/puct.h/.cc` | `PuctPolicy<Self>`: PUCT selection (`PickEdgeToVisit` and closed-form `PickEdgesForBatch`), PV edge, bounds, score/WDL, and PUCT options (`PuctParams`). |
 | `policies/puct_averaging.cc` | `PuctAveraging` (`puct`): running-average edge/node backup. |

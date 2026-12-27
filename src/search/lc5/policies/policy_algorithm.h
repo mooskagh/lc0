@@ -291,10 +291,7 @@ class PolicyAlgorithm<P>::BatchGatherer {
     const size_t max_out_of_order_count = static_cast<size_t>(
         std::min<uint64_t>(std::max<size_t>(1, config_.max_out_of_order_count),
                            config_.visit_budget_remaining));
-    const uint64_t effective_nodes = std::min<uint64_t>(
-        algorithm_.graph_.GetNodeVisits(root_.key), config_.remaining_playouts);
-    int collisions_left =
-        CalculateCollisionsLeft(static_cast<int64_t>(effective_nodes), config_);
+    int collisions_left = std::max(1, config_.max_collision_visits_count);
 
     while (queued_leaves_count_ < max_leaves_count &&
            stats_.out_of_order_completed_count < max_out_of_order_count &&

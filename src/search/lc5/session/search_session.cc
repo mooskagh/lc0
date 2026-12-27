@@ -37,8 +37,6 @@
 #include <utility>
 #include <vector>
 
-#include "search/lc5/batch_gather.h"
-
 namespace lczero::lc5 {
 namespace {
 
@@ -422,19 +420,16 @@ void SearchSession::RunGathererLoopBlocking() {
     const uint64_t remaining_playouts =
         std::min(visit_budget_remaining,
                  estimated_remaining_playouts_.load(std::memory_order_relaxed));
+    const uint64_t effective_nodes = std::min(
+        root_visits_at_start_ + visits_completed_local_, remaining_playouts);
 
     const BatchGatherConfig gather_config{
         .target_batch_size = static_cast<size_t>(settings_.minibatch_size),
         .max_out_of_order_count = max_ooo,
         .visit_budget_remaining = visit_budget_remaining,
         .remaining_playouts = remaining_playouts,
-        .max_collision_visits = settings_.max_collision_visits,
-        .max_collision_visits_scaling_start =
-            settings_.max_collision_visits_scaling_start,
-        .max_collision_visits_scaling_end =
-            settings_.max_collision_visits_scaling_end,
-        .max_collision_visits_scaling_power =
-            settings_.max_collision_visits_scaling_power,
+        .max_collision_visits_count =
+            settings_.collision_scaling.MaxVisitsFor(effective_nodes),
     };
 
     const size_t max_leaves_count = static_cast<size_t>(std::min<uint64_t>(

@@ -46,7 +46,7 @@
 #include "neural/backend.h"
 #include "search/lc5/graph/key.h"
 #include "search/lc5/graph/node_eval.h"
-#include "search/lc5/visit.h"
+#include "search/lc5/search_algorithm.h"
 
 namespace lczero::lc5 {
 

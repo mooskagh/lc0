@@ -29,6 +29,9 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <limits>
+
 #include "utils/exception.h"
 
 namespace lczero::lc5 {
@@ -47,12 +50,59 @@ TEST(Lc5SettingsTest, DefaultsResolveAgainstBackend) {
   auto resolved = settings.Resolve(attrs);
   EXPECT_EQ(resolved.eval_threads, 2);
   EXPECT_EQ(resolved.minibatch_size, 64);
-  EXPECT_EQ(resolved.max_collision_visits, 80000);
-  EXPECT_EQ(resolved.max_collision_visits_scaling_start, 28);
-  EXPECT_EQ(resolved.max_collision_visits_scaling_end, 145000);
-  EXPECT_FLOAT_EQ(resolved.max_collision_visits_scaling_power, 1.25f);
+  EXPECT_EQ(resolved.collision_scaling.max_visits, 80'000);
+  EXPECT_EQ(resolved.collision_scaling.scaling_start, 28);
+  EXPECT_EQ(resolved.collision_scaling.scaling_end, 145'000);
+  EXPECT_FLOAT_EQ(resolved.collision_scaling.scaling_power, 1.25f);
   EXPECT_FLOAT_EQ(resolved.max_out_of_order_evals_factor, 2.4f);
   EXPECT_EQ(settings.history_key_length(), 0);
+}
+
+TEST(Lc5SettingsTest, CollisionScalingMatchesDagClassicCurve) {
+  Settings::CollisionScaling scaling{};
+  EXPECT_EQ(scaling.MaxVisitsFor(0), 1);
+  EXPECT_EQ(scaling.MaxVisitsFor(28), 1);
+  EXPECT_EQ(scaling.MaxVisitsFor(145'000), 80'000);
+  EXPECT_EQ(scaling.MaxVisitsFor(500'000), 80'000);
+  EXPECT_EQ(scaling.MaxVisitsFor(std::numeric_limits<uint64_t>::max()), 80'000);
+  // At N=50,000, ((50000 - 28) / (145000 - 28))^1.25 * 79999 + 1 ~= 21107.
+  const int at_50k = scaling.MaxVisitsFor(50'000);
+  EXPECT_GT(at_50k, 20'000);
+  EXPECT_LT(at_50k, 22'500);
+
+  // scaling_end <= 0 disables scaling and returns capped max_visits.
+  Settings::CollisionScaling disabled = scaling;
+  disabled.scaling_end = 0;
+  EXPECT_EQ(disabled.MaxVisitsFor(0), 80'000);
+  EXPECT_EQ(disabled.MaxVisitsFor(1), 80'000);
+  disabled.scaling_end = -10;
+  EXPECT_EQ(disabled.MaxVisitsFor(0), 80'000);
+
+  // Non-positive max_visits still clamps to >= 1 across all branches.
+  Settings::CollisionScaling zero_max{};
+  zero_max.max_visits = 0;
+  EXPECT_EQ(zero_max.MaxVisitsFor(50'000), 1);
+  EXPECT_EQ(zero_max.MaxVisitsFor(200'000), 1);
+  zero_max.max_visits = -5;
+  zero_max.scaling_end = 0;
+  EXPECT_EQ(zero_max.MaxVisitsFor(0), 1);
+
+  // Degenerate scaling_start >= scaling_end never divides by non-positive span.
+  Settings::CollisionScaling inverted{
+      .max_visits = 100, .scaling_start = 50, .scaling_end = 50};
+  EXPECT_EQ(inverted.MaxVisitsFor(49), 1);
+  EXPECT_EQ(inverted.MaxVisitsFor(50), 100);
+  inverted.scaling_start = 100;
+  EXPECT_EQ(inverted.MaxVisitsFor(49), 1);
+  EXPECT_EQ(inverted.MaxVisitsFor(50), 100);
+
+  // Negative scaling_start clamps start to 0 cleanly.
+  Settings::CollisionScaling negative_start{.max_visits = 101,
+                                            .scaling_start = -10,
+                                            .scaling_end = 100,
+                                            .scaling_power = 1.0f};
+  EXPECT_EQ(negative_start.MaxVisitsFor(0), 1);
+  EXPECT_EQ(negative_start.MaxVisitsFor(50), 51);
 }
 
 TEST(Lc5SettingsTest, DefaultGpuEvalThreadsOverlap) {

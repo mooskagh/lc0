@@ -28,6 +28,8 @@
 #include "search/lc5/settings.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 
 #include "utils/exception.h"
 
@@ -70,6 +72,23 @@ const OptionId kSmartPruningFactor{
 
 }  // namespace
 
+int Settings::CollisionScaling::MaxVisitsFor(uint64_t nodes_count) const {
+  const int capped_max = std::max(1, max_visits);
+  if (scaling_end <= 0 || nodes_count >= static_cast<uint64_t>(scaling_end)) {
+    return capped_max;
+  }
+  const uint64_t start = static_cast<uint64_t>(std::max(0, scaling_start));
+  if (nodes_count <= start || capped_max == 1) {
+    return 1;
+  }
+  const float span =
+      static_cast<float>(static_cast<uint64_t>(scaling_end) - start);
+  const float ratio =
+      std::pow(static_cast<float>(nodes_count - start) / span, scaling_power);
+  return std::max(1, static_cast<int>(std::round(
+                         1.0f + static_cast<float>(capped_max - 1) * ratio)));
+}
+
 void Settings::Populate(OptionsParser* options) {
   options->Add<IntOption>(kEvalThreads, 0, 128) = 0;
   // Backend maximum is only known when a run starts; Resolve validates it.
@@ -87,17 +106,18 @@ void Settings::Populate(OptionsParser* options) {
 }
 
 Settings::Settings(const OptionsDict& options)
-    : configured_{.eval_threads = options.Get<int>(kEvalThreads),
-                  .minibatch_size = options.Get<int>(kMinibatchSize),
-                  .max_collision_visits = options.Get<int>(kMaxCollisionVisits),
-                  .max_collision_visits_scaling_start =
-                      options.Get<int>(kMaxCollisionVisitsScalingStart),
-                  .max_collision_visits_scaling_end =
-                      options.Get<int>(kMaxCollisionVisitsScalingEnd),
-                  .max_collision_visits_scaling_power =
-                      options.Get<float>(kMaxCollisionVisitsScalingPower),
-                  .max_out_of_order_evals_factor =
-                      options.Get<float>(kMaxOutOfOrderEvalsFactor)},
+    : configured_{
+          .eval_threads = options.Get<int>(kEvalThreads),
+          .minibatch_size = options.Get<int>(kMinibatchSize),
+          .collision_scaling =
+              {.max_visits = options.Get<int>(kMaxCollisionVisits),
+               .scaling_start =
+                   options.Get<int>(kMaxCollisionVisitsScalingStart),
+               .scaling_end = options.Get<int>(kMaxCollisionVisitsScalingEnd),
+               .scaling_power =
+                   options.Get<float>(kMaxCollisionVisitsScalingPower)},
+          .max_out_of_order_evals_factor =
+              options.Get<float>(kMaxOutOfOrderEvalsFactor)},
       history_key_length_(options.Get<int>(kHistoryKeyLength)),
       time_management_{
           .move_overhead_ms = options.Get<int>(kMoveOverhead),

@@ -59,10 +59,7 @@ namespace {
 Settings::Resolved TestSettings() {
   return {.eval_threads = 1,
           .minibatch_size = 4,
-          .max_collision_visits = 80000,
-          .max_collision_visits_scaling_start = 28,
-          .max_collision_visits_scaling_end = 145000,
-          .max_collision_visits_scaling_power = 1.25f,
+          .collision_scaling = {},
           .max_out_of_order_evals_factor = 2.4f};
 }
 
@@ -1109,7 +1106,7 @@ TEST(Lc5SearchTest, DoubleBufferedEvaluatorsOverlapWholeBatchesWithMixedCache) {
     settings.minibatch_size = test.batch_size;
     // Disable collision scaling so gather rounds can fill full batches even
     // from root_visits == 1, exercising concurrent evaluator overlap.
-    settings.max_collision_visits_scaling_end = 0;
+    settings.collision_scaling.scaling_end = 0;
     SearchSession session(
         engine.get(), &backend, &responder, settings, TimeManager::MoveBudget{},
         root, GoParams{.nodes = test.nodes}, std::chrono::steady_clock::now());
@@ -1175,7 +1172,7 @@ TEST(Lc5SearchTest, WholeBatchPackingFillsExactTargetAndStopsCleanly) {
     // Odd minibatch_size = 17 packs all 17 inputs into each whole batch with
     // zero job-chunk fragmentation.
     settings.minibatch_size = 17;
-    settings.max_collision_visits_scaling_end = 0;
+    settings.collision_scaling.scaling_end = 0;
     SearchSession session(
         engine.get(), &backend, &responder, settings, TimeManager::MoveBudget{},
         root, GoParams{.nodes = nodes}, std::chrono::steady_clock::now());
@@ -1288,7 +1285,7 @@ TEST(Lc5SearchTest, SingleBatchPacksFullOddTargetWithoutRemainder) {
   const auto origins = InsertUniformRootChildren(*engine, root, 18);
   auto settings = TestSettings();
   settings.minibatch_size = 17;
-  settings.max_collision_visits_scaling_end = 0;
+  settings.collision_scaling.scaling_end = 0;
   SearchSession session(engine.get(), &backend, &responder, settings,
                         TimeManager::MoveBudget{}, root, GoParams{.nodes = 18},
                         std::chrono::steady_clock::now());
@@ -1828,7 +1825,7 @@ TEST(Lc5SearchTest, AbortMidGatherCancelsLeavesWithoutLeakingReservations) {
   settings.minibatch_size = 8;
   // Disable collision scaling so round 1 fans out all 8 children onto the DFS
   // stack at once, exercising mid-round stop + remaining-frame rollback.
-  settings.max_collision_visits_scaling_end = 0;
+  settings.collision_scaling.scaling_end = 0;
   SearchSession session(engine.get(), &backend, &responder, settings,
                         TimeManager::MoveBudget{}, root,
                         GoParams{.nodes = 100, .infinite = true},
