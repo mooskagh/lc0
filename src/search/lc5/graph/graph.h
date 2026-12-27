@@ -83,6 +83,14 @@ struct BatchEdgePick {
 };
 
 template <typename P>
+struct DivergentChildBackup {
+  typename P::BackupValue backup{};
+  // Maximum visits this short-circuit can consume (>= 1); values > 1 allow
+  // edge-visit catch-up on transposition surplus.
+  uint32_t max_visits_count = 1;
+};
+
+template <typename P>
 struct BatchSelectResult {
   enum class Status : uint8_t {
     kEdgesPicked,
@@ -101,6 +109,8 @@ struct BatchSelectResult {
   // Parent-frame backup populated for `kNodeTerminal`, `kNodeProven`, and
   // `kNodeDiverged`.
   typename P::BackupValue backup{};
+  // Number of visits consumed by an out-of-order short-circuit (>= 1).
+  uint32_t backup_visits_count = 1;
 };
 
 // Contract required of a policy `P` used with `GameGraph<P>`.
@@ -114,12 +124,13 @@ concept GraphPolicy =
     std::semiregular<typename P::EdgeStats> &&
     std::default_initializable<typename P::BackupValue> &&
     std::movable<typename P::BackupValue> &&
-    requires(
-        const Node<P>& const_node, Node<P>& node, TriedEdge<P>& edge,
-        const typename P::EdgeStats& edge_stats,
-        const typename P::Params& params, const typename P::BackupValue& backup,
-        const NodeEval& eval, int visits_to_distribute, int& max_limit_io,
-        uint64_t remaining_playouts, std::vector<BatchEdgePick<P>>& picks_out) {
+    requires(const Node<P>& const_node, Node<P>& node, TriedEdge<P>& edge,
+             const typename P::EdgeStats& edge_stats,
+             const typename P::Params& params,
+             const typename P::BackupValue& backup, const NodeEval& eval,
+             int visits_to_distribute, int& max_limit_io,
+             uint64_t remaining_playouts, uint32_t backup_visit_count,
+             std::vector<BatchEdgePick<P>>& picks_out) {
       { P::MakeNodeStats(eval) } -> std::same_as<typename P::NodeStats>;
       { P::BackupTerminal(node) } -> std::same_as<typename P::BackupValue>;
       {
@@ -127,13 +138,13 @@ concept GraphPolicy =
       } -> std::same_as<std::optional<typename P::BackupValue>>;
       {
         P::GetDivergentChildBackup(const_node, edge_stats, params)
-      } -> std::same_as<std::optional<typename P::BackupValue>>;
+      } -> std::same_as<std::optional<DivergentChildBackup<P>>>;
       {
         P::PickEdgesForBatch(const_node, params, visits_to_distribute,
                              max_limit_io, remaining_playouts, picks_out)
       } -> std::same_as<void>;
       {
-        P::BackupThroughEdge(node, edge, backup)
+        P::BackupThroughEdge(node, edge, backup, backup_visit_count)
       } -> std::same_as<typename P::BackupValue>;
     };
 
@@ -209,7 +220,8 @@ class GameGraph {
   void AddEdgeInFlight(NodeKey key, uint16_t edge_index, uint32_t delta);
   void ReleaseEdgeInFlight(NodeKey key, uint16_t edge_index, uint32_t delta);
   BackupValue BackupThroughEdgeByIndex(NodeKey key, uint16_t edge_index,
-                                       BackupValue backup);
+                                       BackupValue backup,
+                                       uint32_t visit_count = 1);
 
   // Sweeps shards globally and erases unreserved non-`keep` nodes provably
   // unreachable from `root_fp`, shrinking sparse shards. Stops promptly if
@@ -318,10 +330,15 @@ BatchSelectResult<P> GameGraph<P>::SelectEdgesForBatch(
     }
   }
   if (incoming_edge_stats) {
-    if (auto backup = P::GetDivergentChildBackup(
+    if (auto divergent = P::GetDivergentChildBackup(
             std::as_const(*node), *incoming_edge_stats, params)) {
+      assert(divergent->max_visits_count >= 1);
+      const uint32_t consumed_visits_count =
+          std::min<uint32_t>(static_cast<uint32_t>(visits_to_distribute),
+                             divergent->max_visits_count);
       return {.status = BatchSelectResult<P>::kNodeDiverged,
-              .backup = std::move(*backup)};
+              .backup = std::move(divergent->backup),
+              .backup_visits_count = consumed_visits_count};
     }
   }
   P::PickEdgesForBatch(std::as_const(*node), params, visits_to_distribute,
@@ -350,12 +367,15 @@ void GameGraph<P>::ReleaseEdgeInFlight(NodeKey key, uint16_t edge_index,
 
 template <GraphPolicy P>
 typename P::BackupValue GameGraph<P>::BackupThroughEdgeByIndex(
-    NodeKey key, uint16_t edge_index, BackupValue backup) {
+    NodeKey key, uint16_t edge_index, BackupValue backup,
+    uint32_t visit_count) {
+  assert(visit_count >= 1);
   auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
   Node& node = FindOrAssert(shard.nodes, key);
-  node.ReleaseEdge(edge_index, /*delta=*/1);
-  return P::BackupThroughEdge(node, node.tried()[edge_index], backup);
+  node.ReleaseEdge(edge_index, visit_count);
+  return P::BackupThroughEdge(node, node.tried()[edge_index], backup,
+                              visit_count);
 }
 
 template <GraphPolicy P>

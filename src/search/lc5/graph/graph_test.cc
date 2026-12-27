@@ -56,9 +56,10 @@ struct TestPolicy : PuctPolicy<TestPolicy> {
 
   static BackupValue BackupThroughEdge(Node<TestPolicy>& node,
                                        TriedEdge<TestPolicy>& edge,
-                                       const BackupValue& backup) {
-    node.stats.Add(backup.value);
-    edge.stats.Add(backup.value);
+                                       const BackupValue& backup,
+                                       uint32_t visit_count) {
+    node.stats.Add(backup.value, visit_count);
+    edge.stats.Add(backup.value, visit_count);
     TightenEdgeBounds(node, edge, backup.bounds);
     return {backup.value.Parent(), node.stats.bounds.Parent()};
   }
@@ -1048,9 +1049,10 @@ TEST(Lc5GraphTest, NonPrefixEdgeReservationExpandsTriedCleanly) {
     }
     static BackupValue BackupThroughEdge(Node<NonPrefixPolicy>& node,
                                          TriedEdge<NonPrefixPolicy>& edge,
-                                         const BackupValue& backup) {
-      node.stats.Add(backup.value);
-      edge.stats.Add(backup.value);
+                                         const BackupValue& backup,
+                                         uint32_t visit_count) {
+      node.stats.Add(backup.value, visit_count);
+      edge.stats.Add(backup.value, visit_count);
       return {backup.value.Parent(), node.stats.bounds.Parent()};
     }
   };
@@ -1116,16 +1118,18 @@ TEST(Lc5GraphTest, CustomNonValueStatsPolicyWorksWithGameGraph) {
         Node<CustomPolicy>& /*node*/, const Params& /*params*/) {
       return std::nullopt;
     }
-    static std::optional<BackupValue> GetDivergentChildBackup(
-        const Node<CustomPolicy>& /*node*/,
-        const EdgeStats& /*incoming_edge_stats*/, const Params& /*params*/) {
+    static std::optional<DivergentChildBackup<CustomPolicy>>
+    GetDivergentChildBackup(const Node<CustomPolicy>& /*node*/,
+                            const EdgeStats& /*incoming_edge_stats*/,
+                            const Params& /*params*/) {
       return std::nullopt;
     }
     static BackupValue BackupThroughEdge(Node<CustomPolicy>& node,
                                          TriedEdge<CustomPolicy>& edge,
-                                         const BackupValue& backup) {
-      ++node.stats.sample_count;
-      ++edge.stats.traversal_count;
+                                         const BackupValue& backup,
+                                         uint32_t visit_count) {
+      node.stats.sample_count += visit_count;
+      edge.stats.traversal_count += visit_count;
       node.stats.is_pinned |= backup.is_pin;
       return backup;
     }
@@ -1222,17 +1226,19 @@ TEST(Lc5GraphTest, CustomNonValueStatsPolicyWorksWithGameGraph) {
 
 TEST(Lc5GraphTest, SelectEdgesForBatchReturnsDivergedWithoutReserving) {
   struct DivergingPolicy : PuctPolicy<DivergingPolicy> {
-    static std::optional<BackupValue> GetDivergentChildBackup(
-        const Node<DivergingPolicy>& node, const EdgeStats& incoming_edge_stats,
-        const Params& /*params*/) {
+    static std::optional<DivergentChildBackup<DivergingPolicy>>
+    GetDivergentChildBackup(const Node<DivergingPolicy>& node,
+                            const EdgeStats& incoming_edge_stats,
+                            const Params& /*params*/) {
       if (node.stats.visits > incoming_edge_stats.visits) {
-        return BackupValue{
-            .value = VisitValue{.q = node.stats.Q(),
-                                .d = node.stats.D(),
-                                .m = node.stats.M()}
-                         .Parent(),
-            .bounds = node.stats.bounds.Parent(),
-            .child_visits = node.stats.visits};
+        return DivergentChildBackup<DivergingPolicy>{
+            .backup = BackupValue{.value = VisitValue{.q = node.stats.Q(),
+                                                      .d = node.stats.D(),
+                                                      .m = node.stats.M()}
+                                               .Parent(),
+                                  .bounds = node.stats.bounds.Parent(),
+                                  .child_visits = node.stats.visits},
+            .max_visits_count = node.stats.visits - incoming_edge_stats.visits};
       }
       return std::nullopt;
     }
@@ -1243,9 +1249,10 @@ TEST(Lc5GraphTest, SelectEdgesForBatchReturnsDivergedWithoutReserving) {
     }
     static BackupValue BackupThroughEdge(Node<DivergingPolicy>& node,
                                          TriedEdge<DivergingPolicy>& edge,
-                                         const BackupValue& backup) {
-      node.stats.Add(backup.value);
-      edge.stats.Add(backup.value);
+                                         const BackupValue& backup,
+                                         uint32_t visit_count) {
+      node.stats.Add(backup.value, visit_count);
+      edge.stats.Add(backup.value, visit_count);
       TightenEdgeBounds(node, edge, backup.bounds);
       return {backup.value.Parent(), node.stats.bounds.Parent()};
     }
@@ -1286,7 +1293,8 @@ TEST(Lc5GraphTest, SelectEdgesForBatchReturnsDivergedWithoutReserving) {
             lc5::BatchSelectResult<DivergingPolicy>::kEdgesPicked);
   graph.ReleaseEdgeInFlight(key, picks[0].edge_index, 1);
 
-  // Stale incoming edge stats -> returns kNodeDiverged with backup value and
+  // Stale incoming edge stats -> returns kNodeDiverged with backup value,
+  // clamps `backup_visits_count` to `min(visits_to_distribute, surplus)`, and
   // leaves reservations untouched.
   const ValueStats stale{.visits = 1, .q = 0.0f, .d = 0.0f, .m = 5.0f};
   const auto diverged = graph.SelectEdgesForBatch(
@@ -1294,11 +1302,46 @@ TEST(Lc5GraphTest, SelectEdgesForBatchReturnsDivergedWithoutReserving) {
       picks);
   EXPECT_EQ(diverged.status,
             lc5::BatchSelectResult<DivergingPolicy>::kNodeDiverged);
+  EXPECT_EQ(diverged.backup_visits_count, 1u);
   EXPECT_FLOAT_EQ(diverged.backup.value.q, -0.6f);
   EXPECT_FLOAT_EQ(diverged.backup.value.d, 0.2f);
   EXPECT_FLOAT_EQ(diverged.backup.value.m, 11.0f);
   EXPECT_EQ(diverged.backup.child_visits, 2u);
   EXPECT_EQ(graph.ReadNode(key, &Node<DivergingPolicy>::in_flight), 0u);
+
+  // Multi-visit surplus: build 5 visits on `key`, then verify
+  // `backup_visits_count == min(visits_to_distribute, surplus)` and multi-visit
+  // `BackupThroughEdgeByIndex` releases exact reservation counts.
+  ASSERT_EQ(graph
+                .SelectEdgesForBatch(key, TestParams(),
+                                     /*is_stop_at_proven=*/false, std::nullopt,
+                                     100, 3, max_limit, picks)
+                .status,
+            lc5::BatchSelectResult<DivergingPolicy>::kEdgesPicked);
+  EXPECT_EQ(graph.ReadNode(key, &Node<DivergingPolicy>::in_flight), 3u);
+  graph.BackupThroughEdgeByIndex(key, picks[0].edge_index,
+                                 {.value = {.q = 0.6f, .d = 0.2f, .m = 10.0f}},
+                                 /*visit_count=*/3);
+  EXPECT_EQ(graph.ReadNode(key, &Node<DivergingPolicy>::in_flight), 0u);
+  EXPECT_EQ(
+      graph.ReadNode(
+          key, [](const Node<DivergingPolicy>& n) { return n.stats.visits; }),
+      5u);
+
+  // Surplus is 5 - 1 = 4: frame of 2 consumes 2; frame of 10 consumes 4.
+  const auto partial_catchup =
+      graph.SelectEdgesForBatch(key, TestParams(), /*is_stop_at_proven=*/false,
+                                stale, 100, 2, max_limit, picks);
+  EXPECT_EQ(partial_catchup.status,
+            lc5::BatchSelectResult<DivergingPolicy>::kNodeDiverged);
+  EXPECT_EQ(partial_catchup.backup_visits_count, 2u);
+
+  const auto capped_catchup =
+      graph.SelectEdgesForBatch(key, TestParams(), /*is_stop_at_proven=*/false,
+                                stale, 100, 10, max_limit, picks);
+  EXPECT_EQ(capped_catchup.status,
+            lc5::BatchSelectResult<DivergingPolicy>::kNodeDiverged);
+  EXPECT_EQ(capped_catchup.backup_visits_count, 4u);
 }
 
 TEST(Lc5GraphTest, SelectEdgesForBatchAppliesMixedMultiEdgeReservations) {
@@ -1347,9 +1390,10 @@ TEST(Lc5GraphTest, SelectEdgesForBatchAppliesMixedMultiEdgeReservations) {
     }
     static BackupValue BackupThroughEdge(Node<MixedPicksPolicy>& node,
                                          TriedEdge<MixedPicksPolicy>& edge,
-                                         const BackupValue& backup) {
-      node.stats.Add(backup.value);
-      edge.stats.Add(backup.value);
+                                         const BackupValue& backup,
+                                         uint32_t visit_count) {
+      node.stats.Add(backup.value, visit_count);
+      edge.stats.Add(backup.value, visit_count);
       return {backup.value.Parent(), node.stats.bounds.Parent()};
     }
   };

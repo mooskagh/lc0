@@ -68,14 +68,15 @@ struct PuctDag : PuctPolicy<PuctDag> {
 
   // Short-circuits descent at a transposed child whose stats or bounds have
   // diverged from the parent's cached `incoming_edge_stats` (matching
-  // dag_classic's ShouldStopPickingHere), refreshing the parent edge without
-  // descending to a leaf or paying an NN evaluation. Bounds divergence triggers
-  // only when the child carries strictly tighter bounds than the edge (so an
-  // evicted and re-materialized child with looser bounds never short-circuits
-  // or spins).
-  static std::optional<BackupValue> GetDivergentChildBackup(
+  // dag_classic's ShouldStopPickingHere), or whose visit count has a catch-up
+  // surplus above `incoming_edge_stats.visits` (KataGo-style edge-visit
+  // catch-up), refreshing the parent edge without descending to a leaf or
+  // paying an NN evaluation. Bounds divergence triggers only when the child
+  // carries strictly tighter bounds than the edge (so an evicted and
+  // re-materialized child with looser bounds never short-circuits or spins).
+  static std::optional<DivergentChildBackup<PuctDag>> GetDivergentChildBackup(
       const Node<PuctDag>& node, const EdgeStats& incoming_edge_stats,
-      const Params& /*params*/) {
+      const Params& params) {
     constexpr float kQDiffLimit = 0.01f;
     constexpr float kDDiffLimit = 0.01f;
     constexpr float kMDiffLimit = 2.0f;
@@ -92,8 +93,21 @@ struct PuctDag : PuctPolicy<PuctDag> {
         (std::abs(current.value.q - incoming_edge_stats.Q()) >= kQDiffLimit ||
          std::abs(current.value.d - incoming_edge_stats.D()) >= kDDiffLimit ||
          std::abs(current.value.m - incoming_edge_stats.M()) >= kMDiffLimit);
-    if (incoming_edge_stats.visits == 0 || tighter_bounds || diverged_value) {
-      return current;
+    uint32_t catchup_surplus_count = 0;
+    if (params.edge_visit_catchup_fraction > 0.0f && more_visits) {
+      const uint32_t catchup_target_visits = static_cast<uint32_t>(
+          static_cast<double>(node.stats.visits) *
+          static_cast<double>(params.edge_visit_catchup_fraction));
+      if (catchup_target_visits > incoming_edge_stats.visits) {
+        catchup_surplus_count =
+            catchup_target_visits - incoming_edge_stats.visits;
+      }
+    }
+    if (incoming_edge_stats.visits == 0 || tighter_bounds || diverged_value ||
+        catchup_surplus_count > 0) {
+      return DivergentChildBackup<PuctDag>{
+          .backup = current,
+          .max_visits_count = std::max<uint32_t>(1, catchup_surplus_count)};
     }
     return std::nullopt;
   }
@@ -104,32 +118,37 @@ struct PuctDag : PuctPolicy<PuctDag> {
     return MakeCurrentBackup(node, is_repetition);
   }
 
-  // Folds `backup` into the node and the edge the visit took, and returns the
-  // node's current value and bounds. The node's mean swaps the edge's old
-  // contribution (n visits at its cached value) for the new one (n + 1 visits
-  // at the child's value). Repetition draws and freshly re-materialized evicted
-  // children (child_visits <= max(1, edge visits / 2)) blend incrementally
-  // instead of overwriting prior edge visits, while still allowing DAG swaps to
-  // resume cleanly after repetition splits or once a re-materialized child is
-  // re-searched.
+  // Folds `visit_count` visits of `backup` into the node and the edge the
+  // visit took, and returns the node's current value and bounds. The node's
+  // mean swaps the edge's old contribution (n visits at its cached value) for
+  // the new one (n + visit_count visits at the child's value). Repetition draws
+  // and freshly re-materialized evicted children (child_visits <= max(1, edge
+  // visits / 2)) blend incrementally instead of overwriting prior edge visits,
+  // while still allowing DAG swaps to resume cleanly after repetition splits or
+  // once a re-materialized child is re-searched.
   static BackupValue BackupThroughEdge(Node<PuctDag>& node,
                                        TriedEdge<PuctDag>& edge,
-                                       const BackupValue& backup) {
+                                       const BackupValue& backup,
+                                       uint32_t visit_count) {
+    assert(visit_count >= 1);
     if (backup.is_repetition ||
         (edge.stats.visits > 0 &&
          backup.child_visits <= std::max<uint32_t>(1, edge.stats.visits / 2))) {
-      node.stats.Add(backup.value);
-      edge.stats.Add(backup.value);
+      node.stats.Add(backup.value, visit_count);
+      edge.stats.Add(backup.value, visit_count);
     } else {
       ValueStats& stats = node.stats;
       ValueStats& edge_stats = edge.stats;
       const VisitValue& value = backup.value;
-      const double n = static_cast<double>(edge_stats.visits++);
-      const double total = static_cast<double>(++stats.visits);
-      const auto update_mean = [n, total](float current, float old_edge,
-                                          float new_value) {
+      const double n = static_cast<double>(edge_stats.visits);
+      const double m = static_cast<double>(visit_count);
+      edge_stats.visits += visit_count;
+      stats.visits += visit_count;
+      const double total = static_cast<double>(stats.visits);
+      const auto update_mean = [n, m, total](float current, float old_edge,
+                                             float new_value) {
         const double delta = (n * (static_cast<double>(new_value) - old_edge) +
-                              (static_cast<double>(new_value) - current)) /
+                              m * (static_cast<double>(new_value) - current)) /
                              total;
         return static_cast<float>(static_cast<double>(current) + delta);
       };

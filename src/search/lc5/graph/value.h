@@ -88,12 +88,17 @@ struct ValueStats {
   float Q() const { return q; }
   float D() const { return d; }
   float M() const { return m; }
-  void Add(const VisitValue& value) {
-    ++visits;
-    const float n = static_cast<float>(visits);
-    q += (value.q - q) / n;
-    d += (value.d - d) / n;
-    m += (value.m - m) / n;
+  void Add(const VisitValue& value, uint32_t visit_count = 1) {
+    if (visit_count == 0) return;
+    visits += visit_count;
+    const double weight =
+        static_cast<double>(visit_count) / static_cast<double>(visits);
+    q = static_cast<float>(static_cast<double>(q) +
+                           weight * (static_cast<double>(value.q) - q));
+    d = static_cast<float>(static_cast<double>(d) +
+                           weight * (static_cast<double>(value.d) - d));
+    m = static_cast<float>(static_cast<double>(m) +
+                           weight * (static_cast<double>(value.m) - m));
   }
 };
 

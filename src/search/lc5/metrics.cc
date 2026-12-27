@@ -37,8 +37,7 @@ std::string Metrics::Format(size_t graph_nodes_count,
   std::ostringstream out;
   out << "lc5 eps_evals=" << nn_evaluations.load(std::memory_order_relaxed)
       << " batches=" << evaluation_batches.load(std::memory_order_relaxed)
-      << " partial="
-      << partial_batches_count.load(std::memory_order_relaxed)
+      << " partial=" << partial_batches_count.load(std::memory_order_relaxed)
       << " cache=" << cache_hits.load(std::memory_order_relaxed)
       << " ooo=" << out_of_order_visits.load(std::memory_order_relaxed)
       << " terminal=" << terminal_visits.load(std::memory_order_relaxed)
@@ -53,6 +52,8 @@ std::string Metrics::Format(size_t graph_nodes_count,
       << " rejected=" << publications_rejected.load(std::memory_order_relaxed)
       << " col_events=" << collision_events.load(std::memory_order_relaxed)
       << " col_visits=" << collision_visits.load(std::memory_order_relaxed)
+      << " div_events=" << diverged_events.load(std::memory_order_relaxed)
+      << " div_visits=" << diverged_visits.load(std::memory_order_relaxed)
       << " sel_steps=" << selection_node_steps.load(std::memory_order_relaxed)
       << " bak_steps=" << backup_node_steps.load(std::memory_order_relaxed);
   return out.str();

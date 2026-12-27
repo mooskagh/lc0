@@ -77,6 +77,11 @@ const OptionId kStickyEndgames{
     "Prove wins, draws and losses from terminal positions up the tree and use "
     "them in selection, the move choice, early stopping and mate scores. "
     "Repetition draws are not proven."};
+const OptionId kEdgeVisitCatchupFraction{
+    "edge-visit-catchup-fraction", "EdgeVisitCatchupFraction",
+    "Fraction of a transposed child's visits an incoming edge can catch up to "
+    "without descending for an NN evaluation (0 disables catch-up, 1 catches "
+    "up to the full visit surplus)."};
 
 }  // namespace
 
@@ -103,6 +108,8 @@ void PuctParams::Populate(OptionsParser* options) {
   options->Add<FloatOption>(kMovesLeftQuadraticFactor, -1.0f, 1.0f) =
       ml.quadratic_factor;
   options->Add<BoolOption>(kStickyEndgames) = defaults.sticky_endgames;
+  options->Add<FloatOption>(kEdgeVisitCatchupFraction, 0.0f, 1.0f) =
+      defaults.edge_visit_catchup_fraction;
 }
 
 PuctParams PuctParams::FromOptions(const OptionsDict& options,
@@ -125,7 +132,9 @@ PuctParams PuctParams::FromOptions(const OptionsDict& options,
            .constant_factor = options.Get<float>(kMovesLeftConstantFactor),
            .scaled_factor = options.Get<float>(kMovesLeftScaledFactor),
            .quadratic_factor = options.Get<float>(kMovesLeftQuadraticFactor)},
-      .sticky_endgames = options.Get<bool>(kStickyEndgames)};
+      .sticky_endgames = options.Get<bool>(kStickyEndgames),
+      .edge_visit_catchup_fraction =
+          options.Get<float>(kEdgeVisitCatchupFraction)};
 }
 
 float PuctParams::MovesLeft::Utility(float child_m, float node_m,

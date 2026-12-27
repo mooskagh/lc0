@@ -65,6 +65,8 @@ struct Metrics {
   std::atomic<uint64_t> collision_events{0};
   std::atomic<uint64_t> collision_visits{0};
   std::atomic<uint64_t> out_of_order_visits{0};
+  std::atomic<uint64_t> diverged_events{0};
+  std::atomic<uint64_t> diverged_visits{0};
 
   std::string Format(size_t graph_nodes_count, size_t active_leaves_count,
                      size_t queued_batches_count) const;
@@ -129,6 +131,8 @@ class LocalMetrics {
     flush(target_.collision_events, collision_events_count);
     flush(target_.collision_visits, collision_visits_count);
     flush(target_.out_of_order_visits, out_of_order_visits_count);
+    flush(target_.diverged_events, diverged_events_count);
+    flush(target_.diverged_visits, diverged_visits_count);
   }
 
   uint64_t terminal_visits_count = 0;
@@ -141,6 +145,8 @@ class LocalMetrics {
   uint64_t collision_events_count = 0;
   uint64_t collision_visits_count = 0;
   uint64_t out_of_order_visits_count = 0;
+  uint64_t diverged_events_count = 0;
+  uint64_t diverged_visits_count = 0;
 
  private:
   Metrics& target_;

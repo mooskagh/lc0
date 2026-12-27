@@ -85,6 +85,9 @@ struct PuctParams {
   // Use proven bounds in selection, the move choice, early stopping and
   // mate scores. Bounds are tracked either way.
   bool sticky_endgames = false;
+  // Fraction of a transposed child's visits an incoming edge can catch up to
+  // without descending for an NN evaluation (0 disables surplus catch-up).
+  float edge_visit_catchup_fraction = 1.0f;
 
   static void Populate(OptionsParser* options);
   // Moves-left stays off if the backend has no moves-left head.
@@ -191,7 +194,7 @@ struct PuctPolicy {
                                                       const Params& params);
   // Optional DAG short-circuit: returns a parent-frame backup if `node` can
   // refresh `incoming_edge_stats` without descending further.
-  static std::optional<BackupValue> GetDivergentChildBackup(
+  static std::optional<DivergentChildBackup<Self>> GetDivergentChildBackup(
       const Node<Self>& /*node*/, const EdgeStats& /*incoming_edge_stats*/,
       const Params& /*params*/) {
     return std::nullopt;

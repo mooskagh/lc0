@@ -119,7 +119,8 @@ OptionsParser MakeOptionsParser(
 
 std::unique_ptr<SearchAlgorithm> MakeConfiguredEngine(
     std::string_view name, bool sticky_endgames = false,
-    int history_key_length = 7) {
+    int history_key_length = 7,
+    std::optional<float> edge_visit_catchup_fraction = std::nullopt) {
   const std::string history_len_str = std::to_string(history_key_length);
   OptionsParser parser = MakeOptionsParser(
       {{"CPuct", "1"},
@@ -130,6 +131,10 @@ std::unique_ptr<SearchAlgorithm> MakeConfiguredEngine(
        {"MovesLeft", "false"},
        {"StickyEndgames", sticky_endgames ? "true" : "false"},
        {"HistoryKeyLength", history_len_str}});
+  if (edge_visit_catchup_fraction) {
+    parser.SetUciOption("EdgeVisitCatchupFraction",
+                        std::to_string(*edge_visit_catchup_fraction));
+  }
   auto engine = MakeSearchAlgorithm(name);
   engine->Configure(parser.GetOptionsDict(), kMlh);
   return engine;
@@ -242,6 +247,8 @@ TEST(Lc5PuctTest, OptionDefaultsMatchParams) {
   EXPECT_EQ(params.moves_left.quadratic_factor,
             defaults.moves_left.quadratic_factor);
   EXPECT_FALSE(params.sticky_endgames);
+  EXPECT_FLOAT_EQ(params.edge_visit_catchup_fraction,
+                  defaults.edge_visit_catchup_fraction);
 }
 
 TEST(Lc5PuctTest, OptionsReachParams) {
@@ -252,12 +259,14 @@ TEST(Lc5PuctTest, OptionsReachParams) {
   parser.SetUciOption("MovesLeft", "true");
   parser.SetUciOption("MovesLeftSlope", "0.01");
   parser.SetUciOption("StickyEndgames", "true");
+  parser.SetUciOption("EdgeVisitCatchupFraction", "0.5");
   const auto params = PuctParams::FromOptions(parser.GetOptionsDict(), kMlh);
   EXPECT_EQ(params.cpuct, 3.0f);
   EXPECT_EQ(params.fpu_strategy, FpuStrategy::kAbsolute);
   EXPECT_TRUE(params.moves_left.enabled);
   EXPECT_EQ(params.moves_left.slope, 0.01f);
   EXPECT_TRUE(params.sticky_endgames);
+  EXPECT_FLOAT_EQ(params.edge_visit_catchup_fraction, 0.5f);
   // Without a moves-left head the option has no effect.
   EXPECT_FALSE(
       PuctParams::FromOptions(parser.GetOptionsDict(), MakeAttributes(false))
@@ -1052,8 +1061,11 @@ TEST(Lc5PuctTest, PuctDagTtAndDivergenceShortCircuitAndConcurrentInFlight) {
   shared_via_p2.Append(kh2_kg2);
   ASSERT_EQ(MakeNodeKey(shared_via_p2, 0), shared.key);
 
+  // Disable surplus catch-up here to test legacy divergence thresholds
+  // (Q/D/M diff and tighter bounds) in isolation.
   auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/true,
-                                     /*history_key_length=*/0);
+                                     /*history_key_length=*/0,
+                                     /*edge_visit_catchup_fraction=*/0.0f);
   Metrics metrics;
   ASSERT_TRUE(engine->InsertNode(
       p1.key, {.leaf = {.q = 0.0f}, .moves = {kg1_kg2}, .priors = {1.0f}}));
@@ -1162,7 +1174,8 @@ TEST(Lc5PuctTest, PuctDagTtAndDivergenceShortCircuitAndConcurrentInFlight) {
     mate_leaf.history.Append(shared_reply);
     mate_leaf.key = MakeNodeKey(mate_leaf.history, 0);
     auto bounds_engine = MakeConfiguredEngine(
-        "puct-dag", /*sticky_endgames=*/false, /*history_key_length=*/0);
+        "puct-dag", /*sticky_endgames=*/false, /*history_key_length=*/0,
+        /*edge_visit_catchup_fraction=*/0.0f);
     Metrics bm;
     ASSERT_TRUE(bounds_engine->InsertNode(
         p1.key, {.moves = {kg1_kg2}, .priors = {1.0f}}));
@@ -1218,7 +1231,8 @@ TEST(Lc5PuctTest, PuctDagEvictedChildWithLooserBoundsDoesNotSpinOrClearProof) {
   Metrics metrics;
 
   auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/true,
-                                     /*history_key_length=*/0);
+                                     /*history_key_length=*/0,
+                                     /*edge_visit_catchup_fraction=*/0.0f);
   const uint64_t root_fp =
       MakeReachabilityFingerprint(root.history.Last().GetBoard());
   const uint64_t child_fp =
@@ -1757,10 +1771,26 @@ TEST(Lc5PuctTest, PuctDagRepetitionBackupDoesNotOverwriteSharedEdge) {
     engine->FillThinkingInfo(p2_origin, info);
     EXPECT_EQ(info.score, CentipawnsFromQ(8.0f / 11.0f));
 
+    // Warm up r0->k1->k2->p2_key (3 TT syncs + 10 surplus catch-up visits at
+    // p2_key; p2_key itself is never modified by catch-up).
     for (int i = 0; i < 3; ++i) {
       const auto warmup = GatherOne(*engine, r0_origin, metrics);
       ASSERT_TRUE(warmup.leaves.empty());
     }
+    {
+      auto r0_gatherer = engine->CreateBatchGatherer(r0_origin);
+      RecordingLeafSink sink;
+      const BatchGatherStats catchup_stats =
+          r0_gatherer->GatherBatch({.target_batch_size = 10,
+                                    .max_out_of_order_count = 10,
+                                    .visit_budget_remaining = 10,
+                                    .max_collision_visits_count = 10},
+                                   sink, metrics);
+      ASSERT_TRUE(sink.leaves.empty());
+      EXPECT_EQ(catchup_stats.out_of_order_completed_count, 10u);
+    }
+    engine->FillThinkingInfo(p2_origin, info);
+    EXPECT_EQ(info.score, CentipawnsFromQ(8.0f / 11.0f));
     const auto rep2 = GatherOne(*engine, r0_origin, metrics);
     ASSERT_EQ(rep2.leaves.size(), 1u);
     ASSERT_EQ(rep2.leaves[0].path.size(), 5u);
@@ -1833,6 +1863,20 @@ TEST(Lc5PuctTest, PuctDagRepetitionBackupDoesNotOverwriteSharedEdge) {
     const auto warmup = GatherOne(*engine, base_origin, metrics);
     ASSERT_TRUE(warmup.leaves.empty());
   }
+  {
+    auto base_gatherer = engine->CreateBatchGatherer(base_origin);
+    RecordingLeafSink sink;
+    const BatchGatherStats catchup_stats =
+        base_gatherer->GatherBatch({.target_batch_size = 10,
+                                    .max_out_of_order_count = 10,
+                                    .visit_budget_remaining = 10,
+                                    .max_collision_visits_count = 10},
+                                   sink, metrics);
+    ASSERT_TRUE(sink.leaves.empty());
+    EXPECT_EQ(catchup_stats.out_of_order_completed_count, 10u);
+  }
+  engine->FillThinkingInfo(parent_origin, info);
+  EXPECT_EQ(info.score, CentipawnsFromQ(8.0f / 11.0f));
 
   // GatherBatch detects 3-fold repetition inline, materializing child_rep2_key
   // and backing up the repetition draw without overwriting parent's edge.
@@ -2512,6 +2556,355 @@ TEST(Lc5PuctTest, GatherBatchHandlesConcurrentRootBecomingInFlightCleanly) {
   EXPECT_EQ(stats.out_of_order_completed_count, 0u);
   EXPECT_EQ(metrics.collision_events.load(), 0u);
   EXPECT_EQ(metrics.collision_visits.load(), 0u);
+}
+
+TEST(Lc5PuctTest, PuctDagEdgeVisitCatchupConsumesSurplusAndMatchesExactMeans) {
+  // 1. Kg1 Kb8 2. Kg2 and 1. Kh2 Kb8 2. Kg2 transpose to `shared` at HKL = 0.
+  PositionHistory root_h;
+  root_h.Reset(Position::FromFen("k7/p7/P7/8/8/8/8/7K w - - 0 1"));
+  const Move kg1 = Move::White({kFileH, kRank1}, {kFileG, kRank1});
+  const Move kh2 = Move::White({kFileH, kRank1}, {kFileH, kRank2});
+  const Move kb8 = Move::White({kFileA, kRank1}, {kFileB, kRank1});
+  const Move kg1_kg2 = Move::White({kFileG, kRank1}, {kFileG, kRank2});
+  const Move kh2_kg2 = Move::White({kFileH, kRank2}, {kFileG, kRank2});
+
+  PositionHistory p1_h = root_h;
+  p1_h.Append(kg1);
+  p1_h.Append(kb8);
+  PositionHistory p2_h = root_h;
+  p2_h.Append(kh2);
+  p2_h.Append(kb8);
+  PositionHistory shared_h = p1_h;
+  shared_h.Append(kg1_kg2);
+  const Move shared_reply = shared_h.Last().GetBoard().GenerateLegalMoves()[0];
+
+  const VisitOrigin p1{.key = MakeNodeKey(p1_h, 0), .history = p1_h};
+  const VisitOrigin p2{.key = MakeNodeKey(p2_h, 0), .history = p2_h};
+  const VisitOrigin shared{.key = MakeNodeKey(shared_h, 0),
+                           .history = shared_h};
+
+  auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/false,
+                                     /*history_key_length=*/0,
+                                     /*edge_visit_catchup_fraction=*/1.0f);
+  Metrics metrics;
+  ASSERT_TRUE(
+      engine->InsertNode(p1.key, {.leaf = {.q = 0.0f, .d = 0.2f, .m = 10.0f},
+                                  .moves = {kg1_kg2},
+                                  .priors = {1.0f}}));
+  ASSERT_TRUE(
+      engine->InsertNode(p2.key, {.leaf = {.q = 0.0f, .d = 0.2f, .m = 10.0f},
+                                  .moves = {kh2_kg2},
+                                  .priors = {1.0f}}));
+  // Child `shared` has Q = -0.4, D = 0.6, M = 8.0 -> parent frame (+0.4, 0.6,
+  // 9.0).
+  ASSERT_TRUE(engine->InsertNode(shared.key,
+                                 {.leaf = {.q = -0.4f, .d = 0.6f, .m = 8.0f},
+                                  .moves = {shared_reply},
+                                  .priors = {1.0f}}));
+
+  // First sync p1 -> shared (untried edge: 1 visit) and p2 -> shared (1 visit).
+  const auto sync_p1 = GatherOne(*engine, p1, metrics);
+  ASSERT_TRUE(sync_p1.leaves.empty());
+  EXPECT_EQ(sync_p1.out_of_order_completed_count, 1u);
+  const auto sync_p2 = GatherOne(*engine, p2, metrics);
+  ASSERT_TRUE(sync_p2.leaves.empty());
+  EXPECT_EQ(sync_p2.out_of_order_completed_count, 1u);
+
+  // Build 49 more visits on `shared` via `p2` with the EXACT SAME value
+  // (so Q/D/M difference is 0 — legacy divergence would NOT trigger!).
+  for (int i = 0; i < 49; ++i) {
+    const auto b = GatherOne(*engine, p2, metrics);
+    ASSERT_EQ(b.leaves.size(), 1u);
+    BackupLeaf(*engine, b.leaves[0], {.q = 0.4f, .d = 0.6f, .m = 7.0f},
+               metrics);
+  }
+  ASSERT_EQ(engine->GetNodeSummary(shared.key).visits, 50u);
+  ASSERT_EQ(engine->GetNodeSummary(p1.key).visits, 2u);
+  ASSERT_EQ(engine->GetNodeSummary(p1.key).best_edge_visits, 1u);
+
+  // Gather at `p1` with budget = 20 (< surplus 49): must consume all 20 visits
+  // in a single catch-up event with 0 NN leaves and 0 collisions, recording 1
+  // diverged event and 20 diverged visits.
+  auto p1_gatherer = engine->CreateBatchGatherer(p1);
+  const uint64_t div_events_before = metrics.diverged_events.load();
+  const uint64_t div_visits_before = metrics.diverged_visits.load();
+  {
+    RecordingLeafSink sink;
+    const BatchGatherStats stats =
+        p1_gatherer->GatherBatch({.target_batch_size = 20,
+                                  .max_out_of_order_count = 20,
+                                  .visit_budget_remaining = 20,
+                                  .max_collision_visits_count = 20},
+                                 sink, metrics);
+    EXPECT_TRUE(sink.leaves.empty());
+    EXPECT_EQ(stats.out_of_order_completed_count, 20u);
+  }
+  EXPECT_EQ(metrics.diverged_events.load() - div_events_before, 1u);
+  EXPECT_EQ(metrics.diverged_visits.load() - div_visits_before, 20u);
+  EXPECT_EQ(metrics.collision_events.load(), 0u);
+  EXPECT_EQ(metrics.collision_visits.load(), 0u);
+  // `shared` visits stayed 50; `p1` jumped from 2 to 22 (edge from 1 to 21).
+  EXPECT_EQ(engine->GetNodeSummary(shared.key).visits, 50u);
+  const NodeSummary p1_mid = engine->GetNodeSummary(p1.key);
+  EXPECT_EQ(p1_mid.visits, 22u);
+  EXPECT_EQ(p1_mid.best_edge_visits, 21u);
+  // Exact closed-form mean at p1: own(1 visit: q=0, d=0.2) + edge(21 visits:
+  // q=0.4, d=0.6).
+  ThinkingInfo p1_info;
+  engine->FillThinkingInfo(p1, p1_info);
+  const float expected_q_22 = (0.0f + 21.0f * 0.4f) / 22.0f;
+  const float expected_d_22 = (0.2f + 21.0f * 0.6f) / 22.0f;
+  const ThinkingInfo::WDL expected_wdl_22 =
+      WdlFromValue(expected_q_22, expected_d_22);
+  EXPECT_EQ(p1_info.score, CentipawnsFromQ(expected_q_22));
+  ASSERT_TRUE(p1_info.wdl.has_value());
+  EXPECT_EQ(p1_info.wdl->w, expected_wdl_22.w);
+  EXPECT_EQ(p1_info.wdl->d, expected_wdl_22.d);
+  EXPECT_EQ(p1_info.wdl->l, expected_wdl_22.l);
+
+  // Now gather with target = 100 (> remaining surplus 29): must consume the
+  // remaining 29 surplus visits via catch-up AND immediately fall back to
+  // normal descent producing 1 NN leaf (with zero spin!).
+  {
+    RecordingLeafSink sink;
+    const BatchGatherStats stats =
+        p1_gatherer->GatherBatch({.target_batch_size = 100,
+                                  .max_out_of_order_count = 100,
+                                  .visit_budget_remaining = 100,
+                                  .max_collision_visits_count = 10},
+                                 sink, metrics);
+    EXPECT_EQ(stats.out_of_order_completed_count, 29u);
+    ASSERT_EQ(sink.leaves.size(), 1u);
+    EXPECT_EQ(sink.leaves[0].path.size(), 2u);
+    engine->CancelPath(sink.leaves[0].path);
+  }
+  const NodeSummary p1_after = engine->GetNodeSummary(p1.key);
+  EXPECT_EQ(p1_after.visits, 51u);
+  EXPECT_EQ(p1_after.best_edge_visits, 50u);
+  EXPECT_EQ(engine->GetNodeSummary(shared.key).visits, 50u);
+
+  const float expected_q_51 = (0.0f + 50.0f * 0.4f) / 51.0f;
+  const float expected_d_51 = (0.2f + 50.0f * 0.6f) / 51.0f;
+  engine->FillThinkingInfo(p1, p1_info);
+  const ThinkingInfo::WDL expected_wdl_51 =
+      WdlFromValue(expected_q_51, expected_d_51);
+  EXPECT_EQ(p1_info.score, CentipawnsFromQ(expected_q_51));
+  ASSERT_TRUE(p1_info.wdl.has_value());
+  EXPECT_EQ(p1_info.wdl->w, expected_wdl_51.w);
+  EXPECT_EQ(p1_info.wdl->d, expected_wdl_51.d);
+  EXPECT_EQ(p1_info.wdl->l, expected_wdl_51.l);
+
+  // Verify zero leaked reservations on Clear().
+  engine->Clear();
+}
+
+TEST(Lc5PuctTest, PuctDagEdgeVisitCatchupFractionCapsTargetAndStopsCleanly) {
+  PositionHistory root_h;
+  root_h.Reset(Position::FromFen("k7/p7/P7/8/8/8/8/7K w - - 0 1"));
+  const Move kg1 = Move::White({kFileH, kRank1}, {kFileG, kRank1});
+  const Move kh2 = Move::White({kFileH, kRank1}, {kFileH, kRank2});
+  const Move kb8 = Move::White({kFileA, kRank1}, {kFileB, kRank1});
+  const Move kg1_kg2 = Move::White({kFileG, kRank1}, {kFileG, kRank2});
+  const Move kh2_kg2 = Move::White({kFileH, kRank2}, {kFileG, kRank2});
+
+  PositionHistory p1_h = root_h;
+  p1_h.Append(kg1);
+  p1_h.Append(kb8);
+  PositionHistory p2_h = root_h;
+  p2_h.Append(kh2);
+  p2_h.Append(kb8);
+  PositionHistory shared_h = p1_h;
+  shared_h.Append(kg1_kg2);
+  const Move shared_reply = shared_h.Last().GetBoard().GenerateLegalMoves()[0];
+
+  const VisitOrigin p1{.key = MakeNodeKey(p1_h, 0), .history = p1_h};
+  const VisitOrigin p2{.key = MakeNodeKey(p2_h, 0), .history = p2_h};
+  const VisitOrigin shared{.key = MakeNodeKey(shared_h, 0),
+                           .history = shared_h};
+
+  // With fraction = 0.5 and child.visits == 40, catch-up target is 20.
+  auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/false,
+                                     /*history_key_length=*/0,
+                                     /*edge_visit_catchup_fraction=*/0.5f);
+  Metrics metrics;
+  ASSERT_TRUE(engine->InsertNode(
+      p1.key, {.leaf = {.q = 0.0f}, .moves = {kg1_kg2}, .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(
+      p2.key, {.leaf = {.q = 0.0f}, .moves = {kh2_kg2}, .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(
+      shared.key,
+      {.leaf = {.q = -0.3f}, .moves = {shared_reply}, .priors = {1.0f}}));
+
+  ASSERT_TRUE(GatherOne(*engine, p1, metrics).leaves.empty());
+  ASSERT_TRUE(GatherOne(*engine, p2, metrics).leaves.empty());
+  for (int i = 0; i < 39; ++i) {
+    const auto b = GatherOne(*engine, p2, metrics);
+    ASSERT_EQ(b.leaves.size(), 1u);
+    BackupLeaf(*engine, b.leaves[0], {.q = 0.3f}, metrics);
+  }
+  ASSERT_EQ(engine->GetNodeSummary(shared.key).visits, 40u);
+
+  // Surplus up to floor(0.5 * 40) = 20 is 20 - 1 = 19, then descends to leaf.
+  auto p1_gatherer = engine->CreateBatchGatherer(p1);
+  RecordingLeafSink sink;
+  const BatchGatherStats stats =
+      p1_gatherer->GatherBatch({.target_batch_size = 50,
+                                .max_out_of_order_count = 50,
+                                .visit_budget_remaining = 50,
+                                .max_collision_visits_count = 10},
+                               sink, metrics);
+  EXPECT_EQ(stats.out_of_order_completed_count, 19u);
+  ASSERT_EQ(sink.leaves.size(), 1u);
+  EXPECT_EQ(engine->GetNodeSummary(p1.key).best_edge_visits, 20u);
+  engine->CancelPath(sink.leaves[0].path);
+  engine->Clear();
+}
+
+TEST(Lc5PuctTest, PuctDagCatchupDoesNotFireBelowTwoFoldRepetition) {
+  // 1. Nf3 Nf6 2. Ng1 Ng8 reaches an in-search 2-fold at ply 4, and 3. e4
+  // (a zeroing pawn push) transposes at HKL=0 to the same NodeKey as 1. e4.
+  // Even when 1. e4 has 50 visits, descending through the 2-fold path must NOT
+  // catch up free repetition-draw visits from 1. e4.
+  const VisitOrigin root = StartOrigin();
+  const Move w_nf3 = Move::White({kFileG, kRank1}, {kFileF, kRank3});
+  const Move b_nf6 = Move::White({kFileG, kRank1}, {kFileF, kRank3});
+  const Move w_ng1 = Move::White({kFileF, kRank3}, {kFileG, kRank1});
+  const Move b_ng8 = Move::White({kFileF, kRank3}, {kFileG, kRank1});
+  const Move w_e4 = Move::White({kFileE, kRank2}, {kFileE, kRank4});
+
+  PositionHistory direct_e4_h = root.history;
+  direct_e4_h.Append(w_e4);
+  const NodeKey e4_key = MakeNodeKey(direct_e4_h, 0);
+  const VisitOrigin e4_origin{.key = e4_key, .history = direct_e4_h};
+  const Move e4_reply = direct_e4_h.Last().GetBoard().GenerateLegalMoves()[0];
+
+  PositionHistory h = root.history;
+  const NodeKey n0 = MakeNodeKey(h, 0);
+  const VisitOrigin n0_origin{.key = n0, .history = h};
+  h.Append(w_nf3);
+  const NodeKey n1 = MakeNodeKey(h, 0);
+  h.Append(b_nf6);
+  const NodeKey n2 = MakeNodeKey(h, 0);
+  h.Append(w_ng1);
+  const NodeKey n3 = MakeNodeKey(h, 0);
+  h.Append(b_ng8);
+  ASSERT_EQ(h.Last().GetRepetitions(), 1);
+  const NodeKey n4 = MakeNodeKey(h, 0);
+  h.Append(w_e4);
+  ASSERT_EQ(MakeNodeKey(h, 0), e4_key);
+
+  auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/false,
+                                     /*history_key_length=*/0,
+                                     /*edge_visit_catchup_fraction=*/1.0f);
+  Metrics metrics;
+  ASSERT_TRUE(engine->InsertNode(
+      n0, {.leaf = {.q = 0.0f}, .moves = {w_nf3}, .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(
+      n1, {.leaf = {.q = 0.0f}, .moves = {b_nf6}, .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(
+      n2, {.leaf = {.q = 0.0f}, .moves = {w_ng1}, .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(
+      n3, {.leaf = {.q = 0.0f}, .moves = {b_ng8}, .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(
+      n4, {.leaf = {.q = 0.0f}, .moves = {w_e4}, .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(
+      e4_key, {.leaf = {.q = 0.2f}, .moves = {e4_reply}, .priors = {1.0f}}));
+
+  // Pump `e4_key` up to 50 visits directly.
+  for (int i = 0; i < 49; ++i) {
+    const auto b = GatherOne(*engine, e4_origin, metrics);
+    ASSERT_EQ(b.leaves.size(), 1u);
+    BackupLeaf(*engine, b.leaves[0], {.q = -0.2f}, metrics);
+  }
+  ASSERT_EQ(engine->GetNodeSummary(e4_key).visits, 50u);
+
+  // Warm up n0->n1->n2->n3 (3 TT syncs).
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_TRUE(GatherOne(*engine, n0_origin, metrics).leaves.empty());
+  }
+
+  // Descending from n0 through n4 (2-fold) -> e4_key must NOT catch up 50 free
+  // visits; it must descend past e4_key to an unmaterialized grandchild leaf.
+  auto gatherer = engine->CreateBatchGatherer(n0_origin);
+  RecordingLeafSink sink;
+  const BatchGatherStats stats =
+      gatherer->GatherBatch({.target_batch_size = 10,
+                             .max_out_of_order_count = 50,
+                             .visit_budget_remaining = 50,
+                             .max_collision_visits_count = 10},
+                            sink, metrics);
+  EXPECT_EQ(stats.out_of_order_completed_count, 0u);
+  ASSERT_EQ(sink.leaves.size(), 1u);
+  EXPECT_EQ(sink.leaves[0].path.size(), 6u);
+  ASSERT_TRUE(sink.leaves[0].first_two_fold_step_index.has_value());
+  EXPECT_EQ(*sink.leaves[0].first_two_fold_step_index, 4u);
+  engine->CancelPath(sink.leaves[0].path);
+  engine->Clear();
+}
+
+TEST(Lc5PuctTest, PuctDagEvictedChildWithCatchupPreservesProofAndDoesNotSpin) {
+  const VisitOrigin root = StartOrigin();
+  const Move move_a = M(kFileA, kFileA);
+  VisitOrigin child = root;
+  child.history.Append(move_a);
+  child.key = MakeNodeKey(child.history, 0);
+  const Move reply = child.history.Last().GetBoard().GenerateLegalMoves()[0];
+  VisitOrigin mate_leaf = child;
+  mate_leaf.history.Append(reply);
+  mate_leaf.key = MakeNodeKey(mate_leaf.history, 0);
+  Metrics metrics;
+
+  auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/true,
+                                     /*history_key_length=*/0,
+                                     /*edge_visit_catchup_fraction=*/1.0f);
+  const uint64_t root_fp =
+      MakeReachabilityFingerprint(root.history.Last().GetBoard());
+  const uint64_t child_fp =
+      MakeReachabilityFingerprint(child.history.Last().GetBoard());
+  ASSERT_TRUE(
+      engine->InsertNode(root.key, {.moves = {move_a}, .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(
+      child.key, {.moves = {reply}, .priors = {1.0f}}, root_fp));
+  ASSERT_TRUE(
+      engine->InsertNode(mate_leaf.key,
+                         {.terminal = TerminalKind::kCheckmate,
+                          .leaf = TerminalValue(TerminalKind::kCheckmate),
+                          .moves = {},
+                          .priors = {}},
+                         root_fp));
+
+  ASSERT_TRUE(GatherOne(*engine, root, metrics).leaves.empty());
+  ASSERT_TRUE(GatherOne(*engine, root, metrics).leaves.empty());
+  ASSERT_TRUE(engine->GetNodeSummary(root.key).decided);
+
+  // Evict child + mate_leaf, re-materialize child as unproven, build surplus.
+  const std::atomic<bool> is_stopping{false};
+  ASSERT_EQ(engine->EvictUnreachable(root.key, child_fp, is_stopping), 2u);
+  ASSERT_TRUE(engine->InsertNode(
+      child.key, {.leaf = {.q = 0.0f}, .moves = {reply}, .priors = {1.0f}}));
+  for (int i = 0; i < 8; ++i) {
+    const auto other = GatherOne(*engine, child, metrics);
+    ASSERT_EQ(other.leaves.size(), 1u);
+    BackupLeaf(*engine, other.leaves[0], {.q = 0.5f}, metrics);
+  }
+  ASSERT_EQ(engine->GetNodeSummary(child.key).visits, 9u);
+
+  // Catch up remaining surplus (9 - 2 = 7), then descend without spinning,
+  // preserving root's proven bound throughout.
+  auto gatherer = engine->CreateBatchGatherer(root);
+  RecordingLeafSink sink;
+  const BatchGatherStats stats =
+      gatherer->GatherBatch({.target_batch_size = 20,
+                             .max_out_of_order_count = 20,
+                             .visit_budget_remaining = 20,
+                             .max_collision_visits_count = 10},
+                            sink, metrics);
+  EXPECT_EQ(stats.out_of_order_completed_count, 7u);
+  ASSERT_EQ(sink.leaves.size(), 1u);
+  EXPECT_EQ(sink.leaves[0].path.size(), 2u);
+  EXPECT_TRUE(engine->GetNodeSummary(root.key).decided);
+  engine->CancelPath(sink.leaves[0].path);
+  engine->Clear();
 }
 
 }  // namespace

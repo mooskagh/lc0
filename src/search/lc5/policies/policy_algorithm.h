@@ -27,6 +27,7 @@
 
 #pragma once
 
+#include <absl/algorithm/container.h>
 #include <absl/cleanup/cleanup.h>
 #include <absl/container/flat_hash_set.h>
 #include <absl/types/span.h>
@@ -101,7 +102,7 @@ class PolicyAlgorithm final : public SearchAlgorithm {
       ++metrics.terminal_visits_count;
     }
     BackupPathSteps(path, P::MakeInsertedLeafBackup(value, terminal),
-                    /*leaf_steps_count=*/0,
+                    /*leaf_steps_count=*/0, /*visit_count=*/1,
                     {.first_step_index = first_two_fold_step_index,
                      .cycle_plies = two_fold_cycle_plies},
                     metrics);
@@ -185,7 +186,9 @@ class PolicyAlgorithm final : public SearchAlgorithm {
 
   void BackupPathSteps(absl::Span<const PathStep> path,
                        typename P::BackupValue backup, size_t leaf_steps_count,
-                       TwoFoldContext two_fold, LocalMetrics& metrics) {
+                       uint32_t visit_count, TwoFoldContext two_fold,
+                       LocalMetrics& metrics) {
+    assert(visit_count >= 1);
     metrics.RecordDepth(path.size() + 1);
     metrics.backup_node_steps_count += path.size() + leaf_steps_count;
     for (size_t step_index = path.size(); step_index-- > 0;) {
@@ -194,11 +197,11 @@ class PolicyAlgorithm final : public SearchAlgorithm {
           P::ApplyTwoFoldRepetition(
               backup, static_cast<float>(two_fold.cycle_plies) + 1.0f,
               params_)) {
-        ++metrics.two_fold_visits_count;
+        metrics.two_fold_visits_count += visit_count;
       }
       const PathStep& step = path[step_index];
-      backup =
-          graph_.BackupThroughEdgeByIndex(step.key, step.edge_index, backup);
+      backup = graph_.BackupThroughEdgeByIndex(step.key, step.edge_index,
+                                               backup, visit_count);
     }
   }
 
@@ -289,13 +292,13 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
 
     const size_t max_leaves_count = static_cast<size_t>(std::min<uint64_t>(
         config.target_batch_size, config.visit_budget_remaining));
-    const size_t max_out_of_order_count = static_cast<size_t>(
+    const size_t max_out_of_order_events_count = static_cast<size_t>(
         std::min<uint64_t>(std::max<size_t>(1, config.max_out_of_order_count),
                            config.visit_budget_remaining));
     int collisions_left_count = std::max(1, config.max_collision_visits_count);
 
     while (state.queued_leaves_count < max_leaves_count &&
-           state.stats.out_of_order_completed_count < max_out_of_order_count &&
+           state.ooo_events_count < max_out_of_order_events_count &&
            state.budget_used_count < config.visit_budget_remaining &&
            collisions_left_count > 0 && !state.is_root_queued &&
            !leaf_sink.IsInFlight(root_key_) &&
@@ -303,8 +306,8 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
       state.round_limit = static_cast<int>(std::min<uint64_t>({
           static_cast<uint64_t>(collisions_left_count),
           static_cast<uint64_t>(max_leaves_count - state.queued_leaves_count),
-          static_cast<uint64_t>(max_out_of_order_count -
-                                state.stats.out_of_order_completed_count),
+          static_cast<uint64_t>(max_out_of_order_events_count -
+                                state.ooo_events_count),
           config.visit_budget_remaining - state.budget_used_count,
       }));
       if (state.round_limit <= 0) break;
@@ -406,6 +409,7 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
     int round_limit = 0;
     int active_visits_count = 0;  // Uncommitted reservations on `full_path_`.
     size_t queued_leaves_count = 0;
+    size_t ooo_events_count = 0;
     uint64_t budget_used_count = 0;
     size_t round_rejections_count = 0;
     bool is_root_queued = false;
@@ -455,19 +459,26 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
     }
   }
 
-  void CompleteOutOfOrder(int visit_count, typename P::BackupValue backup,
+  void CompleteOutOfOrder(int frame_visit_count, uint32_t backup_visits_count,
+                          typename P::BackupValue backup,
                           size_t leaf_steps_count, TwoFoldContext two_fold,
                           BatchState& state) {
+    assert(backup_visits_count >= 1);
+    assert(backup_visits_count <= static_cast<uint32_t>(frame_visit_count));
     RecordSelectedDepth(full_path_.size(), state);
-    if (!full_path_.empty() && visit_count > 1) {
-      RecordCollision(full_path_, visit_count - 1);
-      state.active_visits_count = 1;
+    const int collision_visits_count =
+        frame_visit_count - static_cast<int>(backup_visits_count);
+    if (!full_path_.empty() && collision_visits_count > 0) {
+      RecordCollision(full_path_, collision_visits_count);
+      state.active_visits_count = static_cast<int>(backup_visits_count);
     }
-    algorithm_.BackupPathSteps(full_path_, backup, leaf_steps_count, two_fold,
+    algorithm_.BackupPathSteps(full_path_, std::move(backup), leaf_steps_count,
+                               backup_visits_count, two_fold,
                                state.local_metrics);
     state.active_visits_count = 0;
-    ++state.stats.out_of_order_completed_count;
-    ++state.budget_used_count;
+    ++state.ooo_events_count;
+    state.stats.out_of_order_completed_count += backup_visits_count;
+    state.budget_used_count += backup_visits_count;
   }
 
   void StepFrame(const DfsFrame& frame, BatchState& state) {
@@ -488,8 +499,15 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
         two_fold.first_step_index = full_path_.size();
         two_fold.cycle_plies = pos.GetPliesSincePrevRepetition();
       }
-      if (two_fold.first_step_index &&
-          full_path_.size() == *two_fold.first_step_index) {
+      // Never short-circuit or catch up at/below an in-search 2-fold repetition
+      // (a zeroing move below a 2-fold could otherwise turn a heavily visited
+      // transposition into a free repetition-draw fountain) or into an ancestor
+      // already on `full_path_` (cycle safety).
+      if (incoming_edge_stats &&
+          (two_fold.first_step_index ||
+           absl::c_any_of(full_path_, [&](const PathStep& step) {
+             return step.key == node_key;
+           }))) {
         incoming_edge_stats.reset();
       }
     }
@@ -508,17 +526,23 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
         return;
       case BatchSelectResult<P>::kNodeTerminal:
         ++state.local_metrics.terminal_visits_count;
-        CompleteOutOfOrder(frame.visit_count, std::move(selection.backup),
+        CompleteOutOfOrder(frame.visit_count, selection.backup_visits_count,
+                           std::move(selection.backup),
                            /*leaf_steps_count=*/1, two_fold, state);
         return;
       case BatchSelectResult<P>::kNodeProven:
         ++state.local_metrics.proven_visits_count;
-        CompleteOutOfOrder(frame.visit_count, std::move(selection.backup),
+        CompleteOutOfOrder(frame.visit_count, selection.backup_visits_count,
+                           std::move(selection.backup),
                            /*leaf_steps_count=*/1, two_fold, state);
         return;
       case BatchSelectResult<P>::kNodeDiverged:
         assert(!is_root);
-        CompleteOutOfOrder(frame.visit_count, std::move(selection.backup),
+        ++state.local_metrics.diverged_events_count;
+        state.local_metrics.diverged_visits_count +=
+            selection.backup_visits_count;
+        CompleteOutOfOrder(frame.visit_count, selection.backup_visits_count,
+                           std::move(selection.backup),
                            /*leaf_steps_count=*/0, two_fold, state);
         return;
       case BatchSelectResult<P>::kEdgesPicked:
@@ -582,6 +606,7 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
         state.local_metrics);
     state.active_visits_count = 0;
     if (is_published) {
+      ++state.ooo_events_count;
       ++state.stats.out_of_order_completed_count;
       ++state.budget_used_count;
     } else {

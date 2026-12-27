@@ -50,9 +50,11 @@ struct PuctAveraging : PuctPolicy<PuctAveraging> {
   // the parent receives: the value and the node's own bounds.
   static BackupValue BackupThroughEdge(Node<PuctAveraging>& node,
                                        TriedEdge<PuctAveraging>& edge,
-                                       const BackupValue& backup) {
-    node.stats.Add(backup.value);
-    edge.stats.Add(backup.value);
+                                       const BackupValue& backup,
+                                       uint32_t visit_count) {
+    assert(visit_count == 1);
+    node.stats.Add(backup.value, visit_count);
+    edge.stats.Add(backup.value, visit_count);
     TightenEdgeBounds(node, edge, backup.bounds);
     return {backup.value.Parent(), node.stats.bounds.Parent()};
   }
