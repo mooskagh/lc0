@@ -88,7 +88,9 @@ void Lc5Engine::StartSearch(const GoParams& params) {
   session_.reset();
   if (!backend_) throw Exception("Lc5 requires a backend");
   if (!root_history_) throw Exception("Lc5 position was not set");
-  if (params.depth || params.mate) throw Exception("Lc5 has no go depth/mate");
+  if (params.depth || params.mate || !params.searchmoves.empty()) {
+    throw Exception("Lc5 has no go depth/mate/searchmoves");
+  }
 
   // A different policy keeps different statistics, so it starts a new graph.
   const std::string policy = PolicyName(*options_);

@@ -54,7 +54,12 @@ class PolicyAlgorithm final : public SearchAlgorithm {
   void Configure(const OptionsDict& options,
                  const BackendAttributes& backend) override {
     params_ = P::Params::FromOptions(options, backend);
-    history_key_length_ = Settings(options).history_key_length();
+    const int new_history_key_length = Settings(options).history_key_length();
+    if (std::exchange(history_key_length_, new_history_key_length) !=
+            new_history_key_length &&
+        graph_.Size() > 0) {
+      Clear();
+    }
   }
   void Clear() override {
     graph_.Clear();

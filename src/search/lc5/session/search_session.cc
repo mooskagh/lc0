@@ -114,8 +114,10 @@ void SearchSession::Start() {
       time_budget_.ShouldStop(steady_clock::now())) {
     Stop();
   }
-  if (!IsStopping()) eviction_worker_.StartActiveSearchEviction();
-  eval_workers_.Start();
+  if (!IsStopping()) {
+    eviction_worker_.StartActiveSearchEviction();
+    eval_workers_.Start();
+  }
   gatherer_thread_ = std::thread(&SearchSession::RunGathererLoopBlocking, this);
   controller_thread_ =
       std::thread(&SearchSession::RunControllerWorkerBlocking, this);
