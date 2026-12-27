@@ -127,6 +127,7 @@ class SearchSession {
 
   // Counters and gatherer state.
   uint64_t root_visits_at_start_ = 0;
+  bool is_root_early_stop_at_start_ = false;
   Metrics metrics_;
   std::atomic<size_t> leaves_in_flight_count_{0};
 

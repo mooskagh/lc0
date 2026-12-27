@@ -2018,6 +2018,66 @@ TEST(Lc5SearchTest, CollisionBudgetFlushesForcedLineAndFillsBroadBatch) {
   }
 }
 
+TEST(Lc5SearchTest, ReusedForcedRootStopsImmediatelyWithoutEvaluating) {
+  auto engine = MakeTestEngine();
+  ControlledBackend backend;
+  RecordingResponder responder;
+  const auto root = Origin();
+  const Move only_move =
+      root.history.Last().GetBoard().GenerateLegalMoves()[0];
+  ASSERT_TRUE(engine->InsertNode(root.key,
+                                 {.moves = {only_move}, .priors = {1.0f}}));
+  SearchSession session(engine.get(), &backend, &responder, TestSettings(),
+                        TimeManager::MoveBudget{}, root, GoParams{.nodes = 10},
+                        std::chrono::steady_clock::now());
+  session.Start();
+  session.Wait();
+  ExpectIdleFinalOutput(responder, 1);
+  EXPECT_EQ(backend.computes.load(), 0u);
+  EXPECT_EQ(backend.computations_created_count.load(), 0u);
+  EXPECT_EQ(backend.inputs.load(), 0u);
+  ASSERT_EQ(responder.bestmoves.size(), 1u);
+  EXPECT_EQ(responder.bestmoves[0].bestmove, only_move);
+  ExpectNoLeakedReservations(*engine);
+}
+
+TEST(Lc5SearchTest, NegativeNodeLimitClampsToZero) {
+  // Unmaterialized root: clamped to 0, then floored to 1 to materialize root.
+  {
+    auto engine = MakeTestEngine();
+    ControlledBackend backend;
+    RecordingResponder responder;
+    const auto root = Origin();
+    SearchSession session(engine.get(), &backend, &responder, TestSettings(),
+                          TimeManager::MoveBudget{}, root,
+                          GoParams{.nodes = -5},
+                          std::chrono::steady_clock::now());
+    session.Start();
+    session.Wait();
+    ExpectIdleFinalOutput(responder, 1);
+    EXPECT_EQ(backend.computes.load(), 1u);
+    ExpectNoLeakedReservations(*engine);
+  }
+  // Reused materialized root: clamped to 0 -> stops immediately with 0 evals.
+  {
+    auto engine = MakeTestEngine();
+    ControlledBackend backend;
+    RecordingResponder responder;
+    const auto root = Origin();
+    InsertUniformRootChildren(*engine, root, 4);
+    SearchSession session(engine.get(), &backend, &responder, TestSettings(),
+                          TimeManager::MoveBudget{}, root,
+                          GoParams{.nodes = -5},
+                          std::chrono::steady_clock::now());
+    session.Start();
+    session.Wait();
+    ExpectIdleFinalOutput(responder, 1);
+    EXPECT_EQ(backend.computes.load(), 0u);
+    EXPECT_EQ(backend.computations_created_count.load(), 0u);
+    ExpectNoLeakedReservations(*engine);
+  }
+}
+
 }  // namespace
 }  // namespace lczero::lc5
 

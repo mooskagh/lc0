@@ -52,8 +52,9 @@ constexpr uint64_t kMaxRootVisits = 4'000'000'000;
 // the root is not yet materialized.
 uint64_t GetNodeLimit(const GoParams& go_params, const NodeSummary& root) {
   uint64_t limit = kMaxRootVisits - std::min(root.visits, kMaxRootVisits);
-  if (!go_params.ponder && go_params.nodes && *go_params.nodes >= 0) {
-    limit = std::min(limit, static_cast<uint64_t>(*go_params.nodes));
+  if (!go_params.ponder && go_params.nodes) {
+    limit = std::min(
+        limit, static_cast<uint64_t>(std::max<int64_t>(0, *go_params.nodes)));
   }
   if (!root.materialized) limit = std::max<uint64_t>(limit, 1);
   return limit;
@@ -186,6 +187,9 @@ SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
   algorithm_->PrepareRoot(root_.key);
   const NodeSummary root_summary = algorithm_->GetNodeSummary(root_.key);
   root_visits_at_start_ = root_summary.visits;
+  is_root_early_stop_at_start_ =
+      may_stop_early_ && root_summary.materialized &&
+      (root_summary.decided || root_summary.edges == 1);
   node_limit_.store(GetNodeLimit(go_params, root_summary),
                     std::memory_order_relaxed);
 }
@@ -198,13 +202,15 @@ SearchSession::~SearchSession() {
 void SearchSession::Start() {
   if (is_started_.exchange(true)) return;
   if (node_limit_.load(std::memory_order_relaxed) == 0 ||
+      is_root_early_stop_at_start_ ||
       time_budget_.ShouldStop(steady_clock::now())) {
     Stop();
   }
   if (!IsStopping()) {
     eval_workers_.Start();
+    gatherer_thread_ =
+        std::thread(&SearchSession::RunGathererLoopBlocking, this);
   }
-  gatherer_thread_ = std::thread(&SearchSession::RunGathererLoopBlocking, this);
   controller_thread_ =
       std::thread(&SearchSession::RunControllerWorkerBlocking, this);
 }

@@ -83,6 +83,7 @@ void Lc5Engine::StartClock() {
 }
 
 void Lc5Engine::StartSearch(const GoParams& params) {
+  const auto clock_start = std::exchange(clock_start_, std::nullopt);
   StopSessionAndEviction();
   if (!backend_) throw Exception("Lc5 requires a backend");
   if (!root_history_) throw Exception("Lc5 position was not set");
@@ -106,8 +107,7 @@ void Lc5Engine::StartSearch(const GoParams& params) {
       .history = *root_history_};
   const uint64_t root_fp =
       MakeReachabilityFingerprint(root.history.Last().GetBoard());
-  const auto start = clock_start_.value_or(std::chrono::steady_clock::now());
-  clock_start_.reset();
+  const auto start = clock_start.value_or(std::chrono::steady_clock::now());
   auto time_budget = time_manager_.StartMove(
       settings.time_management(), params, root.history.Last().IsBlackToMove(),
       root.history.Last().GetGamePly(), start);
