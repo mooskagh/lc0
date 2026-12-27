@@ -91,8 +91,6 @@ struct BatchGatherConfig {
 // Summary counters returned by SearchAlgorithm::GatherBatch.
 struct BatchGatherStats {
   size_t out_of_order_completed_count = 0;
-  size_t collision_events_count = 0;
-  size_t collision_visits_count = 0;
 };
 
 // Unmaterialized non-terminal leaf handed from SearchAlgorithm::GatherBatch to

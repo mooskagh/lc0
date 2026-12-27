@@ -274,8 +274,6 @@ class PolicyAlgorithm<P>::BatchGatherer {
     scratch_history_.Trim(root_.history.GetLength());
     local_metrics_.out_of_order_visits_count =
         stats_.out_of_order_completed_count;
-    local_metrics_.collision_events_count = stats_.collision_events_count;
-    local_metrics_.collision_visits_count = stats_.collision_visits_count;
     local_metrics_.Flush();
   }
 
@@ -340,8 +338,9 @@ class PolicyAlgorithm<P>::BatchGatherer {
             algorithm_.AddPathInFlight(CollisionPath(col),
                                        static_cast<uint32_t>(extra));
           }
-          ++stats_.collision_events_count;
-          stats_.collision_visits_count += static_cast<size_t>(col.visit_count);
+          ++local_metrics_.collision_events_count;
+          local_metrics_.collision_visits_count +=
+              static_cast<uint64_t>(col.visit_count);
           collisions_left -= col.visit_count;
         }
         collisions_left -= static_cast<int>(round_rejections_count_);

@@ -193,12 +193,6 @@ struct PuctPolicy {
       const Params& /*params*/) {
     return std::nullopt;
   }
-  // Whether the node's result is proven and StickyEndgames is on.
-  static bool IsNodeDecided(const Node<Self>& node, const Params& params) {
-    return params.sticky_endgames && node.stats.bounds.Proven();
-  }
-  // The index of the best move in `node.edges`.
-  static size_t GetBestMoveIndex(const Node<Self>& node, const Params& params);
   // The PV and bestmove move (`node` has edges): most visits, then best Q,
   // then PreferOnTie. With StickyEndgames, a proven win comes first (shortest
   // first) and a proven loss last (longest first).
@@ -235,6 +229,8 @@ struct PuctPolicy {
   }
 
  private:
+  // The index of the best move in `node.edges`.
+  static size_t GetBestMoveIndex(const Node<Self>& node, const Params& params);
   // The node's bounds from its edges' bounds, which are in the node's frame.
   // An untried edge is unknown.
   static GameResultBounds ComputeBoundsFromEdges(const Node<Self>& node);
@@ -523,7 +519,7 @@ NodeSummary PuctPolicy<Self>::MakeNodeSummary(const Node<Self>& node,
       .materialized = true,
       .visits = node.stats.visits,
       .edges = edges.size(),
-      .decided = IsNodeDecided(node, params),
+      .decided = params.sticky_endgames && node.stats.bounds.Proven(),
   };
   if (edges.empty()) return summary;
 

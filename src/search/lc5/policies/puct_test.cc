@@ -180,8 +180,6 @@ class RecordingLeafSink final : public LeafSink {
 struct RecordedBatch {
   std::vector<RecordedLeaf> leaves;
   size_t out_of_order_completed_count = 0;
-  size_t collision_events_count = 0;
-  size_t collision_visits_count = 0;
 };
 
 RecordedBatch GatherOne(
@@ -198,9 +196,7 @@ RecordedBatch GatherOne(
   const BatchGatherStats stats =
       engine.GatherBatch(origin, config, scratch, sink, metrics);
   return {.leaves = std::move(sink.leaves),
-          .out_of_order_completed_count = stats.out_of_order_completed_count,
-          .collision_events_count = stats.collision_events_count,
-          .collision_visits_count = stats.collision_visits_count};
+          .out_of_order_completed_count = stats.out_of_order_completed_count};
 }
 
 void BackupLeaf(SearchAlgorithm& engine, const RecordedLeaf& leaf,
@@ -458,14 +454,14 @@ TEST(Lc5PuctTest, GetProvenNodeValueNeedsStickyEndgames) {
   Node node = MakeBoundedNode(1, {WithPlies(kWin, 3)});
   node.stats.bounds = WithPlies(kWin, 3);
   EXPECT_EQ(TestPolicy::GetProvenNodeValue(node, params), std::nullopt);
-  EXPECT_FALSE(TestPolicy::IsNodeDecided(node, params));
+  EXPECT_FALSE(TestPolicy::MakeNodeSummary(node, params).decided);
   params.sticky_endgames = true;
   const auto value = TestPolicy::GetProvenNodeValue(node, params);
   ASSERT_TRUE(value);
   EXPECT_EQ(value->q, 1.0f);
   EXPECT_EQ(value->d, 0.0f);
   EXPECT_EQ(value->m, 3.0f);
-  EXPECT_TRUE(TestPolicy::IsNodeDecided(node, params));
+  EXPECT_TRUE(TestPolicy::MakeNodeSummary(node, params).decided);
   node.stats.bounds = {.lower = 0, .upper = 1};
   EXPECT_EQ(TestPolicy::GetProvenNodeValue(node, params), std::nullopt);
 }
@@ -1223,8 +1219,8 @@ TEST(Lc5PuctTest, GatherBatchUpsizesAncestorCollisionsAndCancelsBeforeReturn) {
       .max_collision_visits_count = 1000,
   };
 
-  const BatchGatherStats stats =
-      engine->GatherBatch(root, config, scratch, sink, metrics);
+  Metrics gather_metrics;
+  engine->GatherBatch(root, config, scratch, sink, gather_metrics);
 
   // Leaf 0 is child_a -> reply_0; ancestor collision upsizing then diverts at
   // root to move_b for leaf 1 WITHOUT spraying into child_a -> reply_1.
@@ -1234,8 +1230,8 @@ TEST(Lc5PuctTest, GatherBatchUpsizesAncestorCollisionsAndCancelsBeforeReturn) {
   EXPECT_EQ(sink.leaves[0].path[1].move, reply_0);
   EXPECT_EQ(sink.leaves[1].path.size(), 1u);
   EXPECT_EQ(sink.leaves[1].path[0].move, move_b);
-  EXPECT_GT(stats.collision_events_count, 0u);
-  EXPECT_GT(stats.collision_visits_count, 0u);
+  EXPECT_GT(gather_metrics.collision_events.load(), 0u);
+  EXPECT_GT(gather_metrics.collision_visits.load(), 0u);
 
   // Gather-time collisions were already released before GatherBatch returned,
   // so cancelling only the 2 real leaves must leave zero leaked in_flight
@@ -1768,11 +1764,10 @@ TEST(Lc5PuctTest, GatherBatchAccountsAllCollisionsWhenRoundExhaustsBudget) {
       .max_collision_visits_count = 3,
   };
 
-  const BatchGatherStats stats =
-      engine->GatherBatch(root, config, scratch, sink, metrics);
+  engine->GatherBatch(root, config, scratch, sink, metrics);
   EXPECT_TRUE(sink.leaves.empty());
-  EXPECT_EQ(stats.collision_events_count, 3u);
-  EXPECT_EQ(stats.collision_visits_count, 3u);
+  EXPECT_EQ(metrics.collision_events.load(), 3u);
+  EXPECT_EQ(metrics.collision_visits.load(), 3u);
 }
 
 TEST(Lc5PuctTest,
@@ -1800,11 +1795,10 @@ TEST(Lc5PuctTest,
       .max_collision_visits_count = 80'000,
   };
 
-  const BatchGatherStats stats =
-      engine->GatherBatch(root, config, scratch, sink, metrics);
+  engine->GatherBatch(root, config, scratch, sink, metrics);
   ASSERT_EQ(sink.leaves.size(), 1u);
   EXPECT_TRUE(sink.leaves[0].is_root);
-  EXPECT_LT(stats.collision_visits_count, config.target_batch_size);
+  EXPECT_LT(metrics.collision_visits.load(), config.target_batch_size);
 }
 
 TEST(Lc5PuctTest, GatherBatchInlineCacheHitSortsPriorsAndBacksUpOutOfOrder) {
@@ -1914,8 +1908,8 @@ TEST(Lc5PuctTest, GatherBatchInlineInsertRejectionCancelsPathWithoutSpinning) {
       engine->GatherBatch(root, config, scratch, sink, metrics);
 
   EXPECT_EQ(stats.out_of_order_completed_count, 0u);
-  EXPECT_EQ(stats.collision_events_count, 0u);
-  EXPECT_EQ(stats.collision_visits_count, 0u);
+  EXPECT_EQ(metrics.collision_events.load(), 0u);
+  EXPECT_EQ(metrics.collision_visits.load(), 0u);
   EXPECT_EQ(metrics.publications_rejected.load(), 1u);
   EXPECT_EQ(engine->GetNodeSummary(root.key).visits, 1u);
   EXPECT_EQ(engine->GetNodeSummary(child_key).visits, 1u);
@@ -1970,13 +1964,14 @@ TEST(Lc5PuctTest, GatherBatchMidRoundStopReleasesRemainingStackFrames) {
       .remaining_playouts = 100,
       .max_collision_visits_count = 10,
   };
+  Metrics gather_metrics;
   const BatchGatherStats stats =
-      engine->GatherBatch(root, config, scratch, sink, metrics);
+      engine->GatherBatch(root, config, scratch, sink, gather_metrics);
 
   EXPECT_EQ(sink.submit_calls_count, 1u);
   EXPECT_EQ(stats.out_of_order_completed_count, 0u);
-  EXPECT_EQ(stats.collision_events_count, 0u);
-  EXPECT_EQ(stats.collision_visits_count, 0u);
+  EXPECT_EQ(gather_metrics.collision_events.load(), 0u);
+  EXPECT_EQ(gather_metrics.collision_visits.load(), 0u);
   // Every node (root + both materialized children) must have in_flight == 0.
   EXPECT_EQ(engine->GetGraphSize(), 3u);
   engine->Clear();
