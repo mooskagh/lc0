@@ -145,13 +145,20 @@ concept GraphPolicy =
 template <GraphPolicy P>
 class GameGraph {
   static constexpr size_t kShardCount = 1024;
+  static constexpr size_t kCacheLineSize = 64;
   static_assert(kShardCount > 1 && std::has_single_bit(kShardCount));
 
  public:
   using Node = lc5::Node<P>;
   using BackupValue = typename P::BackupValue;
 
-  size_t Size() const { return size_.load(std::memory_order_relaxed); }
+  size_t Size() const {
+    size_t total_nodes_count = 0;
+    for (const auto& shard : shards_) {
+      total_nodes_count += shard.nodes_count.load(std::memory_order_relaxed);
+    }
+    return total_nodes_count;
+  }
 
   // Invokes `fn(const Node&)` while holding the node's shard lock if `key` is
   // present. Returns `bool` (whether found) when `fn` returns `void`, or
@@ -220,9 +227,12 @@ class GameGraph {
  private:
   using Map = absl::flat_hash_map<NodeKey, Node>;
 
-  struct Shard {
+  struct alignas(kCacheLineSize) Shard {
     mutable absl::Mutex mutex;
     Map nodes ABSL_GUARDED_BY(mutex);
+    // Mirrored under `mutex` so `Size()` can sum counts without locking shards
+    // or contending on a shared global atomic.
+    std::atomic<size_t> nodes_count{0};
   };
 
   static constexpr size_t ShardIndex(NodeKey key) {
@@ -265,7 +275,6 @@ class GameGraph {
   }
 
   std::array<Shard, kShardCount> shards_;
-  std::atomic<size_t> size_{0};
 };
 
 template <GraphPolicy P>
@@ -275,8 +284,8 @@ void GameGraph<P>::Clear() {
     assert(absl::c_all_of(shard.nodes, [](const auto& entry) {
       return entry.second.in_flight() == 0;
     }));
-    size_.fetch_sub(shard.nodes.size(), std::memory_order_relaxed);
     shard.nodes.clear();
+    shard.nodes_count.store(0, std::memory_order_relaxed);
   }
 }
 
@@ -287,7 +296,7 @@ bool GameGraph<P>::InsertNode(NodeKey key, const NodeEval& eval,
   auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
   if (!shard.nodes.try_emplace(key, std::move(node)).second) return false;
-  size_.fetch_add(1, std::memory_order_relaxed);
+  shard.nodes_count.store(shard.nodes.size(), std::memory_order_relaxed);
   return true;
 }
 
@@ -386,14 +395,14 @@ size_t GameGraph<P>::EvictUnreachableNodes(
       shard.nodes.erase(cur);
       ++shard_erased_count;
     }
+    if (shard_erased_count > 0) {
+      shard.nodes_count.store(shard.nodes.size(), std::memory_order_relaxed);
+      erased_count += shard_erased_count;
+    }
     if (shard.nodes.size() * 8 < shard.nodes.bucket_count() &&
         shard.nodes.bucket_count() > 64 &&
         !is_stopping.load(std::memory_order_acquire)) {
       shard.nodes.rehash(0);
-    }
-    if (shard_erased_count > 0) {
-      size_.fetch_sub(shard_erased_count, std::memory_order_relaxed);
-      erased_count += shard_erased_count;
     }
   }
   return erased_count;
@@ -409,7 +418,7 @@ bool GameGraph<P>::EraseDrawByRuleNode(NodeKey key) {
   if (!IsDrawByRule(node.terminal()) || node.in_flight() > 0) return false;
   assert(node.edges().empty());
   shard.nodes.erase(it);
-  size_.fetch_sub(1, std::memory_order_relaxed);
+  shard.nodes_count.store(shard.nodes.size(), std::memory_order_relaxed);
   return true;
 }
 
