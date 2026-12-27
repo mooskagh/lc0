@@ -120,7 +120,8 @@ OptionsParser MakeOptionsParser(
 std::unique_ptr<SearchAlgorithm> MakeConfiguredEngine(
     std::string_view name, bool sticky_endgames = false,
     int history_key_length = 7,
-    std::optional<float> edge_visit_catchup_fraction = std::nullopt) {
+    std::optional<float> edge_visit_catchup_fraction = std::nullopt,
+    std::optional<int> edge_visit_catchup_min_surplus = std::nullopt) {
   const std::string history_len_str = std::to_string(history_key_length);
   OptionsParser parser = MakeOptionsParser(
       {{"CPuct", "1"},
@@ -134,6 +135,10 @@ std::unique_ptr<SearchAlgorithm> MakeConfiguredEngine(
   if (edge_visit_catchup_fraction) {
     parser.SetUciOption("EdgeVisitCatchupFraction",
                         std::to_string(*edge_visit_catchup_fraction));
+  }
+  if (edge_visit_catchup_min_surplus) {
+    parser.SetUciOption("EdgeVisitCatchupMinSurplus",
+                        std::to_string(*edge_visit_catchup_min_surplus));
   }
   auto engine = MakeSearchAlgorithm(name);
   engine->Configure(parser.GetOptionsDict(), kMlh);
@@ -249,6 +254,8 @@ TEST(Lc5PuctTest, OptionDefaultsMatchParams) {
   EXPECT_FALSE(params.sticky_endgames);
   EXPECT_FLOAT_EQ(params.edge_visit_catchup_fraction,
                   defaults.edge_visit_catchup_fraction);
+  EXPECT_EQ(params.edge_visit_catchup_min_surplus,
+            defaults.edge_visit_catchup_min_surplus);
 }
 
 TEST(Lc5PuctTest, OptionsReachParams) {
@@ -260,6 +267,7 @@ TEST(Lc5PuctTest, OptionsReachParams) {
   parser.SetUciOption("MovesLeftSlope", "0.01");
   parser.SetUciOption("StickyEndgames", "true");
   parser.SetUciOption("EdgeVisitCatchupFraction", "0.5");
+  parser.SetUciOption("EdgeVisitCatchupMinSurplus", "8");
   const auto params = PuctParams::FromOptions(parser.GetOptionsDict(), kMlh);
   EXPECT_EQ(params.cpuct, 3.0f);
   EXPECT_EQ(params.fpu_strategy, FpuStrategy::kAbsolute);
@@ -267,6 +275,7 @@ TEST(Lc5PuctTest, OptionsReachParams) {
   EXPECT_EQ(params.moves_left.slope, 0.01f);
   EXPECT_TRUE(params.sticky_endgames);
   EXPECT_FLOAT_EQ(params.edge_visit_catchup_fraction, 0.5f);
+  EXPECT_EQ(params.edge_visit_catchup_min_surplus, 8);
   // Without a moves-left head the option has no effect.
   EXPECT_FALSE(
       PuctParams::FromOptions(parser.GetOptionsDict(), MakeAttributes(false))
@@ -2904,6 +2913,119 @@ TEST(Lc5PuctTest, PuctDagEvictedChildWithCatchupPreservesProofAndDoesNotSpin) {
   EXPECT_EQ(sink.leaves[0].path.size(), 2u);
   EXPECT_TRUE(engine->GetNodeSummary(root.key).decided);
   engine->CancelPath(sink.leaves[0].path);
+  engine->Clear();
+}
+
+TEST(Lc5PuctTest, PuctDagEdgeVisitCatchupMinSurplusGuardsSmallFrames) {
+  // With EdgeVisitCatchupMinSurplus = 4, undiverged catch-up triggers only when
+  // `min(frame_visits, surplus) >= 4`, preventing 1-visit OOO cascades on wide
+  // nodes while still consuming multi-visit bursts and still refreshing
+  // diverged children on 1-visit frames.
+  PositionHistory root_h;
+  root_h.Reset(Position::FromFen("k7/p7/P7/8/8/8/8/7K w - - 0 1"));
+  const Move kg1 = Move::White({kFileH, kRank1}, {kFileG, kRank1});
+  const Move kh2 = Move::White({kFileH, kRank1}, {kFileH, kRank2});
+  const Move kb8 = Move::White({kFileA, kRank1}, {kFileB, kRank1});
+  const Move kg1_kg2 = Move::White({kFileG, kRank1}, {kFileG, kRank2});
+  const Move kh2_kg2 = Move::White({kFileH, kRank2}, {kFileG, kRank2});
+
+  PositionHistory p1_h = root_h;
+  p1_h.Append(kg1);
+  p1_h.Append(kb8);
+  PositionHistory p2_h = root_h;
+  p2_h.Append(kh2);
+  p2_h.Append(kb8);
+  PositionHistory shared_h = p1_h;
+  shared_h.Append(kg1_kg2);
+  const Move shared_reply = shared_h.Last().GetBoard().GenerateLegalMoves()[0];
+
+  const VisitOrigin p1{.key = MakeNodeKey(p1_h, 0), .history = p1_h};
+  const VisitOrigin p2{.key = MakeNodeKey(p2_h, 0), .history = p2_h};
+  const VisitOrigin shared{.key = MakeNodeKey(shared_h, 0),
+                           .history = shared_h};
+
+  auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/false,
+                                     /*history_key_length=*/0,
+                                     /*edge_visit_catchup_fraction=*/1.0f,
+                                     /*edge_visit_catchup_min_surplus=*/4);
+  Metrics metrics;
+  ASSERT_TRUE(engine->InsertNode(
+      p1.key, {.leaf = {.q = 0.0f}, .moves = {kg1_kg2}, .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(
+      p2.key, {.leaf = {.q = 0.0f}, .moves = {kh2_kg2}, .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(
+      shared.key,
+      {.leaf = {.q = -0.3f}, .moves = {shared_reply}, .priors = {1.0f}}));
+
+  // Initial TT syncs on untried edges (visits: p1 edge=1, shared=1).
+  ASSERT_TRUE(GatherOne(*engine, p1, metrics).leaves.empty());
+  ASSERT_TRUE(GatherOne(*engine, p2, metrics).leaves.empty());
+
+  // Pump `shared` to 8 visits at identical Q (-0.3): surplus at p1 is 7 (>= 4).
+  for (int i = 0; i < 7; ++i) {
+    const auto b = GatherOne(*engine, p2, metrics);
+    ASSERT_EQ(b.leaves.size(), 1u);
+    BackupLeaf(*engine, b.leaves[0], {.q = 0.3f}, metrics);
+  }
+  ASSERT_EQ(engine->GetNodeSummary(shared.key).visits, 8u);
+
+  // 1. Frame with visit_count = 3 (< min_surplus = 4) must NOT short-circuit an
+  // undiverged child: it descends directly to a leaf.
+  auto p1_gatherer = engine->CreateBatchGatherer(p1);
+  {
+    RecordingLeafSink sink;
+    const BatchGatherStats stats =
+        p1_gatherer->GatherBatch({.target_batch_size = 3,
+                                  .max_out_of_order_count = 10,
+                                  .visit_budget_remaining = 3,
+                                  .max_collision_visits_count = 3},
+                                 sink, metrics);
+    EXPECT_EQ(stats.out_of_order_completed_count, 0u);
+    ASSERT_EQ(sink.leaves.size(), 1u);
+    EXPECT_EQ(sink.leaves[0].path.size(), 2u);
+    engine->CancelPath(sink.leaves[0].path);
+  }
+
+  // 2. Frame with visit_count = 4 (== min_surplus = 4) consumes 4 visits in one
+  // catch-up event (p1 edge visits: 1 -> 5, remaining surplus: 8 - 5 = 3).
+  {
+    RecordingLeafSink sink;
+    const BatchGatherStats stats =
+        p1_gatherer->GatherBatch({.target_batch_size = 4,
+                                  .max_out_of_order_count = 10,
+                                  .visit_budget_remaining = 4,
+                                  .max_collision_visits_count = 4},
+                                 sink, metrics);
+    EXPECT_TRUE(sink.leaves.empty());
+    EXPECT_EQ(stats.out_of_order_completed_count, 4u);
+  }
+  EXPECT_EQ(engine->GetNodeSummary(p1.key).best_edge_visits, 5u);
+
+  // 3. Remaining surplus is 3 (< min_surplus = 4): even a large frame (20)
+  // descends cleanly instead of triggering an undiverged catch-up.
+  {
+    RecordingLeafSink sink;
+    const BatchGatherStats stats =
+        p1_gatherer->GatherBatch({.target_batch_size = 20,
+                                  .max_out_of_order_count = 20,
+                                  .visit_budget_remaining = 20,
+                                  .max_collision_visits_count = 5},
+                                 sink, metrics);
+    EXPECT_EQ(stats.out_of_order_completed_count, 0u);
+    ASSERT_EQ(sink.leaves.size(), 1u);
+    engine->CancelPath(sink.leaves[0].path);
+  }
+
+  // 4. Diverged value (|dQ| >= 0.01) still refreshes immediately even on a
+  // 1-visit frame (< min_surplus = 4).
+  for (int i = 0; i < 4; ++i) {
+    const auto b = GatherOne(*engine, p2, metrics);
+    ASSERT_EQ(b.leaves.size(), 1u);
+    BackupLeaf(*engine, b.leaves[0], {.q = -0.9f}, metrics);
+  }
+  const auto diverged_refresh = GatherOne(*engine, p1, metrics);
+  ASSERT_TRUE(diverged_refresh.leaves.empty());
+  EXPECT_EQ(diverged_refresh.out_of_order_completed_count, 1u);
   engine->Clear();
 }
 

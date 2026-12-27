@@ -1121,7 +1121,8 @@ TEST(Lc5GraphTest, CustomNonValueStatsPolicyWorksWithGameGraph) {
     static std::optional<DivergentChildBackup<CustomPolicy>>
     GetDivergentChildBackup(const Node<CustomPolicy>& /*node*/,
                             const EdgeStats& /*incoming_edge_stats*/,
-                            const Params& /*params*/) {
+                            const Params& /*params*/,
+                            int /*visits_to_distribute*/) {
       return std::nullopt;
     }
     static BackupValue BackupThroughEdge(Node<CustomPolicy>& node,
@@ -1229,7 +1230,8 @@ TEST(Lc5GraphTest, SelectEdgesForBatchReturnsDivergedWithoutReserving) {
     static std::optional<DivergentChildBackup<DivergingPolicy>>
     GetDivergentChildBackup(const Node<DivergingPolicy>& node,
                             const EdgeStats& incoming_edge_stats,
-                            const Params& /*params*/) {
+                            const Params& /*params*/,
+                            int /*visits_to_distribute*/) {
       if (node.stats.visits > incoming_edge_stats.visits) {
         return DivergentChildBackup<DivergingPolicy>{
             .backup = BackupValue{.value = VisitValue{.q = node.stats.Q(),

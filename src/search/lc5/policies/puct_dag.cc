@@ -76,7 +76,7 @@ struct PuctDag : PuctPolicy<PuctDag> {
   // re-materialized child with looser bounds never short-circuits or spins).
   static std::optional<DivergentChildBackup<PuctDag>> GetDivergentChildBackup(
       const Node<PuctDag>& node, const EdgeStats& incoming_edge_stats,
-      const Params& params) {
+      const Params& params, int visits_to_distribute) {
     constexpr float kQDiffLimit = 0.01f;
     constexpr float kDDiffLimit = 0.01f;
     constexpr float kMDiffLimit = 2.0f;
@@ -95,19 +95,26 @@ struct PuctDag : PuctPolicy<PuctDag> {
          std::abs(current.value.m - incoming_edge_stats.M()) >= kMDiffLimit);
     uint32_t catchup_surplus_count = 0;
     if (params.edge_visit_catchup_fraction > 0.0f && more_visits) {
-      const uint32_t catchup_target_visits = static_cast<uint32_t>(
+      const uint32_t catchup_target_visits_count = static_cast<uint32_t>(
           static_cast<double>(node.stats.visits) *
           static_cast<double>(params.edge_visit_catchup_fraction));
-      if (catchup_target_visits > incoming_edge_stats.visits) {
+      if (catchup_target_visits_count > incoming_edge_stats.visits) {
         catchup_surplus_count =
-            catchup_target_visits - incoming_edge_stats.visits;
+            catchup_target_visits_count - incoming_edge_stats.visits;
       }
     }
+    const uint32_t consumable_catchup_visits_count = std::min<uint32_t>(
+        static_cast<uint32_t>(visits_to_distribute), catchup_surplus_count);
+    const uint32_t min_surplus_count = static_cast<uint32_t>(
+        std::max(1, params.edge_visit_catchup_min_surplus));
+    const bool is_surplus_catchup =
+        consumable_catchup_visits_count >= min_surplus_count;
     if (incoming_edge_stats.visits == 0 || tighter_bounds || diverged_value ||
-        catchup_surplus_count > 0) {
+        is_surplus_catchup) {
       return DivergentChildBackup<PuctDag>{
           .backup = current,
-          .max_visits_count = std::max<uint32_t>(1, catchup_surplus_count)};
+          .max_visits_count =
+              std::max<uint32_t>(1, consumable_catchup_visits_count)};
     }
     return std::nullopt;
   }

@@ -88,6 +88,10 @@ struct PuctParams {
   // Fraction of a transposed child's visits an incoming edge can catch up to
   // without descending for an NN evaluation (0 disables surplus catch-up).
   float edge_visit_catchup_fraction = 1.0f;
+  // Minimum consumable visit surplus (`min(frame_visits, surplus)`) required to
+  // trigger an undiverged catch-up short-circuit (hysteresis guard against
+  // 1-visit OOO cascades).
+  int edge_visit_catchup_min_surplus = 2;
 
   static void Populate(OptionsParser* options);
   // Moves-left stays off if the backend has no moves-left head.
@@ -196,7 +200,7 @@ struct PuctPolicy {
   // refresh `incoming_edge_stats` without descending further.
   static std::optional<DivergentChildBackup<Self>> GetDivergentChildBackup(
       const Node<Self>& /*node*/, const EdgeStats& /*incoming_edge_stats*/,
-      const Params& /*params*/) {
+      const Params& /*params*/, int /*visits_to_distribute*/) {
     return std::nullopt;
   }
   // The PV and bestmove move (`node` has edges): most visits, then best Q,

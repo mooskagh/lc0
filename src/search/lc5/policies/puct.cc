@@ -82,6 +82,11 @@ const OptionId kEdgeVisitCatchupFraction{
     "Fraction of a transposed child's visits an incoming edge can catch up to "
     "without descending for an NN evaluation (0 disables catch-up, 1 catches "
     "up to the full visit surplus)."};
+const OptionId kEdgeVisitCatchupMinSurplus{
+    "edge-visit-catchup-min-surplus", "EdgeVisitCatchupMinSurplus",
+    "Minimum consumable visit surplus (min(frame_visits, surplus)) required to "
+    "trigger an undiverged edge-visit catch-up short-circuit (hysteresis guard "
+    "against 1-visit OOO cascades)."};
 
 }  // namespace
 
@@ -110,6 +115,8 @@ void PuctParams::Populate(OptionsParser* options) {
   options->Add<BoolOption>(kStickyEndgames) = defaults.sticky_endgames;
   options->Add<FloatOption>(kEdgeVisitCatchupFraction, 0.0f, 1.0f) =
       defaults.edge_visit_catchup_fraction;
+  options->Add<IntOption>(kEdgeVisitCatchupMinSurplus, 1, 1'000'000) =
+      defaults.edge_visit_catchup_min_surplus;
 }
 
 PuctParams PuctParams::FromOptions(const OptionsDict& options,
@@ -134,7 +141,9 @@ PuctParams PuctParams::FromOptions(const OptionsDict& options,
            .quadratic_factor = options.Get<float>(kMovesLeftQuadraticFactor)},
       .sticky_endgames = options.Get<bool>(kStickyEndgames),
       .edge_visit_catchup_fraction =
-          options.Get<float>(kEdgeVisitCatchupFraction)};
+          options.Get<float>(kEdgeVisitCatchupFraction),
+      .edge_visit_catchup_min_surplus =
+          options.Get<int>(kEdgeVisitCatchupMinSurplus)};
 }
 
 float PuctParams::MovesLeft::Utility(float child_m, float node_m,

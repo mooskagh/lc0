@@ -137,7 +137,8 @@ concept GraphPolicy =
         P::TryBackupProven(node, params)
       } -> std::same_as<std::optional<typename P::BackupValue>>;
       {
-        P::GetDivergentChildBackup(const_node, edge_stats, params)
+        P::GetDivergentChildBackup(const_node, edge_stats, params,
+                                   visits_to_distribute)
       } -> std::same_as<std::optional<DivergentChildBackup<P>>>;
       {
         P::PickEdgesForBatch(const_node, params, visits_to_distribute,
@@ -331,7 +332,8 @@ BatchSelectResult<P> GameGraph<P>::SelectEdgesForBatch(
   }
   if (incoming_edge_stats) {
     if (auto divergent = P::GetDivergentChildBackup(
-            std::as_const(*node), *incoming_edge_stats, params)) {
+            std::as_const(*node), *incoming_edge_stats, params,
+            visits_to_distribute)) {
       assert(divergent->max_visits_count >= 1);
       const uint32_t consumed_visits_count =
           std::min<uint32_t>(static_cast<uint32_t>(visits_to_distribute),
