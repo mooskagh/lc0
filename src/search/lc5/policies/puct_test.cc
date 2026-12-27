@@ -1255,24 +1255,21 @@ TEST(Lc5PuctTest, PuctDagEvictedChildWithLooserBoundsDoesNotSpinOrClearProof) {
   EXPECT_TRUE(engine->GetNodeSummary(root.key).decided);
 
   // Push `child.visits` above `edge.visits` via another path with shifted Q:
-  // `root` refreshes Q once without losing its proven bound, and on the next
-  // visit (where Q/D/M match and `child.visits == 6 > edge.visits == 4`, with
-  // looser `child` bounds than `edge`) descends without spinning.
+  // under StickyEndgames, an already-proven edge ignores unproven Q/D/M drift
+  // (only refreshing on tighter bounds), so `root` descends directly without
+  // spinning and keeps its proven bound.
   for (int i = 0; i < 4; ++i) {
     const auto other = GatherOne(*engine, child, metrics);
     ASSERT_EQ(other.leaves.size(), 1u);
     BackupLeaf(*engine, other.leaves[0], {.q = 0.5f}, metrics);
   }
-  const auto q_sync = GatherOne(*engine, root, metrics);
-  ASSERT_TRUE(q_sync.leaves.empty());
-  EXPECT_EQ(q_sync.out_of_order_completed_count, 1u);
-  EXPECT_TRUE(engine->GetNodeSummary(root.key).decided);
-
-  const auto descend = GatherOne(*engine, root, metrics);
-  ASSERT_EQ(descend.leaves.size(), 1u);
-  EXPECT_EQ(descend.leaves[0].path.size(), 2u);
-  BackupLeaf(*engine, descend.leaves[0], {.q = 0.5f}, metrics);
-  EXPECT_TRUE(engine->GetNodeSummary(root.key).decided);
+  for (int i = 0; i < 2; ++i) {
+    const auto descend = GatherOne(*engine, root, metrics);
+    ASSERT_EQ(descend.leaves.size(), 1u);
+    EXPECT_EQ(descend.leaves[0].path.size(), 2u);
+    BackupLeaf(*engine, descend.leaves[0], {.q = 0.5f}, metrics);
+    EXPECT_TRUE(engine->GetNodeSummary(root.key).decided);
+  }
 }
 
 TEST(Lc5PuctTest, PuctDagBackupThroughEdgePreservesMeanWithoutDrift) {
@@ -3242,6 +3239,109 @@ TEST(Lc5PuctTest, PuctDagInFlightBackupOnRefutedEdgeAndPartialBoundClamping) {
     ASSERT_TRUE(info.score.has_value());
     EXPECT_EQ(*info.score, 0);
   }
+}
+
+TEST(Lc5PuctTest, PuctDagLateNonProvenBackupDoesNotPoisonProvenDrawEdge) {
+  // Root has 2 moves {m_a, m_b}, so proving m_a a draw leaves root partially
+  // bounded {0, 1} (NOT proven; StickyQ does NOT clamp positive Q!).
+  // Verify that non-proven backups with high positive Q (+0.8, d=0.0) landing
+  // on the already-proven draw edge m_a keep both m_a and root's node mean
+  // locked to the exact proven draw (q=0, d=1) — both when child_visits is
+  // small (previously incremental) and when child_visits > edge_visits / 2
+  // (full DAG-swap path), without spinning in GetDivergentChildBackup.
+  const VisitOrigin root = StartOrigin();
+  const Move m_a = M(kFileA, kFileA);
+  const Move m_b = M(kFileB, kFileB);
+  VisitOrigin child_a = root;
+  child_a.history.Append(m_a);
+  child_a.key = MakeNodeKey(child_a.history, 0);
+  const Move child_reply =
+      child_a.history.Last().GetBoard().GenerateLegalMoves()[0];
+  const uint64_t root_fp =
+      MakeReachabilityFingerprint(root.history.Last().GetBoard());
+  const uint64_t child_fp =
+      MakeReachabilityFingerprint(child_a.history.Last().GetBoard());
+
+  auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/true,
+                                     /*history_key_length=*/0);
+  Metrics metrics;
+  ASSERT_TRUE(engine->InsertNode(root.key, {.leaf = {.q = 0.0f, .d = 1.0f},
+                                            .moves = {m_a, m_b},
+                                            .priors = {0.55f, 0.45f}}));
+  // Materialize child_a as stalemate (proven draw), prove m_a with 2 visits,
+  // and give m_b 1 visit at -0.9 (leaf +0.9) so root stays partially bounded
+  // {0, 1} (NOT decided) and keeps preferring m_a.
+  ASSERT_TRUE(engine->InsertNode(
+      child_a.key, {.terminal = TerminalKind::kStalemate,
+                    .leaf = TerminalValue(TerminalKind::kStalemate),
+                    .moves = {},
+                    .priors = {}},
+      root_fp));
+  {
+    const auto prove1 = GatherOne(*engine, root, metrics);
+    ASSERT_TRUE(prove1.leaves.empty());
+    ASSERT_EQ(prove1.out_of_order_completed_count, 1u);
+  }
+  {
+    const auto b_mb = GatherOne(*engine, root, metrics);
+    ASSERT_EQ(b_mb.leaves.size(), 1u);
+    ASSERT_EQ(b_mb.leaves[0].path.front().move, m_b);
+    BackupLeaf(*engine, b_mb.leaves[0], {.q = 0.9f, .d = 0.0f}, metrics);
+  }
+  {
+    const auto prove2 = GatherOne(*engine, root, metrics);
+    ASSERT_TRUE(prove2.leaves.empty());
+    ASSERT_EQ(prove2.out_of_order_completed_count, 1u);
+  }
+  ASSERT_FALSE(engine->GetNodeSummary(root.key).decided);
+
+  // 1. Evict child_a, gather a 1-ply leaf on m_a, and land a non-proven backup
+  // (+0.8 for root, d=0.0, child_visits=1) directly on already-proven-draw m_a.
+  // Exact root stats: own (0, d=1), m_a (3 visits at 0, d=1), m_b (1 visit at
+  // -0.9, d=0) -> raw q = -0.18 (clamped to 0 by {0, 1}), exact d = 4/5 = 0.80.
+  const std::atomic<bool> is_stopping{false};
+  ASSERT_EQ(engine->EvictUnreachable(root.key, child_fp, is_stopping), 1u);
+  {
+    const auto late_leaf = GatherOne(*engine, root, metrics);
+    ASSERT_EQ(late_leaf.leaves.size(), 1u);
+    ASSERT_EQ(late_leaf.leaves[0].path.front().move, m_a);
+    ASSERT_TRUE(engine->InsertNode(
+        child_a.key, {.leaf = {.q = -0.8f, .d = 0.0f},
+                      .moves = {child_reply},
+                      .priors = {1.0f}}));
+    BackupLeaf(*engine, late_leaf.leaves[0], {.q = -0.8f, .d = 0.0f}, metrics);
+  }
+  {
+    ThinkingInfo info;
+    engine->FillThinkingInfo(root, info);
+    ASSERT_TRUE(info.score.has_value());
+    EXPECT_EQ(*info.score, 0);
+    ASSERT_TRUE(info.wdl.has_value());
+    EXPECT_NEAR(info.wdl->d, 800, 5);
+  }
+
+  // 2. Push unproven child_a's visits above m_a's visits with Q = -0.8 (+0.8
+  // for root, d=0.0) so a backup through m_a exercises the full DAG-swap path
+  // (child_visits > edge_visits / 2).
+  for (int i = 0; i < 5; ++i) {
+    const auto b = GatherOne(*engine, child_a, metrics);
+    ASSERT_EQ(b.leaves.size(), 1u);
+    BackupLeaf(*engine, b.leaves[0], {.q = 0.8f, .d = 0.0f}, metrics);
+  }
+  // Visit root -> m_a: must NOT spin in GetDivergentChildBackup, must descend,
+  // and backing up +0.8 through already-proven-draw edge m_a must NOT poison
+  // root's Q or D (raw q = -0.9/6 = -0.15 clamped to 0, exact d = 5/6 = 0.833).
+  const auto swap_visit = GatherOne(*engine, root, metrics);
+  ASSERT_EQ(swap_visit.leaves.size(), 1u);
+  ASSERT_EQ(swap_visit.leaves[0].path.front().move, m_a);
+  BackupLeaf(*engine, swap_visit.leaves[0], {.q = 0.8f, .d = 0.0f}, metrics);
+
+  ThinkingInfo final_info;
+  engine->FillThinkingInfo(root, final_info);
+  ASSERT_TRUE(final_info.score.has_value());
+  EXPECT_EQ(*final_info.score, 0);
+  ASSERT_TRUE(final_info.wdl.has_value());
+  EXPECT_NEAR(final_info.wdl->d, 833, 5);
 }
 
 }  // namespace

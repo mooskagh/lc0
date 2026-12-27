@@ -107,6 +107,7 @@ struct PuctDag : PuctPolicy<PuctDag> {
             incoming_edge_stats.bounds;
     const bool diverged_value =
         more_visits &&
+        !(params.sticky_endgames && incoming_edge_stats.bounds.Proven()) &&
         (std::abs(current.value.q - incoming_edge_stats.Q()) >= kQDiffLimit ||
          std::abs(current.value.d - incoming_edge_stats.D()) >= kDDiffLimit ||
          std::abs(current.value.m - incoming_edge_stats.M()) >= kMDiffLimit);
@@ -156,11 +157,8 @@ struct PuctDag : PuctPolicy<PuctDag> {
       }
     }
 
-    const bool is_newly_proven = params.sticky_endgames &&
-                                 !old_edge_bounds.Proven() &&
-                                 new_edge_bounds.Proven();
     const bool is_proven_update =
-        params.sticky_endgames && (backup.bounds.Proven() || is_newly_proven);
+        params.sticky_endgames && new_edge_bounds.Proven();
     const VisitValue effective_value =
         is_proven_update
             ? VisitValue{.q = static_cast<float>(new_edge_bounds.lower),
