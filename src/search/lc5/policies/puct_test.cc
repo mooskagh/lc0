@@ -1655,6 +1655,53 @@ TEST(Lc5PuctTest, GetNodeSummaryIgnoresProvenLostEdgeUnderStickyEndgames) {
   EXPECT_EQ(non_sticky_summary.second_edge_visits, 2u);
 }
 
+TEST(Lc5PuctTest, GatherBatchAccountsAllCollisionsWhenRoundExhaustsBudget) {
+  OptionsParser parser;
+  Settings::Populate(&parser);
+  PopulatePolicyOptions(&parser);
+  parser.SetUciOption("HistoryKeyLength", "0");
+  auto engine = MakeSearchAlgorithm("puct");
+  engine->Configure(parser.GetOptionsDict(), kMlh);
+
+  PositionHistory root_history;
+  root_history.Reset(Position::FromFen(ChessBoard::kStartposFen));
+  const VisitOrigin root{.key = MakeNodeKey(root_history, 0),
+                         .history = root_history};
+  const Move m0 = Move::White({kFileE, kRank2}, {kFileE, kRank4});
+  const Move m1 = Move::White({kFileD, kRank2}, {kFileD, kRank4});
+  const Move m2 = Move::White({kFileC, kRank2}, {kFileC, kRank4});
+
+  ASSERT_TRUE(engine->InsertNode(root.key,
+                                 {.leaf = {.q = 0.0f, .d = 0.5f, .m = 20.0f},
+                                  .moves = {m0, m1, m2},
+                                  .priors = {0.4f, 0.35f, 0.25f}}));
+
+  absl::flat_hash_set<NodeKey> in_flight_keys;
+  for (const Move move : {m0, m1, m2}) {
+    PositionHistory h = root_history;
+    h.Append(move);
+    in_flight_keys.insert(MakeNodeKey(h, 0));
+  }
+
+  PositionHistory scratch = root_history;
+  GatheredBatch batch;
+  Metrics metrics;
+  const BatchGatherConfig config{
+      .target_batch_size = 8,
+      .max_out_of_order_count = 8,
+      .visit_budget_remaining = 8,
+      .remaining_playouts = 100,
+      .max_collision_visits = 3,
+      .max_collision_visits_scaling_end = 0,
+  };
+
+  engine->GatherBatch(root, config, /*backend=*/nullptr, scratch,
+                      in_flight_keys, batch, metrics);
+  EXPECT_TRUE(batch.leaves.empty());
+  EXPECT_EQ(batch.collision_events_count, 3u);
+  EXPECT_EQ(batch.collision_visits_count, 3u);
+}
+
 }  // namespace
 }  // namespace lczero::lc5
 

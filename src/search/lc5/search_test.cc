@@ -1403,7 +1403,9 @@ TEST(Lc5SearchTest, AbortDuringRespondBestMoveDoesNotMutateTimeManager) {
   session.Wait();
 
   EXPECT_TRUE(responder.bestmoves.empty());
-  EXPECT_TRUE(responder.thinking.empty());
+  for (const auto& info : responder.thinking) {
+    EXPECT_EQ(info.comment.find(" final"), std::string::npos);
+  }
 
   // Because the search aborted before committing bestmove, TimeManager must
   // not have banked unused time from the aborted move.

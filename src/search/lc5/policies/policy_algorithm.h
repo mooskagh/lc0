@@ -697,21 +697,18 @@ void PolicyAlgorithm<P>::GatherBatch(
     } else {
       for (size_t i = collisions_before_round; i < collisions.size(); ++i) {
         auto& col = collisions[i];
-        if (col.max_visit > 0 && collisions_left > col.multivisit) {
-          const int extra =
-              std::min(col.max_visit, collisions_left) - col.multivisit;
-          if (extra > 0) {
-            col.multivisit += extra;
-            for (const PathStep& step : col.ancestor_path) {
-              graph_.AddEdgeInFlight(step.key, step.edge_index,
-                                     static_cast<uint32_t>(extra));
-            }
+        const int extra =
+            std::min(col.max_visit, collisions_left) - col.multivisit;
+        if (extra > 0) {
+          col.multivisit += extra;
+          for (const PathStep& step : col.ancestor_path) {
+            graph_.AddEdgeInFlight(step.key, step.edge_index,
+                                   static_cast<uint32_t>(extra));
           }
         }
         ++batch_out.collision_events_count;
         batch_out.collision_visits_count += static_cast<size_t>(col.multivisit);
         collisions_left -= col.multivisit;
-        if (collisions_left <= 0) break;
       }
     }
   }
