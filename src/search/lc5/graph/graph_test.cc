@@ -34,6 +34,7 @@
 #include <cstddef>
 #include <limits>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -171,6 +172,149 @@ TEST(Lc5ValueTest, RunningMeansStayAccurate) {
   }
   EXPECT_NEAR(sequence.Q(), 0.25f, 1e-5f);
   EXPECT_NEAR(sequence.M(), 3999.0f / 4000.0f, 1e-5f);
+}
+
+TEST(Lc5ValueTest, GameResultBoundsExactParentAndTighten) {
+  const GameResultBounds unknown{};
+  const GameResultBounds win3 = GameResultBounds::Exact(1.0f, 3.0f);
+  const GameResultBounds win5 = GameResultBounds::Exact(1.0f, 5.0f);
+  const GameResultBounds draw2 = GameResultBounds::Exact(0.0f, 2.0f);
+  const GameResultBounds loss4 = GameResultBounds::Exact(-1.0f, 4.0f);
+
+  EXPECT_FALSE(unknown.Proven());
+  EXPECT_TRUE(win3.Proven());
+  EXPECT_EQ(win3, (GameResultBounds{.lower = 1, .upper = 1, .plies = 3}));
+  EXPECT_EQ(draw2, (GameResultBounds{.lower = 0, .upper = 0, .plies = 2}));
+  EXPECT_EQ(loss4, (GameResultBounds{.lower = -1, .upper = -1, .plies = 4}));
+  // Exact clamps plies to [0, 255].
+  EXPECT_EQ(GameResultBounds::Exact(1.0f, -5.0f).plies, 0u);
+  EXPECT_EQ(GameResultBounds::Exact(1.0f, 999.0f).plies, 255u);
+
+  // Parent flips bounds, keeps plies=0 when unproven, and saturates at 255.
+  EXPECT_EQ((GameResultBounds{.lower = 0, .upper = 1, .plies = 9}).Parent(),
+            (GameResultBounds{.lower = -1, .upper = 0, .plies = 0}));
+  EXPECT_EQ(win3.Parent(),
+            (GameResultBounds{.lower = -1, .upper = -1, .plies = 4}));
+  EXPECT_EQ((GameResultBounds{.lower = 1, .upper = 1, .plies = 255}).Parent(),
+            (GameResultBounds{.lower = -1, .upper = -1, .plies = 255}));
+
+  // Unproven + unproven narrows interval and can intersect to a proven draw.
+  const GameResultBounds non_loss{.lower = 0, .upper = 1, .plies = 0};
+  const GameResultBounds non_win{.lower = -1, .upper = 0, .plies = 0};
+  EXPECT_EQ(unknown.Tighten(non_loss), non_loss);
+  EXPECT_EQ(non_loss.Tighten(non_win),
+            (GameResultBounds{.lower = 0, .upper = 0, .plies = 0}));
+
+  // Unproven + proven adopts the proven bound and its plies; proven + looser
+  // keeps `*this` unchanged.
+  EXPECT_EQ(unknown.Tighten(win3), win3);
+  EXPECT_EQ(non_loss.Tighten(win3), win3);
+  EXPECT_EQ(win3.Tighten(unknown), win3);
+  EXPECT_EQ(win3.Tighten(non_loss), win3);
+
+  // Both proven with the same outcome keep the shorter distance.
+  EXPECT_EQ(win5.Tighten(win3), win3);
+  EXPECT_EQ(win3.Tighten(win5), win3);
+
+  // Conflicting bounds leave `*this` unchanged.
+  EXPECT_EQ(win3.Tighten(loss4), win3);
+  EXPECT_EQ(loss4.Tighten(win3), loss4);
+  EXPECT_EQ(non_loss.Tighten(loss4), non_loss);
+}
+
+TEST(Lc5GraphTest, TerminalHelpersAndDetectTerminal) {
+  EXPECT_EQ(TerminalValue(TerminalKind::kCheckmate).q, -1.0f);
+  EXPECT_EQ(TerminalValue(TerminalKind::kCheckmate).d, 0.0f);
+  EXPECT_EQ(TerminalValue(TerminalKind::kCheckmate).m, 0.0f);
+  for (const TerminalKind draw_kind :
+       {TerminalKind::kStalemate, TerminalKind::kRule50,
+        TerminalKind::kRepetition, TerminalKind::kInsufficientMaterial}) {
+    const VisitValue value = TerminalValue(draw_kind);
+    EXPECT_EQ(value.q, 0.0f);
+    EXPECT_EQ(value.d, 1.0f);
+    EXPECT_EQ(value.m, 0.0f);
+  }
+
+  EXPECT_FALSE(IsExact(TerminalKind::kNonTerminal));
+  EXPECT_FALSE(IsExact(TerminalKind::kRepetition));
+  EXPECT_TRUE(IsExact(TerminalKind::kCheckmate));
+  EXPECT_TRUE(IsExact(TerminalKind::kStalemate));
+  EXPECT_TRUE(IsExact(TerminalKind::kRule50));
+  EXPECT_TRUE(IsExact(TerminalKind::kInsufficientMaterial));
+
+  EXPECT_FALSE(IsDrawByRule(TerminalKind::kNonTerminal));
+  EXPECT_FALSE(IsDrawByRule(TerminalKind::kCheckmate));
+  EXPECT_FALSE(IsDrawByRule(TerminalKind::kStalemate));
+  EXPECT_TRUE(IsDrawByRule(TerminalKind::kRule50));
+  EXPECT_TRUE(IsDrawByRule(TerminalKind::kRepetition));
+  EXPECT_TRUE(IsDrawByRule(TerminalKind::kInsufficientMaterial));
+
+  // Normal non-terminal position populates legal moves regardless of `is_root`.
+  const Position start = Position::FromFen(ChessBoard::kStartposFen);
+  for (const bool is_root : {false, true}) {
+    const NodeEval eval = DetectTerminal(start, is_root);
+    EXPECT_EQ(eval.terminal, TerminalKind::kNonTerminal);
+    EXPECT_EQ(eval.moves.size(), 20u);
+  }
+
+  // Checkmate and stalemate are terminal even at the root.
+  const Position checkmate =
+      Position::FromFen("7k/6Q1/5K2/8/8/8/8/8 b - - 0 1");
+  for (const bool is_root : {false, true}) {
+    const NodeEval eval = DetectTerminal(checkmate, is_root);
+    EXPECT_EQ(eval.terminal, TerminalKind::kCheckmate);
+    EXPECT_TRUE(eval.moves.empty());
+    EXPECT_EQ(eval.leaf.q, -1.0f);
+    EXPECT_EQ(eval.leaf.d, 0.0f);
+  }
+
+  const Position stalemate =
+      Position::FromFen("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1");
+  for (const bool is_root : {false, true}) {
+    const NodeEval eval = DetectTerminal(stalemate, is_root);
+    EXPECT_EQ(eval.terminal, TerminalKind::kStalemate);
+    EXPECT_TRUE(eval.moves.empty());
+    EXPECT_EQ(eval.leaf.q, 0.0f);
+    EXPECT_EQ(eval.leaf.d, 1.0f);
+  }
+
+  // Draws by rule short-circuit below the root, but stay expandable at root.
+  const Position bare_kings =
+      Position::FromFen("4k3/8/8/8/8/8/8/4K3 w - - 0 1");
+  const NodeEval bare_child = DetectTerminal(bare_kings, /*is_root=*/false);
+  EXPECT_EQ(bare_child.terminal, TerminalKind::kInsufficientMaterial);
+  EXPECT_TRUE(bare_child.moves.empty());
+  EXPECT_EQ(bare_child.leaf.d, 1.0f);
+  const NodeEval bare_root = DetectTerminal(bare_kings, /*is_root=*/true);
+  EXPECT_EQ(bare_root.terminal, TerminalKind::kNonTerminal);
+  EXPECT_FALSE(bare_root.moves.empty());
+
+  const Position rule50_99 =
+      Position::FromFen("4k3/8/8/8/8/8/4Q3/4K3 w - - 99 60");
+  EXPECT_EQ(DetectTerminal(rule50_99, /*is_root=*/false).terminal,
+            TerminalKind::kNonTerminal);
+  const Position rule50_100 =
+      Position::FromFen("4k3/8/8/8/8/8/4Q3/4K3 w - - 100 60");
+  const NodeEval rule50_child = DetectTerminal(rule50_100, /*is_root=*/false);
+  EXPECT_EQ(rule50_child.terminal, TerminalKind::kRule50);
+  EXPECT_TRUE(rule50_child.moves.empty());
+  const NodeEval rule50_root = DetectTerminal(rule50_100, /*is_root=*/true);
+  EXPECT_EQ(rule50_root.terminal, TerminalKind::kNonTerminal);
+  EXPECT_FALSE(rule50_root.moves.empty());
+
+  // 2-fold repetition stays non-terminal; 3-fold is terminal only below root.
+  Position two_fold = start;
+  two_fold.SetRepetitions(/*repetitions=*/1, /*cycle_length=*/4);
+  EXPECT_EQ(DetectTerminal(two_fold, /*is_root=*/false).terminal,
+            TerminalKind::kNonTerminal);
+  Position three_fold = start;
+  three_fold.SetRepetitions(/*repetitions=*/2, /*cycle_length=*/4);
+  const NodeEval rep_child = DetectTerminal(three_fold, /*is_root=*/false);
+  EXPECT_EQ(rep_child.terminal, TerminalKind::kRepetition);
+  EXPECT_TRUE(rep_child.moves.empty());
+  const NodeEval rep_root = DetectTerminal(three_fold, /*is_root=*/true);
+  EXPECT_EQ(rep_root.terminal, TerminalKind::kNonTerminal);
+  EXPECT_EQ(rep_root.moves.size(), 20u);
 }
 
 TEST(Lc5GraphTest, ReadNodeReadsPresentAndAbsentNodes) {
@@ -1070,6 +1214,351 @@ TEST(Lc5GraphTest, CustomNonValueStatsPolicyWorksWithGameGraph) {
       1u);
   EXPECT_TRUE(HasNode(graph, pinned_key));
   EXPECT_FALSE(HasNode(graph, normal_key));
+}
+
+TEST(Lc5GraphTest, SelectEdgesForBatchReturnsDivergedWithoutReserving) {
+  struct DivergingPolicy : PuctPolicy<DivergingPolicy> {
+    static std::optional<BackupValue> GetDivergentChildBackup(
+        const Node<DivergingPolicy>& node, const EdgeStats& incoming_edge_stats,
+        const Params& /*params*/) {
+      if (node.stats.visits > incoming_edge_stats.visits) {
+        return BackupValue{
+            .value = VisitValue{.q = node.stats.Q(),
+                                .d = node.stats.D(),
+                                .m = node.stats.M()}
+                         .Parent(),
+            .bounds = node.stats.bounds.Parent(),
+            .child_visits = node.stats.visits};
+      }
+      return std::nullopt;
+    }
+    static BackupValue BackupLeaf(Node<DivergingPolicy>& node,
+                                  const BackupValue& backup) {
+      BackupLeafNode(node, backup);
+      return {backup.value.Parent(), node.stats.bounds.Parent()};
+    }
+    static BackupValue BackupThroughEdge(Node<DivergingPolicy>& node,
+                                         TriedEdge<DivergingPolicy>& edge,
+                                         const BackupValue& backup) {
+      node.stats.Add(backup.value);
+      edge.stats.Add(backup.value);
+      TightenEdgeBounds(node, edge, backup.bounds);
+      return {backup.value.Parent(), node.stats.bounds.Parent()};
+    }
+  };
+
+  GameGraph<DivergingPolicy> graph;
+  const NodeKey key{77};
+  ASSERT_TRUE(graph.InsertNode(
+      key, {.leaf = {.q = 0.6f, .d = 0.2f, .m = 10.0f},
+            .moves = {M(kFileA, kFileA)},
+            .priors = {1.0f}}));
+  ASSERT_TRUE(graph.BackupLeaf(key, {.value = {.q = 0.6f, .d = 0.2f, .m = 10.0f}}));
+
+  std::vector<lc5::BatchEdgePick<DivergingPolicy>> picks;
+  int max_limit = 100;
+
+  // No incoming edge stats -> skips divergence check and reserves normally.
+  const auto without_incoming = graph.SelectEdgesForBatch(
+      key, TestParams(), /*is_stop_at_proven=*/false, std::nullopt, 100, 1,
+      max_limit, picks);
+  ASSERT_EQ(without_incoming.status,
+            lc5::BatchSelectResult<DivergingPolicy>::kEdgesPicked);
+  graph.ReleaseEdgeInFlight(key, picks[0].edge_index, 1);
+
+  // Matching incoming edge stats -> not diverged, reserves normally.
+  const ValueStats matching{.visits = 2, .q = 0.6f, .d = 0.2f, .m = 10.0f};
+  const auto matched = graph.SelectEdgesForBatch(
+      key, TestParams(), /*is_stop_at_proven=*/false, matching, 100, 1,
+      max_limit, picks);
+  ASSERT_EQ(matched.status,
+            lc5::BatchSelectResult<DivergingPolicy>::kEdgesPicked);
+  graph.ReleaseEdgeInFlight(key, picks[0].edge_index, 1);
+
+  // Stale incoming edge stats -> returns kNodeDiverged with backup value and
+  // leaves reservations untouched.
+  const ValueStats stale{.visits = 1, .q = 0.0f, .d = 0.0f, .m = 5.0f};
+  const auto diverged = graph.SelectEdgesForBatch(
+      key, TestParams(), /*is_stop_at_proven=*/false, stale, 100, 1, max_limit,
+      picks);
+  EXPECT_EQ(diverged.status,
+            lc5::BatchSelectResult<DivergingPolicy>::kNodeDiverged);
+  EXPECT_FLOAT_EQ(diverged.diverged_backup.value.q, -0.6f);
+  EXPECT_FLOAT_EQ(diverged.diverged_backup.value.d, 0.2f);
+  EXPECT_FLOAT_EQ(diverged.diverged_backup.value.m, 11.0f);
+  EXPECT_EQ(diverged.diverged_backup.child_visits, 2u);
+  EXPECT_EQ(graph.ReadNode(key, &Node<DivergingPolicy>::in_flight), 0u);
+}
+
+TEST(Lc5GraphTest, SelectEdgesForBatchAppliesMixedMultiEdgeReservations) {
+  struct MixedPicksPolicy : PuctPolicy<MixedPicksPolicy> {
+    static void PickEdgesForBatch(
+        const Node<MixedPicksPolicy>& node, const Params& /*params*/,
+        int visits_to_distribute, int& /*max_limit_io*/,
+        uint64_t /*remaining_playouts*/,
+        std::vector<lc5::BatchEdgePick<MixedPicksPolicy>>& picks_out) {
+      picks_out.clear();
+      if (visits_to_distribute == 1) {
+        // Setup helper: claim the next untried edge.
+        const uint16_t next_index = static_cast<uint16_t>(node.tried().size());
+        picks_out.push_back({.edge_index = next_index,
+                             .move = node.edges()[next_index].move,
+                             .visit_count = 1,
+                             .kind = BatchPickKind::kVisitUnvisited});
+        return;
+      }
+      // Mixed multi-edge batch:
+      // - edge 0: visited & idle -> kDescend (reserve 3, capture stats)
+      // - edge 1: visited & already in-flight -> kDescend (reserve +2, no cap)
+      // - edge 2: unvisited & already in-flight -> kCollision (reserve 0)
+      // - edge 3: unvisited beyond `tried_` -> kVisitUnvisited (reserve 1)
+      picks_out.push_back({.edge_index = 0,
+                           .move = node.edges()[0].move,
+                           .visit_count = 3,
+                           .kind = BatchPickKind::kDescend});
+      picks_out.push_back({.edge_index = 1,
+                           .move = node.edges()[1].move,
+                           .visit_count = 2,
+                           .kind = BatchPickKind::kDescend});
+      picks_out.push_back({.edge_index = 2,
+                           .move = node.edges()[2].move,
+                           .visit_count = 4,
+                           .kind = BatchPickKind::kCollision});
+      picks_out.push_back({.edge_index = 3,
+                           .move = node.edges()[3].move,
+                           .visit_count = 5,
+                           .kind = BatchPickKind::kVisitUnvisited});
+    }
+    static BackupValue BackupLeaf(Node<MixedPicksPolicy>& node,
+                                  const BackupValue& backup) {
+      BackupLeafNode(node, backup);
+      return {backup.value.Parent(), node.stats.bounds.Parent()};
+    }
+    static BackupValue BackupThroughEdge(Node<MixedPicksPolicy>& node,
+                                         TriedEdge<MixedPicksPolicy>& edge,
+                                         const BackupValue& backup) {
+      node.stats.Add(backup.value);
+      edge.stats.Add(backup.value);
+      return {backup.value.Parent(), node.stats.bounds.Parent()};
+    }
+  };
+
+  GameGraph<MixedPicksPolicy> graph;
+  const NodeKey key{88};
+  ASSERT_TRUE(graph.InsertNode(key, FourEdges()));
+  std::vector<lc5::BatchEdgePick<MixedPicksPolicy>> picks;
+  int max_limit = 100;
+
+  // Prepare edges 0..2:
+  // - edge 0: 1 completed visit, idle (in_flight == 0)
+  // - edge 1: 1 completed visit, 1 in-flight
+  // - edge 2: 0 completed visits, 1 in-flight
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_EQ(graph
+                  .SelectEdgesForBatch(key, TestParams(), false, std::nullopt,
+                                       100, 1, max_limit, picks)
+                  .status,
+              lc5::BatchSelectResult<MixedPicksPolicy>::kEdgesPicked);
+  }
+  graph.BackupThroughEdgeByIndex(key, 0, {.value = {.q = 0.25f}});
+  graph.BackupThroughEdgeByIndex(key, 1, {.value = {.q = -0.5f}});
+  graph.AddEdgeInFlight(key, 1, 1);
+
+  // Trigger the mixed 4-edge batch pick.
+  ASSERT_EQ(graph
+                .SelectEdgesForBatch(key, TestParams(), false, std::nullopt,
+                                     100, 14, max_limit, picks)
+                .status,
+            lc5::BatchSelectResult<MixedPicksPolicy>::kEdgesPicked);
+  ASSERT_EQ(picks.size(), 4u);
+
+  // Edge 0 was idle -> snapshot captured prior stats.
+  ASSERT_TRUE(picks[0].incoming_edge_stats.has_value());
+  EXPECT_EQ(picks[0].incoming_edge_stats->visits, 1u);
+  EXPECT_FLOAT_EQ(picks[0].incoming_edge_stats->Q(), 0.25f);
+  // Edge 1 already had in_flight == 1 -> no snapshot.
+  EXPECT_FALSE(picks[1].incoming_edge_stats.has_value());
+  // Edge 2 is a 0-reservation collision -> no snapshot.
+  EXPECT_FALSE(picks[2].incoming_edge_stats.has_value());
+  // Edge 3 was newly exposed & idle -> snapshot captured empty stats.
+  ASSERT_TRUE(picks[3].incoming_edge_stats.has_value());
+  EXPECT_EQ(picks[3].incoming_edge_stats->visits, 0u);
+
+  ASSERT_TRUE(graph.ReadNode(key, [](const Node<MixedPicksPolicy>& node) {
+    ASSERT_EQ(node.tried().size(), 4u);
+    EXPECT_EQ(node.tried()[0].in_flight(), 3u);
+    EXPECT_EQ(node.tried()[1].in_flight(), 3u);
+    EXPECT_EQ(node.tried()[2].in_flight(), 1u);
+    EXPECT_EQ(node.tried()[3].in_flight(), 1u);
+    EXPECT_EQ(node.in_flight(), 8u);
+  }));
+
+  graph.ReleaseEdgeInFlight(key, 0, 3);
+  graph.ReleaseEdgeInFlight(key, 1, 3);
+  graph.ReleaseEdgeInFlight(key, 2, 1);
+  graph.ReleaseEdgeInFlight(key, 3, 1);
+  EXPECT_EQ(graph.ReadNode(key, &Node<MixedPicksPolicy>::in_flight), 0u);
+  graph.Clear();
+}
+
+TEST(Lc5GraphTest, EvictUnreachableNodesWildcardAndSparseShardCompaction) {
+  Graph graph;
+  const NodeEval eval{.moves = {M(kFileA, kFileA)}, .priors = {1.0f}};
+  const uint64_t fp_start = FpOf(ChessBoard::kStartposFen);
+  const uint64_t fp_e4 =
+      FpOf("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1");
+
+  // Populate enough nodes across 1024 shards (~68 per shard on average) so
+  // shards grow past 64 buckets and exercise the sparse-shard `rehash(0)` path.
+  constexpr uint64_t kDeadCount = 70000;
+  for (uint64_t i = 0; i < kDeadCount; ++i) {
+    ASSERT_TRUE(graph.InsertNode(NodeKey{i + 1}, eval, fp_start));
+  }
+  const NodeKey keep{kDeadCount + 1};
+  ASSERT_TRUE(graph.InsertNode(keep, eval, fp_e4));
+  ASSERT_EQ(graph.Size(), kDeadCount + 1);
+
+  const std::atomic<bool> is_stopping{false};
+  // Wildcard root fingerprint must return early without erasing any node.
+  EXPECT_EQ(graph.EvictUnreachableNodes(keep, kWildcardReachabilityFp,
+                                        is_stopping),
+            0u);
+  EXPECT_EQ(graph.Size(), kDeadCount + 1);
+
+  // Full sweep evicts all dead nodes and compacts sparse shards cleanly.
+  EXPECT_EQ(graph.EvictUnreachableNodes(keep, fp_e4, is_stopping), kDeadCount);
+  EXPECT_EQ(graph.Size(), 1u);
+  EXPECT_TRUE(HasNode(graph, keep));
+  EXPECT_FALSE(HasNode(graph, NodeKey{1}));
+
+  // Compacted shards remain usable for subsequent insertions.
+  ASSERT_TRUE(graph.InsertNode(NodeKey{1}, eval, fp_e4));
+  EXPECT_EQ(graph.Size(), 2u);
+  graph.Clear();
+}
+
+TEST(Lc5GraphTest, EvictUnreachableNodesMidSweepStopAndResume) {
+  Graph graph;
+  const NodeEval eval{.moves = {M(kFileA, kFileA)}, .priors = {1.0f}};
+  const uint64_t fp_start = FpOf(ChessBoard::kStartposFen);
+  const uint64_t fp_e4 =
+      FpOf("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1");
+
+  // Use a large shard population so `EvictUnreachableNodes` hits both shard
+  // boundaries and mid-shard `scanned_count & 0xff == 0` checks while stopping.
+  constexpr uint64_t kDeadCount = 40000;
+  for (uint64_t i = 0; i < kDeadCount; ++i) {
+    ASSERT_TRUE(graph.InsertNode(NodeKey{i + 1}, eval, fp_start));
+  }
+  const NodeKey keep{kDeadCount + 1};
+  ASSERT_TRUE(graph.InsertNode(keep, eval, fp_e4));
+
+  std::atomic<bool> is_stopping{false};
+  std::atomic<bool> is_started{false};
+  size_t erased_first_count = 0;
+  std::thread sweeper([&] {
+    is_started.store(true, std::memory_order_release);
+    erased_first_count = graph.EvictUnreachableNodes(keep, fp_e4, is_stopping);
+  });
+  while (!is_started.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  is_stopping.store(true, std::memory_order_release);
+  sweeper.join();
+
+  EXPECT_LE(erased_first_count, kDeadCount);
+  EXPECT_EQ(graph.Size(), kDeadCount + 1 - erased_first_count);
+  EXPECT_TRUE(HasNode(graph, keep));
+
+  // Resuming with `is_stopping = false` cleans up every remaining dead node.
+  is_stopping.store(false, std::memory_order_release);
+  const size_t erased_second_count =
+      graph.EvictUnreachableNodes(keep, fp_e4, is_stopping);
+  EXPECT_EQ(erased_first_count + erased_second_count, kDeadCount);
+  EXPECT_EQ(graph.Size(), 1u);
+  EXPECT_TRUE(HasNode(graph, keep));
+}
+
+TEST(Lc5GraphTest, ConcurrentOperationsAndEvictionMaintainConsistency) {
+  Graph graph;
+  const auto params = TestParams();
+  const NodeEval live_eval = FourEdges();
+  const NodeEval draw_eval{.terminal = TerminalKind::kRule50,
+                           .leaf = TerminalValue(TerminalKind::kRule50),
+                           .moves = {},
+                           .priors = {}};
+  const uint64_t fp_start = FpOf(ChessBoard::kStartposFen);
+  const uint64_t fp_e4 =
+      FpOf("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1");
+
+  constexpr size_t kLiveNodesCount = 64;
+  for (uint64_t i = 0; i < kLiveNodesCount; ++i) {
+    ASSERT_TRUE(graph.InsertNode(NodeKey{i + 1}, live_eval, fp_e4));
+  }
+
+  constexpr size_t kWorkerCount = 4;
+  constexpr size_t kIterationsPerWorker = 250;
+  std::atomic<bool> is_workers_done{false};
+  const std::atomic<bool> is_evict_stopping{false};
+
+  std::thread evictor([&] {
+    while (!is_workers_done.load(std::memory_order_acquire)) {
+      graph.EvictUnreachableNodes(/*keep=*/NodeKey{1}, fp_e4,
+                                  is_evict_stopping);
+      (void)graph.Size();
+    }
+  });
+
+  std::vector<std::thread> workers;
+  workers.reserve(kWorkerCount);
+  for (size_t worker_index = 0; worker_index < kWorkerCount; ++worker_index) {
+    workers.emplace_back([&, worker_index] {
+      std::vector<BatchEdgePick> picks;
+      for (size_t iter = 0; iter < kIterationsPerWorker; ++iter) {
+        const NodeKey live_key{((worker_index * 17 + iter) % kLiveNodesCount) +
+                               1};
+        const auto selected =
+            SelectForBatch(graph, live_key, params, false, picks, /*visits=*/2);
+        EXPECT_EQ(selected.status, BatchSelectResult::kEdgesPicked);
+        for (const auto& pick : picks) {
+          const uint32_t reserved_count = pick.ReservedVisitsCount();
+          if (reserved_count == 0) continue;
+          graph.AddEdgeInFlight(live_key, pick.edge_index, 1);
+          graph.ReleaseEdgeInFlight(live_key, pick.edge_index, reserved_count);
+          graph.BackupThroughEdgeByIndex(live_key, pick.edge_index,
+                                         {.value = {.q = 0.1f}});
+        }
+        (void)graph.BackupLeaf(live_key, {.value = {.q = -0.1f}});
+        EXPECT_TRUE(HasNode(graph, live_key));
+
+        // Insert and contend on dead & draw-by-rule nodes in parallel with
+        // eviction.
+        const uint64_t dead_base = 100000 + worker_index * 10000 + iter * 2;
+        const NodeKey dead_key{dead_base};
+        const NodeKey draw_key{dead_base + 1};
+        (void)graph.InsertNode(dead_key, live_eval, fp_start);
+        (void)graph.InsertNode(draw_key, draw_eval, fp_start);
+        (void)graph.EraseDrawByRuleNode(draw_key);
+      }
+    });
+  }
+
+  for (auto& worker : workers) worker.join();
+  is_workers_done.store(true, std::memory_order_release);
+  evictor.join();
+
+  // Final eviction removes any dead nodes inserted after the last sweep.
+  graph.EvictUnreachableNodes(/*keep=*/NodeKey{1}, fp_e4, is_evict_stopping);
+  EXPECT_EQ(graph.Size(), kLiveNodesCount);
+  for (uint64_t i = 0; i < kLiveNodesCount; ++i) {
+    const NodeKey live_key{i + 1};
+    ASSERT_TRUE(graph.ReadNode(live_key, [](const Graph::Node& node) {
+      EXPECT_EQ(node.in_flight(), 0u);
+      EXPECT_GT(node.stats.visits, 1u);
+    }));
+  }
+  graph.Clear();
+  EXPECT_EQ(graph.Size(), 0u);
 }
 
 }  // namespace
