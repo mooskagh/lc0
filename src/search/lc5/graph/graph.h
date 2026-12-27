@@ -414,8 +414,12 @@ size_t GameGraph<P>::EvictNodes(size_t max, double fraction,
         ++unreachable_erased_count;
         continue;
       }
+      // Concurrent wave ticks can stamp freshly touched nodes ahead of the
+      // `current_wave` snapshot; treat negative modular deltas as age 0.
+      const int16_t wave_diff = static_cast<int16_t>(
+          static_cast<uint16_t>(current_wave - node.wave_clock));
       const uint16_t wave_age =
-          static_cast<uint16_t>(current_wave - node.wave_clock);
+          wave_diff < 0 ? uint16_t{0} : static_cast<uint16_t>(wave_diff);
       candidates.push_back({
           .is_proven = node.stats.bounds.Proven(),
           .is_interior = !node.tried().empty() || node.stats.visits > 1,

@@ -837,6 +837,46 @@ TEST(Lc5GraphTest,
   EXPECT_LT(count_remaining(2 * kPerGroup), count_remaining(3 * kPerGroup));
 }
 
+TEST(Lc5GraphTest, EvictNodesTreatsFutureWaveClockAsNewest) {
+  const NodeEval eval{.moves = {M(kFileA, kFileA)}, .priors = {1.0f}};
+  const auto leaf_backup =
+      TestPolicy::MakeLeafBackup({.q = 0.0f, .d = 1.0f, .m = 0.0f}, false);
+  constexpr uint64_t kPerGroup = 1024;
+
+  const auto check_case = [&](uint16_t current_wave, uint16_t older_wave,
+                              uint16_t future_wave) {
+    Graph graph;
+    for (uint64_t i = 0; i < kPerGroup; ++i) {
+      ASSERT_TRUE(graph.InsertNode(NodeKey{i}, eval, older_wave));
+      ASSERT_TRUE(graph.InsertNode(NodeKey{kPerGroup + i}, eval, future_wave));
+      for (int v = 1; v < 16; ++v) {
+        graph.BackupLeaf(NodeKey{i}, leaf_backup);
+        graph.BackupLeaf(NodeKey{kPerGroup + i}, leaf_backup);
+      }
+    }
+
+    const size_t erased_count =
+        graph.EvictNodes(kPerGroup, 0.5, current_wave, kWildcardReachabilityFp,
+                         /*keep=*/NodeKey{9999999});
+    EXPECT_GT(erased_count, 0u);
+
+    size_t older_remaining_count = 0;
+    size_t future_remaining_count = 0;
+    for (uint64_t i = 0; i < kPerGroup; ++i) {
+      if (graph.SnapshotNode(NodeKey{i}).has_value()) ++older_remaining_count;
+      if (graph.SnapshotNode(NodeKey{kPerGroup + i}).has_value()) {
+        ++future_remaining_count;
+      }
+    }
+    EXPECT_GT(future_remaining_count, older_remaining_count);
+  };
+
+  // Normal case: concurrent tick advanced node.wave_clock to current_wave + 1.
+  check_case(/*current_wave=*/10, /*older_wave=*/8, /*future_wave=*/11);
+  // Wrap-around case: current_wave == 65535 and concurrent tick wrapped to 0.
+  check_case(/*current_wave=*/65535, /*older_wave=*/65533, /*future_wave=*/0);
+}
+
 TEST(Lc5GraphTest, EvictUnreachableNodesSweepsAndRespectsStopFlag) {
   Graph graph;
   const NodeEval eval{.moves = {M(kFileA, kFileA)}, .priors = {1.0f}};
