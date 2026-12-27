@@ -1868,7 +1868,8 @@ TEST(Lc5PuctTest,
   engine->GatherBatch(root, config, scratch, sink, metrics);
   ASSERT_EQ(sink.leaves.size(), 1u);
   EXPECT_TRUE(sink.leaves[0].is_root);
-  EXPECT_LT(metrics.collision_visits.load(), config.target_batch_size);
+  EXPECT_EQ(metrics.collision_events.load(), 0u);
+  EXPECT_EQ(metrics.collision_visits.load(), 0u);
 }
 
 TEST(Lc5PuctTest, GatherBatchInlineCacheHitSortsPriorsAndBacksUpOutOfOrder) {

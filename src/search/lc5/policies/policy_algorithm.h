@@ -503,7 +503,7 @@ class PolicyAlgorithm<P>::BatchGatherer {
           UpsizeLimit(frame.visit_count, frame.max_limit, round_limit));
       return;
     }
-    if (frame.visit_count > 1) {
+    if (!full_path_.empty() && frame.visit_count > 1) {
       RecordCollision(full_path_, frame.visit_count - 1);
     }
 
