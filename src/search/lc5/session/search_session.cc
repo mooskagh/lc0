@@ -122,9 +122,7 @@ void SearchSession::Start() {
 }
 
 void SearchSession::RequestStop() {
-  if (!is_stopping_.exchange(true, std::memory_order_acq_rel)) {
-    eval_workers_.NotifyStop();
-  }
+  is_stopping_.store(true, std::memory_order_release);
 }
 
 void SearchSession::CapNodeLimit(uint64_t cap) {
@@ -269,7 +267,6 @@ void SearchSession::RespondBestMove() {
       responder_->OutputBestMove(&best);
     }
   }
-  eval_workers_.NotifyStop();
 }
 
 bool SearchSession::IsFullyDrained() const {

@@ -56,7 +56,6 @@ class EvalWorkerPool {
 
   // Spawns the evaluator threads and returns immediately.
   void Start();
-  void NotifyStop() { queued_batches_.NotifyPredicateChanged(); }
   void Join();
 
   // Enqueues a whole gathered batch for backend evaluation.
