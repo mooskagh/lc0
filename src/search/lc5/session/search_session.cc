@@ -437,13 +437,19 @@ void SearchSession::RunGathererLoopBlocking() {
     const size_t max_leaves_count = static_cast<size_t>(std::min<uint64_t>(
         gather_config.target_batch_size, gather_config.visit_budget_remaining));
     auto batch = std::make_unique<GatheredBatch>();
-    SessionLeafSink leaf_sink(
-        backend_, *batch, in_flight_keys_, is_stopping_,
-        settings_.eval_threads > 1 ? &eval_workers_.active_eval_batches_count()
-                                   : nullptr,
-        max_leaves_count, metrics_);
-    const BatchGatherStats gather_stats =
-        gatherer_->GatherBatch(gather_config, leaf_sink, metrics_);
+    BatchGatherStats gather_stats;
+    {
+      // Scope `leaf_sink` tightly around GatherBatch so `metrics_.cache_hits`
+      // is flushed before RecordCompletedVisits() / RequestStop() can wake the
+      // controller thread.
+      SessionLeafSink leaf_sink(
+          backend_, *batch, in_flight_keys_, is_stopping_,
+          settings_.eval_threads > 1
+              ? &eval_workers_.active_eval_batches_count()
+              : nullptr,
+          max_leaves_count, metrics_);
+      gather_stats = gatherer_->GatherBatch(gather_config, leaf_sink, metrics_);
+    }
 
     if (gather_stats.out_of_order_completed_count > 0) {
       RecordCompletedVisits(gather_stats.out_of_order_completed_count,
