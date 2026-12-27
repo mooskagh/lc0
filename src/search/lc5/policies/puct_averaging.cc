@@ -42,19 +42,26 @@ struct PuctAveraging : PuctPolicy<PuctAveraging> {
 
   static BackupValue MakeLeafParentBackup(const Node<PuctAveraging>& node,
                                           const VisitValue& value,
-                                          bool /*is_repetition*/) {
+                                          bool /*is_repetition*/,
+                                          const Params& /*params*/) {
     return {.value = value.Parent(), .bounds = node.stats.bounds.Parent()};
   }
 
   // Folds `backup` into the node and the edge the visit took, and returns what
-  // the parent receives: the value and the node's own bounds.
+  // the parent receives: the value and the node's own bounds (or the exact
+  // proven value when proven under StickyEndgames).
   static BackupValue BackupThroughEdge(Node<PuctAveraging>& node,
                                        TriedEdge<PuctAveraging>& edge,
-                                       const BackupValue& backup) {
+                                       const BackupValue& backup,
+                                       const Params& params) {
     node.stats.Add(backup.value);
     edge.stats.Add(backup.value);
     TightenEdgeBounds(node, edge, backup.bounds);
-    return {backup.value.Parent(), node.stats.bounds.Parent()};
+    if (const auto proven = GetProvenNodeValue(node, params)) {
+      return {.value = proven->Parent(), .bounds = node.stats.bounds.Parent()};
+    }
+    return {.value = backup.value.Parent(),
+            .bounds = node.stats.bounds.Parent()};
   }
 };
 static_assert(sizeof(TriedEdge<PuctAveraging>) <= 24);

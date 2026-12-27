@@ -84,7 +84,7 @@ struct PuctParams {
   MovesLeft moves_left = {};
   // Use proven bounds in selection, the move choice, early stopping and
   // mate scores. Bounds are tracked either way.
-  bool sticky_endgames = false;
+  bool sticky_endgames = true;
 
   static void Populate(OptionsParser* options);
   // Moves-left stays off if the backend has no moves-left head.
@@ -142,12 +142,13 @@ struct PuctPolicy {
   }
   // Updates a materialized terminal node with one visit and returns the
   // parent-frame backup.
-  static BackupValue BackupTerminal(Node<Self>& node) {
+  static BackupValue BackupTerminal(Node<Self>& node, const Params& params) {
     const TerminalKind terminal = node.terminal();
     const VisitValue value = TerminalValue(terminal);
     assert(!IsExact(terminal) ||
            node.stats.bounds == GameResultBounds::Exact(value.q, value.m));
-    return BackupLeaf(node, value, terminal == TerminalKind::kRepetition);
+    return BackupLeaf(node, value, terminal == TerminalKind::kRepetition,
+                      params);
   }
   // If `node` is proven under StickyEndgames, updates it with one visit of its
   // proven value and returns the parent-frame backup.
@@ -155,7 +156,7 @@ struct PuctPolicy {
                                                     const Params& params) {
     const auto value = GetProvenNodeValue(node, params);
     if (!value) return std::nullopt;
-    return BackupLeaf(node, *value, /*is_repetition=*/false);
+    return BackupLeaf(node, *value, /*is_repetition=*/false, params);
   }
   // Substitutes a parent-frame repetition draw when stepping past an in-search
   // two-fold repetition, unless `backup` is already proven under
@@ -223,18 +224,6 @@ struct PuctPolicy {
       node.stats.bounds = ComputeBoundsFromEdges(node);
     }
   }
-
- private:
-  // Adds a leaf visit directly to `node` (no outgoing edge) and returns what
-  // the parent receives. Exact terminal bounds are already set by
-  // MakeNodeStats at insertion, and non-terminal nodes keep the bounds from
-  // their edges.
-  static BackupValue BackupLeaf(Node<Self>& node, const VisitValue& value,
-                                bool is_repetition) {
-    node.stats.Add(value);
-    return Self::MakeLeafParentBackup(std::as_const(node), value,
-                                      is_repetition);
-  }
   // Clamps `stats.Q()` to `[bounds.lower, bounds.upper]` when StickyEndgames is
   // enabled (for proven nodes `lower == upper`, returning the exact outcome).
   static float StickyQ(const ValueStats& stats, const Params& params) {
@@ -246,6 +235,18 @@ struct PuctPolicy {
   static bool IsProvenLoss(const ValueStats& stats, const Params& params) {
     return params.sticky_endgames && stats.bounds.Proven() &&
            stats.bounds.lower < 0;
+  }
+
+ private:
+  // Adds a leaf visit directly to `node` (no outgoing edge) and returns what
+  // the parent receives. Exact terminal bounds are already set by
+  // MakeNodeStats at insertion, and non-terminal nodes keep the bounds from
+  // their edges.
+  static BackupValue BackupLeaf(Node<Self>& node, const VisitValue& value,
+                                bool is_repetition, const Params& params) {
+    node.stats.Add(value);
+    return Self::MakeLeafParentBackup(std::as_const(node), value, is_repetition,
+                                      params);
   }
   // The index of the best move in `node.edges`.
   static size_t GetBestMoveIndex(const Node<Self>& node, const Params& params);
@@ -290,11 +291,12 @@ void PuctPolicy<Self>::PickEdgesForBatch(
   const float puct_mult =
       cpuct * std::sqrt(static_cast<float>(
                   std::max<uint64_t>(1, completed_children_visits)));
+  const float node_q = StickyQ(stats, params);
   const float fpu =
       params.fpu_strategy == FpuStrategy::kAbsolute
           ? params.fpu_value
-          : stats.Q() - params.fpu_value * std::sqrt(visited_policy);
-  const bool is_moves_left_active = params.moves_left.ActiveAt(stats.Q());
+          : node_q - params.fpu_value * std::sqrt(visited_policy);
+  const bool is_moves_left_active = params.moves_left.ActiveAt(node_q);
 
   const auto edge_utility = [&](const TriedEdge<Self>& edge) -> float {
     if (edge.stats.visits == 0) return fpu;
@@ -565,12 +567,18 @@ NodeSummary PuctPolicy<Self>::MakeNodeSummary(const Node<Self>& node,
     return index < tried.size() && IsProvenLoss(tried[index].stats, params);
   };
   const bool exclude_proven_losses = !is_proven_loss(best_index);
+  size_t proven_losses_count = 0;
   for (size_t i = 0; i < tried.size(); ++i) {
+    if (is_proven_loss(i)) ++proven_losses_count;
     if (i == best_index || (exclude_proven_losses && is_proven_loss(i))) {
       continue;
     }
     summary.second_edge_visits =
         std::max<uint64_t>(summary.second_edge_visits, tried[i].stats.visits);
+  }
+  if (params.sticky_endgames && proven_losses_count > 0 &&
+      edges.size() <= proven_losses_count + 1) {
+    summary.decided = true;
   }
   summary.tried_edges.reserve(tried.size());
   for (const auto& edge : tried) {

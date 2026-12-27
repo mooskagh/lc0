@@ -69,7 +69,8 @@ struct NodeSummary {
   uint64_t best_edge_visits = 0;
   uint64_t second_edge_visits = 0;
   Move best_move{};
-  // The node's result is proven (and StickyEndgames is enabled).
+  // Under StickyEndgames, the node's result is proven or at most one
+  // non-losing move remains.
   bool decided = false;
   // Tried outgoing edges in the node's immutable legal-edge index order
   // (`0 .. tried.size() - 1`). Untried edges implicitly have 0 visits.

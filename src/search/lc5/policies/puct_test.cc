@@ -102,7 +102,8 @@ PuctParams TestParams() {
           .cpuct_base = 100.0f,
           .cpuct_factor = 0.0f,
           .fpu_strategy = FpuStrategy::kAbsolute,
-          .fpu_value = 0.0f};
+          .fpu_value = 0.0f,
+          .sticky_endgames = false};
 }
 
 OptionsParser MakeOptionsParser(
@@ -241,7 +242,7 @@ TEST(Lc5PuctTest, OptionDefaultsMatchParams) {
   EXPECT_EQ(params.moves_left.scaled_factor, defaults.moves_left.scaled_factor);
   EXPECT_EQ(params.moves_left.quadratic_factor,
             defaults.moves_left.quadratic_factor);
-  EXPECT_FALSE(params.sticky_endgames);
+  EXPECT_TRUE(params.sticky_endgames);
 }
 
 TEST(Lc5PuctTest, OptionsReachParams) {
@@ -251,13 +252,13 @@ TEST(Lc5PuctTest, OptionsReachParams) {
   parser.SetUciOption("FpuStrategy", "absolute");
   parser.SetUciOption("MovesLeft", "true");
   parser.SetUciOption("MovesLeftSlope", "0.01");
-  parser.SetUciOption("StickyEndgames", "true");
+  parser.SetUciOption("StickyEndgames", "false");
   const auto params = PuctParams::FromOptions(parser.GetOptionsDict(), kMlh);
   EXPECT_EQ(params.cpuct, 3.0f);
   EXPECT_EQ(params.fpu_strategy, FpuStrategy::kAbsolute);
   EXPECT_TRUE(params.moves_left.enabled);
   EXPECT_EQ(params.moves_left.slope, 0.01f);
-  EXPECT_TRUE(params.sticky_endgames);
+  EXPECT_FALSE(params.sticky_endgames);
   // Without a moves-left head the option has no effect.
   EXPECT_FALSE(
       PuctParams::FromOptions(parser.GetOptionsDict(), MakeAttributes(false))
@@ -2512,6 +2513,735 @@ TEST(Lc5PuctTest, GatherBatchHandlesConcurrentRootBecomingInFlightCleanly) {
   EXPECT_EQ(stats.out_of_order_completed_count, 0u);
   EXPECT_EQ(metrics.collision_events.load(), 0u);
   EXPECT_EQ(metrics.collision_visits.load(), 0u);
+}
+
+TEST(Lc5PuctTest, StickyFpuAndMovesLeftUseClampedNodeQ) {
+  auto params = TestParams();
+  params.fpu_strategy = FpuStrategy::kReduction;
+  params.fpu_value = 0.2f;
+  params.cpuct = 0.0f;
+  params.moves_left.enabled = false;
+
+  // Node has lower bound 0 (at least a draw) but stale raw Q = -0.5.
+  // Tried edge 0 has Q = -0.3; untried edge 1 gets reduction FPU:
+  //   sticky=true:  0.0 - 0.2 * sqrt(0.5) ~= -0.141 > -0.3 -> picks edge 1.
+  //   sticky=false: -0.5 - 0.2 * sqrt(0.5) ~= -0.641 < -0.3 -> picks edge 0.
+  Node fpu_node = MakeNode(
+      {.visits = 2,
+       .q = -0.5f,
+       .bounds = {.lower = 0, .upper = 1}},
+      {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.5f)},
+      {{.visits = 1, .q = -0.3f}});
+  params.sticky_endgames = true;
+  EXPECT_EQ(PickOneEdge(fpu_node, params), 1u);
+  params.sticky_endgames = false;
+  EXPECT_EQ(PickOneEdge(fpu_node, params), 0u);
+
+  // Node has upper bound 0 (at most a draw) but stale raw Q = +0.9 (above
+  // moves-left threshold 0.8). With StickyEndgames=true, clamped node Q is 0.0,
+  // so moves-left stays inactive and equal-Q/prior edges tie to edge 0.
+  // With StickyEndgames=false, raw Q = +0.9 activates moves-left and picks
+  // shorter winning edge 1.
+  params.moves_left.enabled = true;
+  Node mlh_node = MakeNode(
+      {.visits = 3,
+       .q = 0.9f,
+       .m = 20.0f,
+       .bounds = {.lower = -1, .upper = 0}},
+      {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.5f)},
+      {{.visits = 1, .q = 0.9f, .m = 31.0f},
+       {.visits = 1, .q = 0.9f, .m = 11.0f}});
+  params.sticky_endgames = true;
+  EXPECT_EQ(PickOneEdge(mlh_node, params), 0u);
+  params.sticky_endgames = false;
+  EXPECT_EQ(PickOneEdge(mlh_node, params), 1u);
+}
+
+TEST(Lc5PuctTest, StickyMakeNodeSummaryMarksSingleNonLosingMoveDecided) {
+  auto params = TestParams();
+  params.sticky_endgames = true;
+
+  // 3 edges, 2 proven losses + 1 tried unproven -> decided, best move is #2.
+  Node tried_survivor =
+      MakeBoundedNode(3, {WithPlies(kLoss, 1), WithPlies(kLoss, 3),
+                          GameResultBounds{}});
+  const NodeSummary tried_summary =
+      TestPolicy::MakeNodeSummary(tried_survivor, params);
+  EXPECT_TRUE(tried_summary.decided);
+  EXPECT_EQ(tried_summary.best_move, tried_survivor.edges()[2].move);
+
+  // 3 edges, 2 proven losses + 1 untried -> decided, best move is untried #2.
+  Node untried_survivor =
+      MakeBoundedNode(3, {WithPlies(kLoss, 1), WithPlies(kLoss, 3)});
+  const NodeSummary untried_summary =
+      TestPolicy::MakeNodeSummary(untried_survivor, params);
+  EXPECT_TRUE(untried_summary.decided);
+  EXPECT_EQ(untried_summary.best_move, untried_survivor.edges()[2].move);
+
+  // 3 edges, 1 proven loss + 2 unproven -> NOT decided.
+  Node two_survivors =
+      MakeBoundedNode(3, {WithPlies(kLoss, 1), GameResultBounds{}});
+  EXPECT_FALSE(TestPolicy::MakeNodeSummary(two_survivors, params).decided);
+
+  // 1 unproven edge (no proven loss) -> NOT decided by StickyEndgames.
+  Node single_unproven = MakeBoundedNode(1, {GameResultBounds{}});
+  EXPECT_FALSE(TestPolicy::MakeNodeSummary(single_unproven, params).decided);
+
+  // StickyEndgames=false -> never decided.
+  params.sticky_endgames = false;
+  EXPECT_FALSE(TestPolicy::MakeNodeSummary(tried_survivor, params).decided);
+  EXPECT_FALSE(TestPolicy::MakeNodeSummary(untried_survivor, params).decided);
+}
+
+TEST(Lc5PuctTest, PuctDagProvenBackupsPropagateExactOutcomeNotStaleMean) {
+  // Verify exact proven win, draw, and loss propagation through DAG edges and
+  // grandparents even after many pre-proven visits biased the child's mean,
+  // and verify StickyEndgames=false keeps the raw mean behavior.
+  const VisitOrigin root = StartOrigin();
+  const Move m_a = M(kFileA, kFileA);
+  const Move m_b = M(kFileB, kFileB);
+  VisitOrigin child = root;
+  child.history.Append(m_a);
+  child.key = MakeNodeKey(child.history, 7);
+  const auto child_legal = child.history.Last().GetBoard().GenerateLegalMoves();
+  const Move reply0 = child_legal[0];
+  const Move reply1 = child_legal[1];
+  VisitOrigin gc0 = child;
+  gc0.history.Append(reply0);
+  gc0.key = MakeNodeKey(gc0.history, 7);
+  VisitOrigin gc1 = child;
+  gc1.history.Append(reply1);
+  gc1.key = MakeNodeKey(gc1.history, 7);
+  const Move gc_reply = gc0.history.Last().GetBoard().GenerateLegalMoves()[0];
+
+  // Case 1: Child has 20 visits at Q = +0.6 (so root edge sees -0.6), then
+  // reply0 proves a draw via stalemate while reply1 is unproven, followed by
+  // reply1 proving a loss -> child is a proven draw {0, 0}. Under
+  // StickyEndgames=true, root's edge to child must immediately receive exact
+  // draw (wl = 0.0, d = 1.0), NOT the stale pre-proven average.
+  {
+    auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/true);
+    Metrics metrics;
+    ASSERT_TRUE(engine->InsertNode(root.key, {.leaf = {.q = 0.0f, .d = 0.0f},
+                                              .moves = {m_a, m_b},
+                                              .priors = {0.9f, 0.1f}}));
+    ASSERT_TRUE(engine->InsertNode(child.key, {.leaf = {.q = 0.6f, .d = 0.0f},
+                                               .moves = {reply0, reply1},
+                                               .priors = {0.6f, 0.4f}}));
+    ASSERT_TRUE(engine->InsertNode(gc0.key, {.leaf = {.q = -0.6f, .d = 0.0f},
+                                             .moves = {gc_reply},
+                                             .priors = {1.0f}}));
+    // Accumulate 10 prior visits through root -> child -> gc0 at child Q=+0.6.
+    for (int i = 0; i < 10; ++i) {
+      const auto batch = GatherOne(*engine, root, metrics);
+      if (!batch.leaves.empty()) {
+        BackupLeaf(*engine, batch.leaves[0], {.q = 0.6f, .d = 0.0f}, metrics);
+      }
+    }
+    // Give m_b 1 visit at Q = 0.2 so root has 2 viable moves and stays unproven.
+    // Meanwhile replace gc0 with stalemate via a second engine? Better: prove
+    // draw directly on child via gc1=stalemate + gc0 losing.
+    // Instead build cleanly on a fresh child where both replies get proven.
+    engine->Clear();
+    ASSERT_TRUE(engine->InsertNode(root.key, {.leaf = {.q = 0.0f, .d = 0.0f},
+                                              .moves = {m_a, m_b},
+                                              .priors = {0.9f, 0.1f}}));
+    ASSERT_TRUE(engine->InsertNode(child.key, {.leaf = {.q = 0.6f, .d = 0.0f},
+                                               .moves = {reply0, reply1},
+                                               .priors = {0.5f, 0.5f}}));
+    // 10 direct visits on child (biasing child.stats.q to ~+0.6) via reply0.
+    for (int i = 0; i < 10; ++i) {
+      const auto batch = GatherOne(*engine, child, metrics);
+      ASSERT_EQ(batch.leaves.size(), 1u);
+      BackupLeaf(*engine, batch.leaves[0], {.q = -0.6f, .d = 0.0f}, metrics);
+    }
+    // Sync root -> child: root sees child's +0.6 (root edge Q = -0.6).
+    const auto sync = GatherOne(*engine, root, metrics);
+    ASSERT_TRUE(sync.leaves.empty());
+    // Now prove gc0 = stalemate (child edge 0 -> draw) and gc1 = checkmate for
+    // child? No, checkmate at gc1 would be a WIN for child. Give gc1 a single
+    // reply that checkmates child (so child edge 1 -> proven loss!).
+    ASSERT_TRUE(engine->InsertNode(gc0.key,
+                                   {.terminal = TerminalKind::kStalemate,
+                                    .leaf = TerminalValue(TerminalKind::kStalemate),
+                                    .moves = {},
+                                    .priors = {}}));
+    ASSERT_TRUE(engine->InsertNode(gc1.key, {.leaf = {.q = 0.0f},
+                                             .moves = {gc_reply},
+                                             .priors = {1.0f}}));
+    VisitOrigin ggc1 = gc1;
+    ggc1.history.Append(gc_reply);
+    ggc1.key = MakeNodeKey(ggc1.history, 7);
+    ASSERT_TRUE(engine->InsertNode(
+        ggc1.key, {.terminal = TerminalKind::kCheckmate,
+                   .leaf = TerminalValue(TerminalKind::kCheckmate),
+                   .moves = {},
+                   .priors = {}}));
+
+    // Prove both replies under child directly until child is proven draw.
+    for (int i = 0; i < 6 && !engine->GetNodeSummary(child.key).decided; ++i) {
+      const auto b = GatherOne(*engine, child, metrics);
+      ASSERT_TRUE(b.leaves.empty());
+    }
+    ASSERT_TRUE(engine->GetNodeSummary(child.key).decided);
+
+    // Next visit from root into proven-draw child hits TryBackupProven and must
+    // immediately replace root's stale -0.6 edge with exact draw (0.0, d=1.0).
+    // Give m_b a positive visit (+0.8 for root, leaf -0.8) so root's mean stays
+    // inside its tightened {0, 1} bounds:
+    //   own (0.0, d=0.0) + m_a (2 visits at exact 0.0, d=1.0) + m_b (1 visit at
+    //   +0.8, d=0.0) -> exact q = +0.2, d = 0.5!
+    const auto b_mb = GatherOne(*engine, root, metrics);
+    ASSERT_EQ(b_mb.leaves.size(), 1u);
+    ASSERT_EQ(b_mb.leaves[0].path.front().move, m_b);
+    BackupLeaf(*engine, b_mb.leaves[0], {.q = -0.8f, .d = 0.0f}, metrics);
+
+    // Give m_a higher prior/visit urgency so root revisits m_a? With m_b at
+    // +0.8 (1 visit, prior 0.1 -> score 0.8 + 0.1*sqrt(2)/2 = 0.87) vs m_a at
+    // -0.6 (1 visit, prior 0.9 -> score -0.6 + 0.9*sqrt(2)/2 = 0.036), root
+    // would pick m_b! Instead give m_b leaf -0.1 (+0.1 for root: score 0.1 +
+    // 0.07 = 0.17) and give root prior {0.95, 0.05} (m_a scores -0.6 +
+    // 0.95*sqrt(2)/2 = 0.07? Still < 0.17).
+    // Cleanest: sync root -> m_a directly (only m_a at root, or m_b with
+    // prior 0.01 and q = +0.1 -> no, with m_a at -0.6, root with 1 edge or
+    // visiting m_b at +0.2 AFTER refreshing m_a!).
+    engine->Clear();
+    ASSERT_TRUE(engine->InsertNode(root.key, {.leaf = {.q = 0.4f, .d = 0.0f},
+                                              .moves = {m_a, m_b},
+                                              .priors = {0.95f, 0.05f}}));
+    ASSERT_TRUE(engine->InsertNode(child.key, {.leaf = {.q = 0.6f, .d = 0.0f},
+                                               .moves = {reply0, reply1},
+                                               .priors = {0.5f, 0.5f}}));
+    for (int i = 0; i < 10; ++i) {
+      const auto batch = GatherOne(*engine, child, metrics);
+      ASSERT_EQ(batch.leaves.size(), 1u);
+      BackupLeaf(*engine, batch.leaves[0], {.q = -0.6f, .d = 0.0f}, metrics);
+    }
+    ASSERT_TRUE(GatherOne(*engine, root, metrics).leaves.empty());
+    // Give m_b 1 visit at -0.9 for root (leaf +0.9) so root picks m_a next.
+    {
+      const auto b = GatherOne(*engine, root, metrics);
+      ASSERT_EQ(b.leaves.size(), 1u);
+      ASSERT_EQ(b.leaves[0].path.front().move, m_b);
+      BackupLeaf(*engine, b.leaves[0], {.q = 0.9f, .d = 0.0f}, metrics);
+    }
+    ASSERT_TRUE(engine->InsertNode(gc0.key,
+                                   {.terminal = TerminalKind::kStalemate,
+                                    .leaf = TerminalValue(TerminalKind::kStalemate),
+                                    .moves = {},
+                                    .priors = {}}));
+    ASSERT_TRUE(engine->InsertNode(gc1.key, {.leaf = {.q = 0.0f},
+                                             .moves = {gc_reply},
+                                             .priors = {1.0f}}));
+    ASSERT_TRUE(engine->InsertNode(
+        ggc1.key, {.terminal = TerminalKind::kCheckmate,
+                   .leaf = TerminalValue(TerminalKind::kCheckmate),
+                   .moves = {},
+                   .priors = {}}));
+    for (int i = 0; i < 6 && !engine->GetNodeSummary(child.key).decided; ++i) {
+      ASSERT_TRUE(GatherOne(*engine, child, metrics).leaves.empty());
+    }
+    ASSERT_TRUE(engine->GetNodeSummary(child.key).decided);
+
+    // Next visit on root selects m_a (-0.6 + 0.95*sqrt(2)/2 = +0.07 > m_b's
+    // -0.9 + 0.05*sqrt(2)/2 = -0.86), hits TryBackupProven on child, and
+    // replaces m_a's stale -0.6 with exact draw (0.0, d=1.0).
+    // Root has: own (0.4, d=0.0), m_a (2 visits at 0.0, d=1.0), m_b (1 visit
+    // at -0.9, d=0.0) -> raw q = -0.125 (clamped to 0.0 by {0, 1} bounds),
+    // exact d = (0 + 2 + 0)/4 = 0.500 (500 permille)!
+    // Also verify root's edge m_a reports exact wl = 0.0 and d = 1.0, and after
+    // shifting m_b to +0.8 (+0.8 for root), root raw q = (0.4 + 0 + 2*0.8)/5 =
+    // +0.40 (unclamped!).
+    const auto b_ma = GatherOne(*engine, root, metrics);
+    ASSERT_TRUE(b_ma.leaves.empty());
+    ThinkingInfo info;
+    engine->FillThinkingInfo(root, info);
+    ASSERT_TRUE(info.score.has_value());
+    EXPECT_EQ(*info.score, 0);
+    ASSERT_TRUE(info.wdl.has_value());
+    EXPECT_NEAR(info.wdl->d, 500, 5);
+    const NodeSummary summary = engine->GetNodeSummary(root.key);
+    ASSERT_EQ(summary.tried_edges.size(), 2u);
+    EXPECT_FLOAT_EQ(summary.tried_edges[0].wl, 0.0f);
+    EXPECT_FLOAT_EQ(summary.tried_edges[0].d, 1.0f);
+  }
+
+  // Case 2: Proven win at child propagates exact -1.0 (proven loss) to root
+  // and exact +1.0 (proven win) when child is proven lost, even after 20
+  // biased visits.
+  for (const bool sticky : {true, false}) {
+    SCOPED_TRACE(sticky);
+    auto engine = MakeConfiguredEngine("puct-dag", sticky);
+    Metrics metrics;
+    ASSERT_TRUE(engine->InsertNode(root.key, {.leaf = {.q = 0.0f},
+                                              .moves = {m_a, m_b},
+                                              .priors = {0.9f, 0.1f}}));
+    ASSERT_TRUE(engine->InsertNode(child.key, {.leaf = {.q = 0.8f},
+                                               .moves = {reply0},
+                                               .priors = {1.0f}}));
+    // 20 prior visits on child at Q = +0.8 (root sees -0.8).
+    for (int i = 0; i < 20; ++i) {
+      const auto b = GatherOne(*engine, child, metrics);
+      ASSERT_EQ(b.leaves.size(), 1u);
+      BackupLeaf(*engine, b.leaves[0], {.q = -0.8f}, metrics);
+    }
+    const auto sync = GatherOne(*engine, root, metrics);
+    ASSERT_TRUE(sync.leaves.empty());
+
+    // Now prove child LOST (reply0 -> gc0 where gc_reply checkmates child).
+    ASSERT_TRUE(engine->InsertNode(gc0.key, {.leaf = {.q = 0.0f},
+                                             .moves = {gc_reply},
+                                             .priors = {1.0f}}));
+    VisitOrigin ggc0 = gc0;
+    ggc0.history.Append(gc_reply);
+    ggc0.key = MakeNodeKey(ggc0.history, 7);
+    ASSERT_TRUE(engine->InsertNode(
+        ggc0.key, {.terminal = TerminalKind::kCheckmate,
+                   .leaf = TerminalValue(TerminalKind::kCheckmate),
+                   .moves = {},
+                   .priors = {}}));
+    // Prove child via direct visits.
+    for (int i = 0; i < 3; ++i) {
+      const auto b = GatherOne(*engine, child, metrics);
+      ASSERT_TRUE(b.leaves.empty());
+    }
+    // Visit root -> m_b once so m_b isn't picked ahead of m_a when sticky=false.
+    const auto b_mb = GatherOne(*engine, root, metrics);
+    ASSERT_EQ(b_mb.leaves.size(), 1u);
+    BackupLeaf(*engine, b_mb.leaves[0], {.q = 0.9f}, metrics);
+
+    // Next visit on root selects m_a and refreshes from proven-lost child.
+    const auto b_ma = GatherOne(*engine, root, metrics);
+    ASSERT_TRUE(b_ma.leaves.empty());
+
+    ThinkingInfo info;
+    engine->FillThinkingInfo(root, info);
+    if (sticky) {
+      EXPECT_TRUE(engine->GetNodeSummary(root.key).decided);
+      EXPECT_EQ(info.mate, 2);
+      ASSERT_TRUE(info.wdl.has_value());
+      EXPECT_EQ(info.wdl->w, 1000);
+    } else {
+      // With StickyEndgames=false, bounds are not used to override Q/mate.
+      EXPECT_FALSE(engine->GetNodeSummary(root.key).decided);
+      EXPECT_FALSE(info.mate.has_value());
+      ASSERT_TRUE(info.score.has_value());
+      EXPECT_LT(*info.score, 0);
+    }
+  }
+}
+
+TEST(Lc5PuctTest, PuctDagRefutedEdgeRemovedFromParentMeanAndGrandparent) {
+  // Grandparent -> parent -> {e0, e1, e2}:
+  // e0 accumulates 10 visits at Q = -0.8 while e1 has 3 visits at Q = +0.4
+  // (parent own eval = +0.4). When e0 is proven lost, parent's mean must
+  // immediately recover to +0.4 (NOT dragged to -0.9!) and grandparent's
+  // edge to parent must immediately see -0.4!
+  const VisitOrigin gp = StartOrigin();
+  const Move gp_m0 = M(kFileA, kFileA);
+  const Move gp_m1 = M(kFileB, kFileB);
+  VisitOrigin parent = gp;
+  parent.history.Append(gp_m0);
+  parent.key = MakeNodeKey(parent.history, 0);
+  const auto p_legal = parent.history.Last().GetBoard().GenerateLegalMoves();
+  const Move e0 = p_legal[0];
+  const Move e1 = p_legal[1];
+  const Move e2 = p_legal[2];
+
+  VisitOrigin c0 = parent;
+  c0.history.Append(e0);
+  c0.key = MakeNodeKey(c0.history, 0);
+  const Move c0_reply = c0.history.Last().GetBoard().GenerateLegalMoves()[0];
+  VisitOrigin c0_mate = c0;
+  c0_mate.history.Append(c0_reply);
+  c0_mate.key = MakeNodeKey(c0_mate.history, 0);
+
+  VisitOrigin c1 = parent;
+  c1.history.Append(e1);
+  c1.key = MakeNodeKey(c1.history, 0);
+  const Move c1_reply = c1.history.Last().GetBoard().GenerateLegalMoves()[0];
+
+  VisitOrigin c2 = parent;
+  c2.history.Append(e2);
+  c2.key = MakeNodeKey(c2.history, 0);
+  const Move c2_reply = c2.history.Last().GetBoard().GenerateLegalMoves()[0];
+  VisitOrigin c2_mate = c2;
+  c2_mate.history.Append(c2_reply);
+  c2_mate.key = MakeNodeKey(c2_mate.history, 0);
+
+  auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/true,
+                                     /*history_key_length=*/0);
+  Metrics metrics;
+
+  ASSERT_TRUE(engine->InsertNode(gp.key, {.leaf = {.q = -0.4f, .d = 0.2f},
+                                          .moves = {gp_m0, gp_m1},
+                                          .priors = {0.9f, 0.1f}}));
+  ASSERT_TRUE(engine->InsertNode(parent.key, {.leaf = {.q = 0.4f, .d = 0.2f},
+                                              .moves = {e0, e1, e2},
+                                              .priors = {0.8f, 0.15f, 0.05f}}));
+  ASSERT_TRUE(engine->InsertNode(c0.key, {.leaf = {.q = 0.8f, .d = 0.0f},
+                                          .moves = {c0_reply},
+                                          .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(c1.key, {.leaf = {.q = -0.4f, .d = 0.2f},
+                                          .moves = {c1_reply},
+                                          .priors = {1.0f}}));
+
+  // Give e0 10 visits at parent Q = -0.8 (via c0 directly + 1 through parent).
+  for (int i = 0; i < 9; ++i) {
+    const auto b = GatherOne(*engine, c0, metrics);
+    ASSERT_EQ(b.leaves.size(), 1u);
+    BackupLeaf(*engine, b.leaves[0], {.q = -0.8f, .d = 0.0f}, metrics);
+  }
+  // Visit e0 through parent (syncs -0.8), then 9 more visits through parent on
+  // e0 by lowering e1/e2? Better: drive visits directly through parent so e0
+  // gets 10 edge visits on parent and e1 gets 3 edge visits on parent.
+  const auto sync_e0 = GatherOne(*engine, parent, metrics);
+  ASSERT_TRUE(sync_e0.leaves.empty());
+  const auto sync_e1 = GatherOne(*engine, parent, metrics);
+  ASSERT_TRUE(sync_e1.leaves.empty());
+  for (int i = 0; i < 2; ++i) {
+    const auto b = GatherOne(*engine, parent, metrics);
+    ASSERT_EQ(b.leaves.size(), 1u);
+    ASSERT_EQ(b.leaves[0].path.front().move, e1);
+    BackupLeaf(*engine, b.leaves[0], {.q = 0.4f, .d = 0.2f}, metrics);
+  }
+  // Sync gp -> parent so gp caches parent's pre-refutation mean.
+  const auto sync_gp = GatherOne(*engine, gp, metrics);
+  ASSERT_TRUE(sync_gp.leaves.empty());
+  ThinkingInfo parent_before;
+  engine->FillThinkingInfo(parent, parent_before);
+  ASSERT_TRUE(parent_before.score.has_value());
+  // Before refutation: parent has own (0.4), e0 (1 visit at -0.8), e1 (3 visits
+  // at 0.4) -> mean (0.4 - 0.8 + 1.2)/5 = 0.16 < 0.35.
+  EXPECT_LT(*parent_before.score, CentipawnsFromQ(0.25f));
+
+  // Now prove c0 is a checkmate WIN for opponent (e0 becomes proven LOSS!).
+  ASSERT_TRUE(engine->InsertNode(
+      c0_mate.key, {.terminal = TerminalKind::kCheckmate,
+                    .leaf = TerminalValue(TerminalKind::kCheckmate),
+                    .moves = {},
+                    .priors = {}}));
+  const auto prove_c0 = GatherOne(*engine, c0, metrics);
+  ASSERT_TRUE(prove_c0.leaves.empty());
+  ASSERT_TRUE(engine->GetNodeSummary(c0.key).decided);
+
+  // Force a visit through parent -> e0? Wait: PickEdgesForBatch on parent
+  // currently sees e0 as unproven (bounds haven't propagated to parent yet) and
+  // c0 has diverged/proven. Trigger propagation via a visit on gp -> parent ->
+  // e0 by checking if e0 is picked, or prove via a fresh engine where e0 has
+  // high Q (+0.8) so it IS the top pick!
+  // Let's also verify directly: when e0 had high prior & Q (+0.8, 10 visits)
+  // and suddenly gets refuted by mate, parent immediately drops e0's +0.8
+  // visits and recovers cleanly to e1's +0.2 (not -0.9 and not +0.7)!
+  engine->Clear();
+  ASSERT_TRUE(engine->InsertNode(gp.key, {.leaf = {.q = -0.2f, .d = 0.2f},
+                                          .moves = {gp_m0, gp_m1},
+                                          .priors = {0.9f, 0.1f}}));
+  ASSERT_TRUE(engine->InsertNode(parent.key, {.leaf = {.q = 0.2f, .d = 0.2f},
+                                              .moves = {e0, e1, e2},
+                                              .priors = {0.8f, 0.15f, 0.05f}}));
+  ASSERT_TRUE(engine->InsertNode(c0.key, {.leaf = {.q = -0.8f, .d = 0.0f},
+                                          .moves = {c0_reply},
+                                          .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(c1.key, {.leaf = {.q = -0.2f, .d = 0.2f},
+                                          .moves = {c1_reply},
+                                          .priors = {1.0f}}));
+  // 10 visits through gp -> parent -> e0 at Q = +0.8 for parent (grandchild
+  // +0.8 -> c0 -0.8 -> parent +0.8 -> gp -0.8).
+  for (int i = 0; i < 10; ++i) {
+    const auto b = GatherOne(*engine, parent, metrics);
+    if (!b.leaves.empty()) {
+      ASSERT_EQ(b.leaves[0].path.front().move, e0);
+      BackupLeaf(*engine, b.leaves[0], {.q = 0.8f, .d = 0.0f}, metrics);
+    }
+  }
+  const auto gp_sync1 = GatherOne(*engine, gp, metrics);
+  ASSERT_TRUE(gp_sync1.leaves.empty());
+  ThinkingInfo p_high;
+  engine->FillThinkingInfo(parent, p_high);
+  EXPECT_GT(*p_high.score, CentipawnsFromQ(0.7f));
+
+  // Give gp_m1 1 visit at -0.95 for gp (leaf +0.95) so gp selects gp_m0 next.
+  {
+    const auto b = GatherOne(*engine, gp, metrics);
+    ASSERT_EQ(b.leaves.size(), 1u);
+    ASSERT_EQ(b.leaves[0].path.front().move, gp_m1);
+    BackupLeaf(*engine, b.leaves[0], {.q = 0.95f, .d = 0.0f}, metrics);
+  }
+
+  // Now prove c0_mate (e0 becomes proven LOSS while parent has 10 visits at +0.8
+  // on e0!). One visit from gp -> parent -> e0 -> c0 -> c0_mate refutes e0!
+  ASSERT_TRUE(engine->InsertNode(
+      c0_mate.key, {.terminal = TerminalKind::kCheckmate,
+                    .leaf = TerminalValue(TerminalKind::kCheckmate),
+                    .moves = {},
+                    .priors = {}}));
+  const auto refute_e0 = GatherOne(*engine, gp, metrics);
+  ASSERT_TRUE(refute_e0.leaves.empty());
+
+  // Parent's mean must immediately recover to its own eval (+0.2, d=0.2), NOT
+  // collapse to -0.9 and NOT stay polluted at +0.7!
+  ThinkingInfo p_after_e0;
+  engine->FillThinkingInfo(parent, p_after_e0);
+  ASSERT_TRUE(p_after_e0.score.has_value());
+  EXPECT_NEAR(*p_after_e0.score, CentipawnsFromQ(0.2f), 2);
+  ASSERT_TRUE(p_after_e0.wdl.has_value());
+  EXPECT_NEAR(p_after_e0.wdl->d, 200, 5);
+  // Grandparent's edge gp_m0 must immediately receive -0.2 (parent's recovered
+  // viable value), NOT +0.9!
+  const NodeSummary gp_after_e0 = engine->GetNodeSummary(gp.key);
+  ASSERT_EQ(gp_after_e0.tried_edges.size(), 2u);
+  EXPECT_NEAR(gp_after_e0.tried_edges[0].wl, -0.2f, 1e-3f);
+
+  // Now visit e1 (1 TT sync at c1's initial +0.2, then 2 leaf visits at +0.5 ->
+  // c1 mean = (-0.2 - 0.5 - 0.5)/3 = -0.4, so e1 has 3 visits at +0.4). e0's 11
+  // dead visits must NOT act as phantom weight diluting e1!
+  // Exact viable mean: (own 0.2 + 3 * 0.4) / 4 = +0.35 (vs +0.24 if e0's 11
+  // dead visits remained in the denominator!).
+  for (int i = 0; i < 3; ++i) {
+    const auto b = GatherOne(*engine, parent, metrics);
+    if (!b.leaves.empty()) {
+      ASSERT_EQ(b.leaves[0].path.front().move, e1);
+      BackupLeaf(*engine, b.leaves[0], {.q = 0.5f, .d = 0.2f}, metrics);
+    }
+  }
+  ThinkingInfo p_after_e1;
+  engine->FillThinkingInfo(parent, p_after_e1);
+  ASSERT_TRUE(p_after_e1.score.has_value());
+  EXPECT_NEAR(*p_after_e1.score, CentipawnsFromQ(0.35f), 2);
+
+  // Now also refute e2 sequentially (0 prior visits -> immediate mate loss):
+  // parent's mean must stay +0.35 AND parent has only 1 non-losing move left!
+  ASSERT_TRUE(engine->InsertNode(c2.key, {.leaf = {.q = -0.9f},
+                                          .moves = {c2_reply},
+                                          .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(
+      c2_mate.key, {.terminal = TerminalKind::kCheckmate,
+                    .leaf = TerminalValue(TerminalKind::kCheckmate),
+                    .moves = {},
+                    .priors = {}}));
+  // Prove c2 directly, then verify parent stays clean at +0.35.
+  const auto prove_c2 = GatherOne(*engine, c2, metrics);
+  ASSERT_TRUE(prove_c2.leaves.empty());
+  ASSERT_TRUE(engine->GetNodeSummary(c2.key).decided);
+  ThinkingInfo p_still_clean;
+  engine->FillThinkingInfo(parent, p_still_clean);
+  EXPECT_NEAR(*p_still_clean.score, CentipawnsFromQ(0.35f), 2);
+}
+
+TEST(Lc5PuctTest, PuctDagHugeRefutedEdgeAvoidsFloatCancellation) {
+  // Stress-test float32 cancellation guard: edge e0 accumulates >1100 visits
+  // at +0.8 while edge e1 has 2 visits at -0.3. When e0 becomes a proven loss,
+  // parent Q must cleanly reflect surviving edge e1 (~ -0.3) with zero
+  // cancellation blowup.
+  const VisitOrigin root = StartOrigin();
+  const Move e0 = M(kFileA, kFileA);
+  const Move e1 = M(kFileB, kFileB);
+  const Move e2 = M(kFileC, kFileC);
+  VisitOrigin c0 = root;
+  c0.history.Append(e0);
+  c0.key = MakeNodeKey(c0.history, 0);
+  const Move c0_reply = c0.history.Last().GetBoard().GenerateLegalMoves()[0];
+  VisitOrigin c0_mate = c0;
+  c0_mate.history.Append(c0_reply);
+  c0_mate.key = MakeNodeKey(c0_mate.history, 0);
+
+  VisitOrigin c1 = root;
+  c1.history.Append(e1);
+  c1.key = MakeNodeKey(c1.history, 0);
+  const Move c1_reply = c1.history.Last().GetBoard().GenerateLegalMoves()[0];
+
+  auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/true,
+                                     /*history_key_length=*/0);
+  Metrics metrics;
+  ASSERT_TRUE(engine->InsertNode(root.key, {.leaf = {.q = -0.3f, .d = 0.2f},
+                                            .moves = {e0, e1, e2},
+                                            .priors = {0.9f, 0.08f, 0.02f}}));
+  ASSERT_TRUE(engine->InsertNode(c0.key, {.leaf = {.q = -0.8f, .d = 0.0f},
+                                          .moves = {c0_reply},
+                                          .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(c1.key, {.leaf = {.q = 0.3f, .d = 0.2f},
+                                          .moves = {c1_reply},
+                                          .priors = {1.0f}}));
+
+  // Give e0 3200 visits (> 1024 * 3) while e1 gets 2 visits.
+  // First seed e1 with 2 visits by keeping c0 unvisited initially? No, just
+  // gather from root with c0 at +0.8 — e0 wins every pick after e1? To give e1
+  // 2 visits first, start with c0 at -0.9 (parent sees -0.9) for 1 visit, then
+  // e1 gets 2 visits at -0.3, then shift c0 to -0.8 (parent sees +0.8) via
+  // direct visits on c0!
+  engine->Clear();
+  ASSERT_TRUE(engine->InsertNode(root.key, {.leaf = {.q = 0.3f, .d = 0.2f},
+                                            .moves = {e0, e1, e2},
+                                            .priors = {0.5f, 0.45f, 0.05f}}));
+  ASSERT_TRUE(engine->InsertNode(c0.key, {.leaf = {.q = 0.9f, .d = 0.0f},
+                                          .moves = {c0_reply},
+                                          .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(c1.key, {.leaf = {.q = -0.3f, .d = 0.2f},
+                                          .moves = {c1_reply},
+                                          .priors = {1.0f}}));
+  // 1st visit syncs e0 at -0.9; 2nd syncs e1 at +0.3; 3rd goes to e1 (+0.3 +
+  // 0.45*sqrt(2)/2 > untried e2's 0.0 + 0.05*sqrt(2)).
+  ASSERT_TRUE(GatherOne(*engine, root, metrics).leaves.empty());
+  ASSERT_TRUE(GatherOne(*engine, root, metrics).leaves.empty());
+  {
+    const auto b = GatherOne(*engine, root, metrics);
+    ASSERT_EQ(b.leaves.size(), 1u);
+    ASSERT_EQ(b.leaves[0].path.front().move, e1);
+    BackupLeaf(*engine, b.leaves[0], {.q = 0.3f, .d = 0.2f}, metrics);
+  }
+  // Now shift c0 to -0.8 (parent sees +0.8) via direct visits and send 3200
+  // visits through root -> e0.
+  for (int i = 0; i < 40; ++i) {
+    const auto b = GatherOne(*engine, c0, metrics);
+    ASSERT_EQ(b.leaves.size(), 1u);
+    BackupLeaf(*engine, b.leaves[0], {.q = 0.8f, .d = 0.0f}, metrics);
+  }
+  int e0_visits = 0;
+  for (int i = 0; i < 3200; ++i) {
+    const auto b = GatherOne(*engine, root, metrics);
+    if (!b.leaves.empty()) {
+      const Move m = b.leaves[0].path.front().move;
+      if (m == e0) ++e0_visits;
+      BackupLeaf(*engine, b.leaves[0],
+                 m == e0 ? VisitValue{.q = 0.8f, .d = 0.0f}
+                         : VisitValue{.q = 0.3f, .d = 0.2f},
+                 metrics);
+    }
+  }
+  ASSERT_GT(e0_visits, 3100);
+
+  // Refute e0 with checkmate.
+  ASSERT_TRUE(engine->InsertNode(
+      c0_mate.key, {.terminal = TerminalKind::kCheckmate,
+                    .leaf = TerminalValue(TerminalKind::kCheckmate),
+                    .moves = {},
+                    .priors = {}}));
+  const auto refute = GatherOne(*engine, root, metrics);
+  ASSERT_TRUE(refute.leaves.empty());
+
+  ThinkingInfo info;
+  engine->FillThinkingInfo(root, info);
+  ASSERT_TRUE(info.score.has_value());
+  EXPECT_NEAR(*info.score, CentipawnsFromQ(0.3f), 5);
+  ASSERT_TRUE(info.wdl.has_value());
+  EXPECT_NEAR(info.wdl->d, 200, 10);
+}
+
+TEST(Lc5PuctTest, PuctDagInFlightBackupOnRefutedEdgeAndPartialBoundClamping) {
+  // 1. In-flight backup landing on an edge that became a proven loss while
+  //    another visit was in flight must NOT corrupt the parent's viable mean.
+  {
+    const VisitOrigin root = StartOrigin();
+    const Move e0 = M(kFileA, kFileA);
+    const Move e1 = M(kFileB, kFileB);
+    const Move e2 = M(kFileC, kFileC);
+    VisitOrigin c0 = root;
+    c0.history.Append(e0);
+    c0.key = MakeNodeKey(c0.history, 0);
+    const auto c0_legal = c0.history.Last().GetBoard().GenerateLegalMoves();
+    const Move c0_r0 = c0_legal[0];
+    const Move c0_r1 = c0_legal[1];
+    VisitOrigin c0_mate = c0;
+    c0_mate.history.Append(c0_r1);
+    c0_mate.key = MakeNodeKey(c0_mate.history, 0);
+
+    auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/true,
+                                       /*history_key_length=*/0);
+    Metrics metrics;
+    ASSERT_TRUE(engine->InsertNode(root.key, {.leaf = {.q = 0.4f, .d = 0.2f},
+                                              .moves = {e0, e1, e2},
+                                              .priors = {0.8f, 0.1f, 0.1f}}));
+    ASSERT_TRUE(engine->InsertNode(c0.key, {.leaf = {.q = -0.6f, .d = 0.0f},
+                                            .moves = {c0_r0, c0_r1},
+                                            .priors = {0.55f, 0.45f}}));
+    // Sync e0 once, then gather TWO concurrent leaves under e0: first goes to
+    // c0_r0 (stays in flight!), second goes to c0_r1 (proves c0 checkmate win
+    // -> e0 becomes proven loss!).
+    ASSERT_TRUE(GatherOne(*engine, root, metrics).leaves.empty());
+    const auto in_flight_r0 = GatherOne(*engine, root, metrics);
+    ASSERT_EQ(in_flight_r0.leaves.size(), 1u);
+    ASSERT_EQ(in_flight_r0.leaves[0].path.front().move, e0);
+
+    ASSERT_TRUE(engine->InsertNode(
+        c0_mate.key, {.terminal = TerminalKind::kCheckmate,
+                      .leaf = TerminalValue(TerminalKind::kCheckmate),
+                      .moves = {},
+                      .priors = {}}));
+    const auto prove_r1 = GatherOne(*engine, root, metrics);
+    ASSERT_TRUE(prove_r1.leaves.empty());
+
+    // After refuting e0, root's mean recovered to its own eval (+0.4, d=0.2).
+    ThinkingInfo before_late;
+    engine->FillThinkingInfo(root, before_late);
+    EXPECT_NEAR(*before_late.score, CentipawnsFromQ(0.4f), 2);
+
+    // Now the stale in-flight leaf on c0_r0 lands on the already-refuted edge
+    // e0! Root's mean MUST remain +0.4 (uncorrupted by the proven-lost edge).
+    BackupLeaf(*engine, in_flight_r0.leaves[0], {.q = -0.9f, .d = 0.0f},
+               metrics);
+    ThinkingInfo after_late;
+    engine->FillThinkingInfo(root, after_late);
+    EXPECT_NEAR(*after_late.score, CentipawnsFromQ(0.4f), 2);
+    ASSERT_TRUE(after_late.wdl.has_value());
+    EXPECT_NEAR(after_late.wdl->d, 200, 5);
+  }
+
+  // 2. Transposed child with partial bounds {0, 1} (at least a draw) and
+  //    negative raw Q (-0.6) sends clamped Q = 0.0 (not -0.6 -> +0.6) to its
+  //    parent via GetDivergentChildBackup!
+  {
+    const VisitOrigin root = StartOrigin();
+    const Move m_a = M(kFileA, kFileA);
+    const Move m_b = M(kFileB, kFileB);
+    VisitOrigin child = root;
+    child.history.Append(m_a);
+    child.key = MakeNodeKey(child.history, 0);
+    const auto c_legal = child.history.Last().GetBoard().GenerateLegalMoves();
+    const Move r0 = c_legal[0];
+    const Move r1 = c_legal[1];
+    VisitOrigin stalemate_leaf = child;
+    stalemate_leaf.history.Append(r1);
+    stalemate_leaf.key = MakeNodeKey(stalemate_leaf.history, 0);
+
+    auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/true,
+                                       /*history_key_length=*/0);
+    Metrics metrics;
+    ASSERT_TRUE(engine->InsertNode(root.key, {.leaf = {.q = 0.0f, .d = 0.0f},
+                                              .moves = {m_a, m_b},
+                                              .priors = {0.9f, 0.1f}}));
+    ASSERT_TRUE(engine->InsertNode(child.key, {.leaf = {.q = -0.6f, .d = 0.0f},
+                                               .moves = {r0, r1},
+                                               .priors = {0.55f, 0.45f}}));
+    // Give child 1 visit on r0 at child Q = -0.6 (leaf +0.6), then prove r1 is
+    // stalemate -> child bounds become {0, 1} while raw Q = (-0.6*2 + 0)/3 =
+    // -0.4!
+    {
+      const auto b = GatherOne(*engine, child, metrics);
+      ASSERT_EQ(b.leaves.size(), 1u);
+      ASSERT_EQ(b.leaves[0].path.front().move, r0);
+      BackupLeaf(*engine, b.leaves[0], {.q = 0.6f, .d = 0.0f}, metrics);
+    }
+    ASSERT_TRUE(engine->InsertNode(
+        stalemate_leaf.key, {.terminal = TerminalKind::kStalemate,
+                             .leaf = TerminalValue(TerminalKind::kStalemate),
+                             .moves = {},
+                             .priors = {}}));
+    // Next visit on child picks untried r1 (FPU 0.0 > -0.6 + U), proving r1
+    // draw -> child bounds tighten to {0, 1} while raw Q is still -0.4!
+    const auto prove_draw_edge = GatherOne(*engine, child, metrics);
+    ASSERT_TRUE(prove_draw_edge.leaves.empty());
+
+    // Now root visits m_a (untried edge TT-sync -> GetDivergentChildBackup):
+    // child must send clamped Q = 0.0 (parent frame 0.0), NOT raw -0.514
+    // (parent frame +0.514)!
+    const auto sync = GatherOne(*engine, root, metrics);
+    ASSERT_TRUE(sync.leaves.empty());
+    ThinkingInfo info;
+    engine->FillThinkingInfo(root, info);
+    ASSERT_TRUE(info.score.has_value());
+    EXPECT_EQ(*info.score, 0);
+  }
 }
 
 }  // namespace
