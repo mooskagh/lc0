@@ -1433,6 +1433,39 @@ TEST(Lc5GraphTest, EvictUnreachableNodesWildcardAndSparseShardCompaction) {
   graph.Clear();
 }
 
+TEST(Lc5GraphTest, EvictUnreachableNodesCompactsAlreadyEmptyBloatedShards) {
+  Graph graph;
+  const NodeEval draw_eval{.terminal = TerminalKind::kRule50,
+                           .leaf = TerminalValue(TerminalKind::kRule50),
+                           .moves = {},
+                           .priors = {}};
+  const NodeEval live_eval{.moves = {M(kFileA, kFileA)}, .priors = {1.0f}};
+  const uint64_t fp_e4 =
+      FpOf("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1");
+
+  // Grow shards past 64 buckets, then empty them without compaction (modeling
+  // an interrupted sweep that erased the last node of a shard before pausing).
+  constexpr uint64_t kNodesCount = 70000;
+  for (uint64_t i = 0; i < kNodesCount; ++i) {
+    ASSERT_TRUE(graph.InsertNode(NodeKey{i + 1}, draw_eval, fp_e4));
+  }
+  for (uint64_t i = 0; i < kNodesCount; ++i) {
+    ASSERT_TRUE(graph.EraseDrawByRuleNode(NodeKey{i + 1}));
+  }
+  ASSERT_EQ(graph.Size(), 0u);
+
+  // Subsequent sweep must hit and compact the empty bloated shards cleanly.
+  const std::atomic<bool> is_stopping{false};
+  EXPECT_EQ(graph.EvictUnreachableNodes(NodeKey{1}, fp_e4, is_stopping), 0u);
+  EXPECT_EQ(graph.Size(), 0u);
+
+  // Compacted shards remain usable for subsequent insertions.
+  ASSERT_TRUE(graph.InsertNode(NodeKey{1}, live_eval, fp_e4));
+  EXPECT_EQ(graph.Size(), 1u);
+  EXPECT_TRUE(HasNode(graph, NodeKey{1}));
+  graph.Clear();
+}
+
 TEST(Lc5GraphTest, EvictUnreachableNodesMidSweepStopAndResume) {
   Graph graph;
   const NodeEval eval{.moves = {M(kFileA, kFileA)}, .priors = {1.0f}};

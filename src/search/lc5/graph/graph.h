@@ -378,7 +378,12 @@ size_t GameGraph<P>::EvictUnreachableNodes(
   for (auto& shard : shards_) {
     if (is_stopping.load(std::memory_order_acquire)) break;
     absl::MutexLock lock(shard.mutex);
-    if (shard.nodes.empty()) continue;
+    if (shard.nodes.empty()) {
+      if (shard.nodes.bucket_count() > 64) {
+        shard.nodes.rehash(0);
+      }
+      continue;
+    }
 
     size_t shard_erased_count = 0;
     size_t scanned_count = 0;
