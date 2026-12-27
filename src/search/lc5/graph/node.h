@@ -101,7 +101,7 @@ struct Node {
     assert(eval.moves.size() <= kMaxEdges);
     if (!eval.moves.empty()) {
       edges_count_ = static_cast<uint8_t>(eval.moves.size());
-      edges_data_ = std::make_unique_for_overwrite<LegalEdge[]>(edges_count_);
+      edges_data_ = std::make_unique<LegalEdge[]>(edges_count_);
       std::span<LegalEdge> edges(edges_data_.get(), edges_count_);
       for (size_t i = 0; i < edges.size(); ++i) {
         edges[i] = {.move = eval.moves[i], .prior = eval.priors[i]};
