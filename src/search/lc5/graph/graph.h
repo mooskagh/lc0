@@ -218,7 +218,6 @@ class GameGraph {
   bool EraseDrawByRuleNode(NodeKey key);
 
  private:
-  using Tried = TriedEdge<P>;
   using Map = absl::flat_hash_map<NodeKey, Node>;
 
   struct Shard {

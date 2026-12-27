@@ -33,6 +33,7 @@
 
 #include "chess/callbacks.h"
 #include "chess/uciloop.h"
+#include "search/lc5/policies/registry.h"
 #include "search/lc5/settings.h"
 #include "search/register.h"
 #include "utils/exception.h"

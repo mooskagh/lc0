@@ -34,7 +34,6 @@
 
 #include "chess/gamestate.h"
 #include "search/lc5/eviction_worker.h"
-#include "search/lc5/policies/registry.h"
 #include "search/lc5/search_algorithm.h"
 #include "search/lc5/session/search_session.h"
 #include "search/lc5/time_manager.h"

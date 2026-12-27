@@ -28,13 +28,9 @@
 #include "search/lc5/graph/graph.h"
 
 #include <absl/algorithm/container.h>
-#include <absl/container/flat_hash_set.h>
 #include <gtest/gtest.h>
 
-#include <algorithm>
-#include <array>
 #include <atomic>
-#include <bit>
 #include <cstddef>
 #include <limits>
 #include <string_view>
