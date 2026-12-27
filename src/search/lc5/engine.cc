@@ -62,7 +62,8 @@ void Lc5Engine::SetBackend(Backend* backend) {
 
 void Lc5Engine::SetPosition(const GameState& state) {
   StopSessionAndEviction();
-  // The graph and saved time survive position changes within the same game.
+  // The graph and time manager state survive position changes within the same
+  // game.
   if (game_start_ != state.startpos) NewGame();
   game_start_ = state.startpos;
   root_history_.emplace();
@@ -109,7 +110,7 @@ void Lc5Engine::StartSearch(const GoParams& params) {
   clock_start_.reset();
   auto time_budget = time_manager_.StartMove(
       settings.time_management(), params, root.history.Last().IsBlackToMove(),
-      root.history.Last().GetGamePly(), algorithm_->GetGraphSize() == 0, start);
+      root.history.Last().GetGamePly(), start);
   const NodeKey root_key = root.key;
   session_ = std::make_unique<SearchSession>(
       algorithm_.get(), backend_, uci_responder_, resolved,

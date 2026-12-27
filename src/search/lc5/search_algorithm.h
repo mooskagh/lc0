@@ -27,6 +27,7 @@
 
 #pragma once
 
+#include <absl/container/inlined_vector.h>
 #include <absl/types/span.h>
 
 #include <atomic>
@@ -41,6 +42,7 @@
 #include "search/lc5/graph/key.h"
 #include "search/lc5/graph/node_eval.h"
 #include "search/lc5/metrics.h"
+#include "search/lc5/time_manager.h"
 #include "utils/optionsdict.h"
 
 namespace lczero::lc5 {
@@ -68,6 +70,9 @@ struct NodeSummary {
   Move best_move{};
   // The node's result is proven (and StickyEndgames is enabled).
   bool decided = false;
+  // Tried outgoing edges in the node's immutable legal-edge index order
+  // (`0 .. tried.size() - 1`). Untried edges implicitly have 0 visits.
+  absl::InlinedVector<RootEdgeSummary, 64> tried_edges{};
 };
 
 // Resolved per-batch budgets controlling a single SearchAlgorithm::GatherBatch

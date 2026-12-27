@@ -1814,14 +1814,26 @@ TEST(Lc5PuctTest, GetNodeSummaryIgnoresProvenLostEdgeUnderStickyEndgames) {
   EXPECT_EQ(sticky_summary.best_move, m1);
   EXPECT_EQ(sticky_summary.best_edge_visits, 2u);
   EXPECT_EQ(sticky_summary.second_edge_visits, 1u);
+  ASSERT_EQ(sticky_summary.tried_edges.size(), 3u);
+  EXPECT_EQ(sticky_summary.tried_edges[0].visits, 5u);
+  EXPECT_FLOAT_EQ(sticky_summary.tried_edges[0].wl, -1.0f);
+  EXPECT_FLOAT_EQ(sticky_summary.tried_edges[0].d, 0.0f);
+  EXPECT_EQ(sticky_summary.tried_edges[1].visits, 2u);
+  EXPECT_FLOAT_EQ(sticky_summary.tried_edges[1].wl, 0.0f);
+  EXPECT_FLOAT_EQ(sticky_summary.tried_edges[1].d, 0.4f);
+  EXPECT_EQ(sticky_summary.tried_edges[2].visits, 1u);
 
-  // With StickyEndgames disabled, m0's 5 visits dominate raw top-2 counts.
+  // With StickyEndgames disabled, m0's 5 visits dominate raw top-2 counts and
+  // tried_edges reports running averages rather than proven bounds.
   parser.SetUciOption("StickyEndgames", "false");
   engine->Configure(parser.GetOptionsDict(), kMlh);
   const NodeSummary non_sticky_summary = engine->GetNodeSummary(root.key);
   EXPECT_EQ(non_sticky_summary.best_move, m0);
   EXPECT_EQ(non_sticky_summary.best_edge_visits, 5u);
   EXPECT_EQ(non_sticky_summary.second_edge_visits, 2u);
+  ASSERT_EQ(non_sticky_summary.tried_edges.size(), 3u);
+  EXPECT_EQ(non_sticky_summary.tried_edges[0].visits, 5u);
+  EXPECT_GT(non_sticky_summary.tried_edges[0].wl, 0.0f);
 }
 
 TEST(Lc5PuctTest, GatherBatchAccountsAllCollisionsWhenRoundExhaustsBudget) {

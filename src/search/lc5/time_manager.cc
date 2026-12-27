@@ -36,23 +36,85 @@
 namespace lczero::lc5 {
 namespace {
 
-// Visits to complete before the visit rate is trusted for early stopping.
-constexpr uint64_t kSmartPruningMinVisits = 100;
-// Visit cushion added when estimating the playout rate so brief early dips do
-// not prematurely prune root moves or stop the search (matching classic).
-constexpr uint64_t kSmartPruningToleranceVisits = 300;
-// Maximum warm-up time after the first completed visit before smart pruning
-// may stop the search; scaled down to 1/5 of the move budget for fast games.
-constexpr auto kMaxSmartPruningWarmup = std::chrono::milliseconds(200);
-constexpr int kSmartPruningWarmupBudgetDivisor = 5;
-
-// Log-logistic median residual moves-to-go parameters and first-move bonus
-// (matching classic's LegacyTimeManager).
+// Log-logistic median residual moves-to-go curve and first-move bonus.
 constexpr double kTimeCurveMidpoint = 51.5;
 constexpr double kTimeCurveSteepness = 7.0;
+constexpr double kSlowMover = 1.0;
 constexpr double kFirstMoveBonus = 1.8;
 constexpr double kBookPlyBonus = 0.25;
 constexpr int kMaxBookBonusPlies = 12;
+constexpr double kMinFairMoveMs = 10.0;
+
+// Cross-move integral pacing controller.
+constexpr double kInitLogPace = 1.00;
+constexpr double kPaceRate = 0.12;
+constexpr double kMinLogPace = -0.40;
+constexpr double kMaxLogPace = 1.85;
+constexpr double kMinPaceRatio = 0.10;
+constexpr double kMaxPaceRatio = 3.5;
+
+// Per-move difficulty multiplier bounds and safety caps.
+constexpr double kMinDiffMult = 0.25;
+constexpr double kMaxDiffMult = 3.20;
+constexpr double kMaxSingleMoveFraction = 0.35;
+constexpr int kRepeatingTcGuardMoves = 3;
+
+// Smart-pruning tolerance, node/batch gates, and cross-move NPS smoothing.
+constexpr double kSpToleranceFraction = 0.08;
+constexpr int64_t kSpMinToleranceMs = 10;
+constexpr int64_t kSpMaxToleranceMs = 200;
+constexpr int64_t kDefaultSmartPruningToleranceMs = 200;
+constexpr uint64_t kSpMinNodes = 256;
+constexpr uint64_t kShortToleranceMinBatchesCount = 2;
+constexpr double kLiveNpsNodeOffset = 300.0;
+constexpr int64_t kEmaNpsMinTimeMs = 40;
+constexpr double kNpsEmaAlpha = 0.30;
+constexpr double kNpsBlendWindowMs = 120.0;
+constexpr double kOverturnSmartPruningFactor = 1.0;
+
+// Move-complexity log-multiplier signal weights and normalization scales.
+constexpr double kBatchEmaHarmonicOrder = 3.0;
+constexpr uint64_t kLeaderFlipMinNodes = 64;
+constexpr uint32_t kRivalMinVisits = 4;
+constexpr uint32_t kOverturnMinVisits = 16;
+constexpr float kOverturnQGap = -0.002f;
+constexpr float kOverturnEmaMargin = 0.012f;
+constexpr float kOverturnMinVisitRatio = 0.15f;
+constexpr float kLeaderFlipMinVisitRatio = 0.20f;
+
+constexpr float kVisitRatioWeight = 0.75f;
+constexpr float kVisitRatioCenter = 0.30f;
+constexpr float kVisitRatioSlope = 1.4f;
+constexpr float kVisitRatioMin = -0.55f;
+constexpr float kVisitRatioMax = 0.75f;
+
+constexpr float kQGapWeight = 0.75f;
+constexpr float kQGapCenter = 0.035f;
+constexpr float kQGapScale = 0.08f;
+constexpr float kQGapMin = -0.75f;
+constexpr float kQGapMax = 0.55f;
+
+constexpr float kLeaderFlipWeight = 0.20f;
+constexpr float kQOverturnWeight = 0.60f;
+
+constexpr float kSharpnessWeight = 0.65f;
+constexpr float kSharpnessDrawCenter = 0.45f;
+constexpr float kSharpnessSlope = 1.15f;
+constexpr float kDecisiveQThreshold = 0.45f;
+constexpr float kDecisiveQSlope = 1.4f;
+constexpr float kSharpnessMin = -0.75f;
+constexpr float kSharpnessMax = 0.45f;
+
+constexpr float kReuseWeight = 0.70f;
+constexpr float kReuseCenter = 0.50f;
+constexpr float kReuseClamp = 0.60f;
+
+constexpr float kQShiftWeight = 0.30f;
+constexpr uint64_t kQShiftMinNodes = 48;
+constexpr float kQShiftCenter = 0.015f;
+constexpr float kQShiftScale = 0.055f;
+constexpr float kQShiftMin = -0.25f;
+constexpr float kQShiftMax = 0.80f;
 
 double ComputeEstimatedMovesToGo(int game_ply) {
   const double move = std::max(0, game_ply) / 2.0;
@@ -65,18 +127,28 @@ double ComputeEstimatedMovesToGo(int game_ply) {
 
 }  // namespace
 
+TimeManager::TimeManager() { Reset(); }
+
+void TimeManager::Reset() {
+  is_first_move_of_game_ = true;
+  log_pace_ = kInitLogPace;
+  ema_nps_ = 0.0;
+}
+
 TimeManager::MoveBudget TimeManager::StartMove(Config config,
                                                const GoParams& params,
                                                bool is_black_to_move,
                                                int game_ply,
-                                               bool is_first_move_of_game,
                                                Clock::time_point start_time) {
   if (params.ponder) return MoveBudget();
   if (params.movetime) {
     const int64_t budget_ms =
         std::max<int64_t>(0, *params.movetime - config.move_overhead_ms);
-    return MoveBudget(/*manager=*/nullptr, start_time,
+    return MoveBudget(MoveBudget::Mode::kFixedMovetime, /*manager=*/nullptr,
+                      start_time,
                       start_time + std::chrono::milliseconds(budget_ms),
+                      budget_ms, /*fair_move_ms=*/0.0,
+                      /*nom_target_base_ms=*/0.0, /*sp_tolerance_ms=*/0,
                       /*smart_pruning_factor=*/0.0f);
   }
   if (params.infinite) return MoveBudget();
@@ -84,59 +156,352 @@ TimeManager::MoveBudget TimeManager::StartMove(Config config,
       is_black_to_move ? params.btime : params.wtime;
   if (!remaining_clock_ms) return MoveBudget();
 
-  if (*remaining_clock_ms <= config.move_overhead_ms) {
-    return MoveBudget(this, start_time, start_time,
-                      config.smart_pruning_factor);
-  }
-
-  const int64_t usable_ms = *remaining_clock_ms - config.move_overhead_ms;
-  const int64_t banked_ms = std::min(saved_time_ms_, usable_ms);
-  const int64_t unbanked_ms = usable_ms - banked_ms;
+  const int64_t remaining_ms = *remaining_clock_ms;
   const int64_t increment_ms = std::max<int64_t>(
       0, (is_black_to_move ? params.binc : params.winc).value_or(0));
 
-  double moves_to_go = std::max(1.0, ComputeEstimatedMovesToGo(game_ply));
+  double moves_to_go = ComputeEstimatedMovesToGo(game_ply);
   if (params.movestogo && *params.movestogo > 0 &&
       *params.movestogo < moves_to_go) {
     moves_to_go = static_cast<double>(*params.movestogo);
   }
 
-  // Divide the unbanked clock and future increments over the expected move
-  // horizon, apply the empty-graph first-move bonus, then add back banked time
-  // saved from earlier moves. The current move's increment arrives after the
-  // search finishes.
-  double move_time_ms =
-      static_cast<double>(unbanked_ms) / moves_to_go +
-      static_cast<double>(increment_ms) * (1.0 - 1.0 / moves_to_go);
-  if (is_first_move_of_game) {
+  const double total_moves_time_ms = std::max(
+      0.0, static_cast<double>(remaining_ms) +
+               static_cast<double>(increment_ms) * (moves_to_go - 1.0) -
+               static_cast<double>(config.move_overhead_ms));
+  const double fair_move_ms =
+      std::max(kMinFairMoveMs, total_moves_time_ms / std::max(1.0, moves_to_go));
+  // Intentionally unfloored: negative values in extreme time trouble trigger an
+  // immediate stop as soon as the root has a legal move.
+  const int64_t max_safe_budget_ms = remaining_ms - config.move_overhead_ms;
+
+  if (is_first_move_of_game_) {
     const int book_plies = std::clamp(game_ply, 0, kMaxBookBonusPlies);
-    move_time_ms *= 1.0 + kFirstMoveBonus + kBookPlyBonus * book_plies;
+    const double first_move_time_ms =
+        fair_move_ms * (1.0 + kFirstMoveBonus + kBookPlyBonus * book_plies);
+    const int64_t budget_ms = std::min<int64_t>(
+        static_cast<int64_t>(first_move_time_ms), max_safe_budget_ms);
+    return MoveBudget(MoveBudget::Mode::kFirstMove, this, start_time,
+                      start_time + std::chrono::milliseconds(budget_ms),
+                      budget_ms, fair_move_ms, /*nom_target_base_ms=*/0.0,
+                      kDefaultSmartPruningToleranceMs,
+                      config.smart_pruning_factor);
   }
-  const double total_budget_ms = move_time_ms + static_cast<double>(banked_ms);
-  const auto clamped_ms = static_cast<int64_t>(
-      std::clamp(total_budget_ms, 1.0, static_cast<double>(usable_ms)));
-  return MoveBudget(this, start_time,
-                    start_time + std::chrono::milliseconds(clamped_ms),
-                    config.smart_pruning_factor);
+
+  const double nom_target_base_ms =
+      std::exp(log_pace_) * fair_move_ms * kSlowMover;
+  const bool is_near_tc = params.movestogo && *params.movestogo > 0 &&
+                          *params.movestogo <= kRepeatingTcGuardMoves;
+  const double single_move_cap_ms =
+      is_near_tc ? static_cast<double>(max_safe_budget_ms)
+                 : (kMaxSingleMoveFraction *
+                        static_cast<double>(
+                            std::max<int64_t>(0, max_safe_budget_ms)) +
+                    static_cast<double>(increment_ms));
+  const double hard_cap_f = std::min<double>(
+      static_cast<double>(max_safe_budget_ms),
+      std::min<double>(single_move_cap_ms,
+                       std::max(fair_move_ms,
+                                nom_target_base_ms * kMaxDiffMult)));
+  const int64_t hard_cap_ms = static_cast<int64_t>(hard_cap_f);
+  const int64_t sp_tolerance_ms = std::clamp<int64_t>(
+      static_cast<int64_t>(kSpToleranceFraction * fair_move_ms),
+      kSpMinToleranceMs, kSpMaxToleranceMs);
+
+  return MoveBudget(MoveBudget::Mode::kAdaptive, this, start_time,
+                    start_time + std::chrono::milliseconds(hard_cap_ms),
+                    hard_cap_ms, fair_move_ms, nom_target_base_ms,
+                    sp_tolerance_ms, config.smart_pruning_factor);
 }
 
-std::optional<uint64_t> TimeManager::MoveBudget::EstimateRemainingVisits(
-    uint64_t visits_completed, Clock::time_point first_visit_time,
-    Clock::time_point now) const {
-  if (smart_pruning_factor_ <= 0.0f) return std::nullopt;
-  const auto elapsed = now - first_visit_time;
-  const auto warmup = std::min<Clock::duration>(
-      kMaxSmartPruningWarmup,
-      (*search_deadline_ - start_time_) / kSmartPruningWarmupBudgetDivisor);
-  if (visits_completed < kSmartPruningMinVisits || elapsed.count() <= 0 ||
-      elapsed < warmup) {
+void TimeManager::UpdateEmaNps(uint64_t visits_completed_count,
+                               int64_t elapsed_ms) {
+  if (visits_completed_count < kSpMinNodes || elapsed_ms < kEmaNpsMinTimeMs) {
+    return;
+  }
+  const double move_nps = 1000.0 * static_cast<double>(visits_completed_count) /
+                          static_cast<double>(elapsed_ms);
+  ema_nps_ = (ema_nps_ <= 0.0)
+                 ? move_nps
+                 : ((1.0 - kNpsEmaAlpha) * ema_nps_ + kNpsEmaAlpha * move_nps);
+}
+
+TimeManager::BudgetUpdate TimeManager::MoveBudget::Update(
+    const SearchProgress& progress, Clock::time_point now) {
+  switch (mode_) {
+    case Mode::kUnbounded:
+      return {};
+    case Mode::kFixedMovetime:
+      return {.is_time_up = now >= *hard_deadline_,
+              .remaining_visits_estimate = std::nullopt,
+              .next_deadline = hard_deadline_};
+    case Mode::kFirstMove: {
+      if (now >= *hard_deadline_) {
+        return {.is_time_up = true,
+                .remaining_visits_estimate = uint64_t{0},
+                .next_deadline = hard_deadline_};
+      }
+      const int64_t elapsed_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(now -
+                                                                start_time_)
+              .count();
+      return {.is_time_up = false,
+              .remaining_visits_estimate = ComputeRemainingVisitsEstimate(
+                  progress, now, *hard_deadline_, elapsed_ms,
+                  /*is_q_overturn=*/false),
+              .next_deadline = hard_deadline_};
+    }
+    case Mode::kAdaptive: {
+      if (now >= *hard_deadline_) {
+        return {.is_time_up = true,
+                .remaining_visits_estimate = uint64_t{0},
+                .next_deadline = hard_deadline_};
+      }
+      const int64_t elapsed_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(now -
+                                                                start_time_)
+              .count();
+      bool is_q_overturn = false;
+      const double diff_mult =
+          ComputeDifficultyMultiplier(progress, elapsed_ms, is_q_overturn);
+      const int64_t target_ms = static_cast<int64_t>(std::min<double>(
+          static_cast<double>(hard_cap_ms_), nom_target_base_ms_ * diff_mult));
+      const Clock::time_point target_deadline =
+          start_time_ + std::chrono::milliseconds(target_ms);
+      if (now >= target_deadline) {
+        return {.is_time_up = true,
+                .remaining_visits_estimate = uint64_t{0},
+                .next_deadline = target_deadline};
+      }
+      return {.is_time_up = false,
+              .remaining_visits_estimate = ComputeRemainingVisitsEstimate(
+                  progress, now, target_deadline, elapsed_ms, is_q_overturn),
+              .next_deadline = target_deadline};
+    }
+  }
+  return {};
+}
+
+void TimeManager::MoveBudget::UpdateBatchEma(
+    std::span<const RootEdgeSummary> tried_edges) {
+  if (edge_states_.size() < tried_edges.size()) {
+    edge_states_.resize(tried_edges.size());
+  }
+  for (size_t i = 0; i < tried_edges.size(); ++i) {
+    const uint32_t visits_cur = tried_edges[i].visits;
+    const float wl_cur = tried_edges[i].wl;
+    if (visits_cur == 0) continue;
+    EdgeEmaState& state = edge_states_[i];
+    if (!state.is_q_init_set) {
+      state.q_init = wl_cur;
+      state.is_q_init_set = true;
+    }
+    if (!state.is_ema_initialized) {
+      state.ema_h3 = wl_cur;
+      state.is_ema_initialized = true;
+    } else if (visits_cur > state.prev_visits_count) {
+      const double delta_visits =
+          static_cast<double>(visits_cur - state.prev_visits_count);
+      const double v_batch = std::clamp(
+          (static_cast<double>(visits_cur) * wl_cur -
+           static_cast<double>(state.prev_visits_count) * state.prev_wl) /
+              delta_visits,
+          -1.0, 1.0);
+      const double alpha =
+          std::min(1.0, kBatchEmaHarmonicOrder * delta_visits /
+                            (static_cast<double>(visits_cur) + 2.0));
+      state.ema_h3 =
+          static_cast<float>(state.ema_h3 + alpha * (v_batch - state.ema_h3));
+    }
+    state.prev_visits_count = visits_cur;
+    state.prev_wl = wl_cur;
+  }
+}
+
+double TimeManager::MoveBudget::ComputeDifficultyMultiplier(
+    const SearchProgress& progress, int64_t elapsed_ms,
+    bool& is_q_overturn_out) {
+  is_q_overturn_out = false;
+  const auto tried_edges = progress.tried_edges;
+  if (progress.root_edges_count < 2 || tried_edges.empty()) {
+    return 1.0;
+  }
+
+  UpdateBatchEma(tried_edges);
+
+  // Find top-2 root edges by visit count (earlier index wins ties).
+  size_t best_index = 0;
+  std::optional<size_t> second_index;
+  for (size_t i = 1; i < tried_edges.size(); ++i) {
+    if (tried_edges[i].visits > tried_edges[best_index].visits) {
+      second_index = best_index;
+      best_index = i;
+    } else if (!second_index ||
+               tried_edges[i].visits > tried_edges[*second_index].visits) {
+      second_index = i;
+    }
+  }
+  const uint32_t best_visits = tried_edges[best_index].visits;
+  const uint32_t second_visits =
+      second_index ? tried_edges[*second_index].visits : 0;
+  if (best_visits == 0) return 1.0;
+
+  if (!initial_best_edge_index_ &&
+      progress.visits_completed_count >= kLeaderFlipMinNodes) {
+    initial_best_edge_index_ = best_index;
+  } else if (initial_best_edge_index_ &&
+             best_index != *initial_best_edge_index_) {
+    is_leader_flipped_ = true;
+  }
+
+  const float best_wl = tried_edges[best_index].wl;
+  const float best_d = tried_edges[best_index].d;
+  std::optional<float> best_other_wl;
+  for (size_t i = 0; i < tried_edges.size(); ++i) {
+    if (i != best_index && tried_edges[i].visits >= kRivalMinVisits &&
+        (!best_other_wl || tried_edges[i].wl > *best_other_wl)) {
+      best_other_wl = tried_edges[i].wl;
+    }
+  }
+
+  const float visit_ratio = static_cast<float>(second_visits) /
+                            std::max(1.0f, static_cast<float>(best_visits));
+  const bool is_q_gap_overturn =
+      best_other_wl && (best_wl - *best_other_wl) < kOverturnQGap;
+  const bool is_ema_overturn =
+      second_index && edge_states_[best_index].is_ema_initialized &&
+      edge_states_[*second_index].is_ema_initialized &&
+      edge_states_[*second_index].ema_h3 >
+          edge_states_[best_index].ema_h3 + kOverturnEmaMargin &&
+      second_visits >= kOverturnMinVisits &&
+      visit_ratio > kOverturnMinVisitRatio;
+  is_q_overturn_out = is_q_gap_overturn || is_ema_overturn;
+
+  float log_m = 0.0f;
+  // 1. Root visit competition, WL gap, leader flip, and overturn signal.
+  log_m += kVisitRatioWeight *
+           std::clamp((visit_ratio - kVisitRatioCenter) * kVisitRatioSlope,
+                      kVisitRatioMin, kVisitRatioMax);
+  const float q_gap_term =
+      best_other_wl
+          ? std::clamp((kQGapCenter - (best_wl - *best_other_wl)) / kQGapScale,
+                       kQGapMin, kQGapMax)
+          : kQGapMin;
+  log_m += kQGapWeight * q_gap_term;
+  if (is_leader_flipped_ && visit_ratio > kLeaderFlipMinVisitRatio) {
+    log_m += kLeaderFlipWeight;
+  }
+  if (is_q_overturn_out) {
+    log_m += kQOverturnWeight;
+  }
+
+  // 2. Position sharpness (low draw probability) minus decisiveness (|WL|).
+  const float sharpness = (kSharpnessDrawCenter - best_d) * kSharpnessSlope;
+  const float decisiveness =
+      std::max(0.0f, std::fabs(best_wl) - kDecisiveQThreshold) *
+      kDecisiveQSlope;
+  log_m += kSharpnessWeight *
+           std::clamp(sharpness - decisiveness, kSharpnessMin, kSharpnessMax);
+
+  // 3. Tree-reuse modulation: spend less on heavily pre-searched lines and more
+  //    on fresh/surprising positions.
+  const double reused_nodes =
+      static_cast<double>(progress.reused_root_visits_count);
+  const double ema_nps = manager_.ptr ? manager_.ptr->ema_nps_ : 0.0;
+  const double est_nps =
+      ema_nps > 0.0
+          ? ema_nps
+          : ((elapsed_ms > 0 && progress.visits_completed_count > 0)
+                 ? 1000.0 *
+                       (static_cast<double>(progress.visits_completed_count) +
+                        kLiveNpsNodeOffset) /
+                       static_cast<double>(elapsed_ms)
+                 : 0.0);
+  if (est_nps > 0.0) {
+    const double fair_nodes =
+        std::max(1.0, (fair_move_ms_ / 1000.0) * est_nps);
+    const float reuse_ratio =
+        static_cast<float>(reused_nodes / (reused_nodes + fair_nodes));
+    log_m += kReuseWeight *
+             std::clamp(kReuseCenter - reuse_ratio, -kReuseClamp, kReuseClamp);
+  }
+
+  // 4. Move-session leader WL shift.
+  if (edge_states_[best_index].is_q_init_set &&
+      progress.visits_completed_count >= kQShiftMinNodes) {
+    log_m += kQShiftWeight *
+             std::clamp((std::fabs(best_wl - edge_states_[best_index].q_init) -
+                         kQShiftCenter) /
+                            kQShiftScale,
+                        kQShiftMin, kQShiftMax);
+  }
+
+  return std::clamp(std::exp(static_cast<double>(log_m)), kMinDiffMult,
+                    kMaxDiffMult);
+}
+
+std::optional<uint64_t> TimeManager::MoveBudget::ComputeRemainingVisitsEstimate(
+    const SearchProgress& progress, Clock::time_point now,
+    Clock::time_point target_deadline, int64_t elapsed_ms, bool is_q_overturn) {
+  if (smart_pruning_factor_ <= 0.0f || progress.root_edges_count == 0) {
     return std::nullopt;
   }
-  if (now >= *search_deadline_) return uint64_t{0};
-  const double remaining_visits =
-      static_cast<double>(visits_completed + kSmartPruningToleranceVisits) *
-      static_cast<double>((*search_deadline_ - now).count()) /
-      static_cast<double>(elapsed.count()) / smart_pruning_factor_;
+  if (!first_visit_time_) {
+    if (progress.visits_completed_count > 0) {
+      first_visit_time_ = now;
+    }
+    return std::nullopt;
+  }
+  if (now - *first_visit_time_ < std::chrono::milliseconds(sp_tolerance_ms_)) {
+    return std::nullopt;
+  }
+  if (mode_ == Mode::kAdaptive) {
+    if (progress.visits_completed_count < kSpMinNodes) {
+      return std::nullopt;
+    }
+    const uint64_t min_batches_count =
+        sp_tolerance_ms_ < kDefaultSmartPruningToleranceMs
+            ? kShortToleranceMinBatchesCount
+            : 0;
+    if (progress.batches_completed_count < min_batches_count) {
+      return std::nullopt;
+    }
+  }
+  if (now >= target_deadline) return uint64_t{0};
+
+  double nps = 0.0;
+  const double ema_nps = manager_.ptr ? manager_.ptr->ema_nps_ : 0.0;
+  if (mode_ == Mode::kAdaptive && ema_nps > 0.0 && kNpsBlendWindowMs > 0.0 &&
+      elapsed_ms > 0 && progress.visits_completed_count > 0 &&
+      static_cast<double>(elapsed_ms) < kNpsBlendWindowMs) {
+    const double live_weight = std::clamp(
+        static_cast<double>(elapsed_ms) / kNpsBlendWindowMs, 0.0, 1.0);
+    const double live_nps =
+        1000.0 *
+        (static_cast<double>(progress.visits_completed_count) +
+         kLiveNpsNodeOffset) /
+        std::max(1.0, static_cast<double>(elapsed_ms));
+    nps = std::max(1.0, live_weight * live_nps + (1.0 - live_weight) * ema_nps);
+  } else {
+    const int64_t eval_elapsed_ms = std::max<int64_t>(
+        1, std::chrono::duration_cast<std::chrono::milliseconds>(
+               now - *first_visit_time_)
+               .count());
+    nps = 1000.0 *
+              (static_cast<double>(progress.visits_completed_count) +
+               kLiveNpsNodeOffset) /
+              static_cast<double>(eval_elapsed_ms) +
+          1.0;
+  }
+
+  double effective_spf = static_cast<double>(smart_pruning_factor_);
+  if (is_q_overturn) {
+    effective_spf = std::min(effective_spf, kOverturnSmartPruningFactor);
+  }
+  const double remaining_time_s =
+      std::max(0.0, std::chrono::duration<double>(target_deadline - now).count());
+  const double remaining_visits = remaining_time_s * nps / effective_spf;
   constexpr double kMaxEstimate =
       static_cast<double>(std::numeric_limits<uint64_t>::max() / 2);
   if (remaining_visits >= kMaxEstimate) {
@@ -145,13 +510,26 @@ std::optional<uint64_t> TimeManager::MoveBudget::EstimateRemainingVisits(
   return static_cast<uint64_t>(remaining_visits);
 }
 
-void TimeManager::MoveBudget::Finish(Clock::time_point stop_time) {
-  if (!manager_) return;
-  manager_->saved_time_ms_ = std::max<int64_t>(
-      0, std::chrono::duration_cast<std::chrono::milliseconds>(
-             *search_deadline_ - stop_time)
+void TimeManager::MoveBudget::Finish(Clock::time_point stop_time,
+                                     uint64_t visits_completed_count) {
+  TimeManager* const manager = std::exchange(manager_.ptr, nullptr);
+  if (!manager) return;
+
+  const int64_t elapsed_ms = std::max<int64_t>(
+      0, std::chrono::duration_cast<std::chrono::milliseconds>(stop_time -
+                                                               start_time_)
              .count());
-  manager_ = nullptr;
+  if (mode_ == Mode::kFirstMove) {
+    manager->is_first_move_of_game_ = false;
+  } else if (mode_ == Mode::kAdaptive) {
+    const double ratio = std::clamp(
+        static_cast<double>(elapsed_ms) / std::max(kMinFairMoveMs, fair_move_ms_),
+        kMinPaceRatio, kMaxPaceRatio);
+    manager->log_pace_ = std::clamp(
+        manager->log_pace_ + kPaceRate * (1.0 - ratio), kMinLogPace,
+        kMaxLogPace);
+  }
+  manager->UpdateEmaNps(visits_completed_count, elapsed_ms);
 }
 
 }  // namespace lczero::lc5

@@ -253,29 +253,33 @@ void SearchSession::RunControllerWorkerBlocking() {
     if (IsStopping()) break;
 
     const auto now = steady_clock::now();
-    if (!first_visit_time_ && metrics_.visits_completed.load() > 0) {
-      first_visit_time_ = now;
-    }
+    const uint64_t visits_completed_count =
+        metrics_.visits_completed.load(std::memory_order_acquire);
+    const uint64_t batches_completed_count =
+        metrics_.batches_completed.load(std::memory_order_relaxed);
+    const NodeSummary root = algorithm_->GetNodeSummary(root_.key);
+    const TimeManager::BudgetUpdate budget_update = time_budget_.Update(
+        {.reused_root_visits_count = root_visits_at_start_,
+         .visits_completed_count = visits_completed_count,
+         .batches_completed_count = batches_completed_count,
+         .root_edges_count = root.edges,
+         .tried_edges = root.tried_edges},
+        now);
     if (is_stop_requested_.load(std::memory_order_acquire) ||
-        time_budget_.ShouldStop(now)) {
+        budget_update.is_time_up) {
       CapNodeLimit(1);
     }
-    const auto remaining_visits =
-        first_visit_time_
-            ? time_budget_.EstimateRemainingVisits(
-                  metrics_.visits_completed.load(), *first_visit_time_, now)
-            : std::nullopt;
-    const NodeSummary root = algorithm_->GetNodeSummary(root_.key);
-    if (ShouldStop(root, now, remaining_visits)) {
+    if (ShouldStop(root, visits_completed_count, budget_update)) {
       RequestStop();
       break;
     }
     estimated_remaining_playouts_.store(
-        remaining_visits.value_or(kUnlimitedPlayouts),
+        budget_update.remaining_visits_estimate.value_or(kUnlimitedPlayouts),
         std::memory_order_relaxed);
     MaybeOutputInfo(root, now, next_info);
 
-    controller_signal_.WaitUntil(generation, NextWakeup(now, next_info));
+    controller_signal_.WaitUntil(
+        generation, NextWakeup(now, next_info, budget_update.next_deadline));
   }
 
   RespondBestMove();
@@ -303,33 +307,33 @@ void SearchSession::MaybeOutputInfo(const NodeSummary& root,
   next_info = now + kInfoInterval;
 }
 
-bool SearchSession::ShouldStop(const NodeSummary& root,
-                               steady_clock::time_point now,
-                               std::optional<uint64_t> remaining_visits) const {
+bool SearchSession::ShouldStop(
+    const NodeSummary& root, uint64_t visits_completed_count,
+    const TimeManager::BudgetUpdate& budget_update) const {
   if (!root.materialized) return false;
-  if (root_visits_at_start_ == 0 && metrics_.visits_completed.load() == 0) {
+  if (root_visits_at_start_ == 0 && visits_completed_count == 0) {
     return false;
   }
   if (is_stop_requested_.load(std::memory_order_acquire) ||
-      time_budget_.ShouldStop(now) ||
-      metrics_.visits_completed.load() >=
-          node_limit_.load(std::memory_order_acquire)) {
+      budget_update.is_time_up ||
+      visits_completed_count >= node_limit_.load(std::memory_order_acquire)) {
     return true;
   }
   if (may_stop_early_ && (root.decided || root.edges == 1)) {
     return true;
   }
-  return remaining_visits &&
+  return budget_update.remaining_visits_estimate &&
          root.best_edge_visits > root.second_edge_visits &&
-         root.best_edge_visits - root.second_edge_visits > *remaining_visits;
+         root.best_edge_visits - root.second_edge_visits >
+             *budget_update.remaining_visits_estimate;
 }
 
 steady_clock::time_point SearchSession::NextWakeup(
-    steady_clock::time_point now, steady_clock::time_point next_info) const {
+    steady_clock::time_point now, steady_clock::time_point next_info,
+    const std::optional<steady_clock::time_point>& next_deadline) const {
   auto wake_at = std::min(next_info, now + kControllerInterval);
-  if (const auto deadline = time_budget_.deadline();
-      deadline && *deadline > now) {
-    wake_at = std::min(wake_at, *deadline);
+  if (next_deadline && *next_deadline > now) {
+    wake_at = std::min(wake_at, *next_deadline);
   }
   return wake_at;
 }
@@ -342,7 +346,9 @@ void SearchSession::RespondBestMove() {
   BestMoveInfo best(pv.empty() ? kInvalidMove : pv.front(),
                     pv.size() > 1 ? pv[1] : Move{});
   if (!is_aborted_.load(std::memory_order_acquire)) {
-    time_budget_.Finish(finish_time);
+    time_budget_.Finish(
+        finish_time,
+        metrics_.visits_completed.load(std::memory_order_acquire));
     responder_->OutputThinkingInfo(&infos);
     responder_->OutputBestMove(&best);
   }
@@ -441,7 +447,8 @@ void SearchSession::RunGathererLoopBlocking() {
         root_, gather_config, scratch_history_, leaf_sink, metrics_);
 
     if (gather_stats.out_of_order_completed_count > 0) {
-      RecordCompletedVisits(gather_stats.out_of_order_completed_count);
+      RecordCompletedVisits(gather_stats.out_of_order_completed_count,
+                            /*is_batch_complete=*/batch->leaves.empty());
     }
 
     if (batch->leaves.empty()) {
@@ -517,7 +524,7 @@ void SearchSession::FinishCompletedBatch(std::unique_ptr<GatheredBatch> batch) {
 
   if (is_root_materialized) controller_signal_.Notify();
   if (completed_count > 0) {
-    RecordCompletedVisits(completed_count);
+    RecordCompletedVisits(completed_count, /*is_batch_complete=*/true);
   }
 }
 
@@ -530,9 +537,13 @@ void SearchSession::CancelBatchLeaves(GatheredBatch& batch) {
   batch.leaves.clear();
 }
 
-void SearchSession::RecordCompletedVisits(uint64_t delta_count) {
+void SearchSession::RecordCompletedVisits(uint64_t delta_count,
+                                          bool is_batch_complete) {
   const uint64_t prev = visits_completed_local_;
   visits_completed_local_ += delta_count;
+  if (is_batch_complete) {
+    metrics_.batches_completed.fetch_add(1, std::memory_order_relaxed);
+  }
   const uint64_t total = metrics_.visits_completed.fetch_add(
                              delta_count, std::memory_order_acq_rel) +
                          delta_count;

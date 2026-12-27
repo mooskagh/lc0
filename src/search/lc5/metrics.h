@@ -38,6 +38,7 @@ namespace lczero::lc5 {
 // value or a sum.
 struct Metrics {
   std::atomic<uint64_t> visits_completed{0};
+  std::atomic<uint64_t> batches_completed{0};
   std::atomic<uint64_t> terminal_visits{0};
   // Visits that backed up a proven node's value (StickyEndgames).
   std::atomic<uint64_t> proven_visits{0};

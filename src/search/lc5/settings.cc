@@ -67,8 +67,7 @@ const OptionId kMoveOverhead{"move-overhead", "MoveOverheadMs",
 const OptionId kSmartPruningFactor{
     "smart-pruning-factor", "SmartPruningFactor",
     "Stop early once the best root move cannot be overtaken by the remaining "
-    "visits divided by this factor; the unused time is spent on the next "
-    "move. 0 disables it."};
+    "visits divided by this factor. 0 disables it."};
 
 }  // namespace
 

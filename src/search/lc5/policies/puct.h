@@ -550,6 +550,20 @@ NodeSummary PuctPolicy<Self>::MakeNodeSummary(const Node<Self>& node,
     summary.second_edge_visits =
         std::max<uint64_t>(summary.second_edge_visits, tried[i].stats.visits);
   }
+  summary.tried_edges.reserve(tried.size());
+  for (const auto& edge : tried) {
+    const GameResultBounds& bounds = edge.stats.bounds;
+    float wl = edge.stats.Q();
+    float d = edge.stats.D();
+    if (params.sticky_endgames && bounds.Proven()) {
+      wl = static_cast<float>(bounds.lower);
+      d = bounds.lower == 0 ? 1.0f : 0.0f;
+    } else if (params.sticky_endgames) {
+      wl = std::clamp<float>(wl, bounds.lower, bounds.upper);
+    }
+    summary.tried_edges.push_back(
+        {.visits = edge.stats.visits, .wl = wl, .d = d});
+  }
   return summary;
 }
 

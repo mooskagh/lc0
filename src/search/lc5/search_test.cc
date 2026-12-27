@@ -416,7 +416,7 @@ TEST(Lc5SearchTest, ExpiredTimeBudgetStopsAndDrains) {
         engine.get(), &backend, &responder, TestSettings(),
         time_manager.StartMove(TestTimeManagement(), params,
                                root.history.Last().IsBlackToMove(),
-                               root.history.Last().GetGamePly(), true, start),
+                               root.history.Last().GetGamePly(), start),
         root, params, start);
     session.Start();
     session.Wait();
@@ -444,7 +444,7 @@ TEST(Lc5SearchTest, AbortSuppressesOutputWithExpiredTimeBudget) {
         engine.get(), &backend, &responder, TestSettings(),
         time_manager.StartMove(TestTimeManagement(), params,
                                root.history.Last().IsBlackToMove(),
-                               root.history.Last().GetGamePly(), true, start),
+                               root.history.Last().GetGamePly(), start),
         root, params, start);
     if (abort_before_start) {
       session.Abort();
@@ -488,7 +488,7 @@ TEST(Lc5SearchTest, ExplicitMovetimeAndInfiniteOverrideExhaustedClock) {
           engine.get(), &backend, &responder, TestSettings(),
           time_manager.StartMove(TestTimeManagement(), params,
                                  root.history.Last().IsBlackToMove(),
-                                 root.history.Last().GetGamePly(), true, start),
+                                 root.history.Last().GetGamePly(), start),
           root, params, start);
       session.Start();
       session.Wait();
@@ -513,7 +513,7 @@ TEST(Lc5SearchTest, PonderIgnoresZeroNodeAndTimeLimits) {
       engine.get(), &backend, &responder, TestSettings(),
       time_manager.StartMove(TestTimeManagement(), params,
                              root.history.Last().IsBlackToMove(),
-                             root.history.Last().GetGamePly(), true, start),
+                             root.history.Last().GetGamePly(), start),
       root, params, start);
   session.Start();
   SessionWaiter waiter(session);
@@ -1393,7 +1393,7 @@ TEST(Lc5SearchTest, AbortDuringRespondBestMoveDoesNotMutateTimeManager) {
   TimeManager baseline_manager;
   auto budget = time_manager.StartMove(
       tm_config, clock_params, /*is_black_to_move=*/false, /*game_ply=*/0,
-      /*is_first_move_of_game=*/true, start_time);
+      start_time);
 
   SearchSession session(&algorithm, &backend, &responder, TestSettings(),
                         std::move(budget), root, clock_params, start_time);
@@ -1407,14 +1407,14 @@ TEST(Lc5SearchTest, AbortDuringRespondBestMoveDoesNotMutateTimeManager) {
   }
 
   // Because the search aborted before committing bestmove, TimeManager must
-  // not have banked unused time from the aborted move.
+  // not have mutated its cross-move state (first-move flag, log-pace, EMA NPS).
   const auto probe_time = start_time + std::chrono::milliseconds(100);
   const auto next_budget = time_manager.StartMove(
       tm_config, clock_params, /*is_black_to_move=*/false, /*game_ply=*/2,
-      /*is_first_move_of_game=*/false, probe_time);
+      probe_time);
   const auto baseline_budget = baseline_manager.StartMove(
       tm_config, clock_params, /*is_black_to_move=*/false, /*game_ply=*/2,
-      /*is_first_move_of_game=*/false, probe_time);
+      probe_time);
   EXPECT_EQ(next_budget.deadline(), baseline_budget.deadline());
 }
 

@@ -28,9 +28,12 @@
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <utility>
+#include <vector>
 
 namespace lczero {
 
@@ -38,17 +41,47 @@ struct GoParams;
 
 namespace lc5 {
 
-// Game-scoped time manager: owns cross-move state (such as banked unused time)
-// and allocates a MoveBudget for each search.
+// Per-edge root search statistics from the root side-to-move's perspective.
+struct RootEdgeSummary {
+  uint32_t visits = 0;
+  float wl = 0.0f;  // Expected win-loss in [-1, 1] (higher is better for root).
+  float d = 0.0f;   // Draw probability in [0, 1].
+};
+
+// Game-scoped adaptive pacing time manager: owns cross-move pacing and NPS
+// state and allocates a MoveBudget for each search.
 class TimeManager {
  public:
   struct Config {
-    int64_t move_overhead_ms;
+    int64_t move_overhead_ms = 200;
     // Remaining visits are divided by this when deciding whether the best
-    // root move can still be overtaken; 0 disables early stopping.
-    float smart_pruning_factor;
+    // root move can still be overtaken; 0 disables smart pruning.
+    float smart_pruning_factor = 1.33f;
   };
   using Clock = std::chrono::steady_clock;
+
+  // Snapshot of search progress supplied on each controller tick.
+  struct SearchProgress {
+    uint64_t reused_root_visits_count = 0;
+    uint64_t visits_completed_count = 0;
+    uint64_t batches_completed_count = 0;
+    size_t root_edges_count = 0;
+    // Tried root edges in the root node's immutable legal-edge index order
+    // (`0 .. tried.size() - 1`). Untried edges implicitly have 0 visits.
+    std::span<const RootEdgeSummary> tried_edges{};
+  };
+
+  // Controller-tick result returned by MoveBudget::Update.
+  struct BudgetUpdate {
+    bool is_time_up = false;
+    // Estimated remaining visits before the current target/deadline divided by
+    // the effective smart pruning factor; nullopt when smart pruning is
+    // disabled or not yet ready to estimate.
+    std::optional<uint64_t> remaining_visits_estimate;
+    // Current hard or dynamic target deadline for controller wakeup scheduling;
+    // nullopt if unbounded.
+    std::optional<Clock::time_point> next_deadline;
+  };
 
   // Move-scoped budget for a single search. Must not outlive the TimeManager
   // that created it. Default-constructed MoveBudget is unbounded.
@@ -57,72 +90,117 @@ class TimeManager {
     MoveBudget() = default;
     MoveBudget(const MoveBudget&) = delete;
     MoveBudget& operator=(const MoveBudget&) = delete;
-    MoveBudget(MoveBudget&& other) noexcept
-        : manager_(std::exchange(other.manager_, nullptr)),
-          start_time_(other.start_time_),
-          search_deadline_(other.search_deadline_),
-          smart_pruning_factor_(other.smart_pruning_factor_) {}
-    MoveBudget& operator=(MoveBudget&& other) noexcept {
-      if (this != &other) {
-        manager_ = std::exchange(other.manager_, nullptr);
-        start_time_ = other.start_time_;
-        search_deadline_ = other.search_deadline_;
-        smart_pruning_factor_ = other.smart_pruning_factor_;
-      }
-      return *this;
-    }
+    MoveBudget(MoveBudget&&) noexcept = default;
+    MoveBudget& operator=(MoveBudget&&) noexcept = default;
 
-    // When the search must stop; nullopt if only an external stop ends it.
+    // Hard deadline by which the search must stop; nullopt if unbounded.
     const std::optional<Clock::time_point>& deadline() const {
-      return search_deadline_;
+      return hard_deadline_;
     }
     bool ShouldStop(Clock::time_point now) const {
-      return search_deadline_ && now >= *search_deadline_;
+      return hard_deadline_ && now >= *hard_deadline_;
     }
-    // Estimated remaining visits before the deadline, at the rate of
-    // `visits_completed` (plus classic's 300-visit tolerance cushion) since
-    // `first_visit_time` divided by the smart pruning factor; nullopt if there
-    // is no reliable estimate yet.
-    std::optional<uint64_t> EstimateRemainingVisits(
-        uint64_t visits_completed, Clock::time_point first_visit_time,
-        Clock::time_point now) const;
-    // Records when the search ended so the owning TimeManager can update its
-    // cross-move state (e.g. bank unused clock budget). Safe to call at most
-    // once; no-op for non-clock or default-constructed budgets.
-    void Finish(Clock::time_point stop_time);
+    // Evaluates dynamic target time, hard cap, and smart-pruning remaining
+    // visit estimate for the current controller tick.
+    BudgetUpdate Update(const SearchProgress& progress, Clock::time_point now);
+    // Records when the search committed its best move so the owning TimeManager
+    // can update cross-move state (first-move flag, log-pace, EMA NPS). Safe to
+    // call at most once; no-op for non-clock or default-constructed budgets.
+    void Finish(Clock::time_point stop_time, uint64_t visits_completed_count);
 
    private:
     friend class TimeManager;
-    MoveBudget(TimeManager* manager, Clock::time_point start_time,
-               Clock::time_point search_deadline, float smart_pruning_factor)
-        : manager_(manager),
+
+    enum class Mode : uint8_t {
+      kUnbounded,
+      kFixedMovetime,
+      kFirstMove,
+      kAdaptive,
+    };
+
+    struct ManagerRef {
+      TimeManager* ptr = nullptr;
+      ManagerRef() = default;
+      explicit ManagerRef(TimeManager* manager) : ptr(manager) {}
+      ManagerRef(const ManagerRef&) = delete;
+      ManagerRef& operator=(const ManagerRef&) = delete;
+      ManagerRef(ManagerRef&& other) noexcept
+          : ptr(std::exchange(other.ptr, nullptr)) {}
+      ManagerRef& operator=(ManagerRef&& other) noexcept {
+        if (this != &other) ptr = std::exchange(other.ptr, nullptr);
+        return *this;
+      }
+    };
+
+    struct EdgeEmaState {
+      uint32_t prev_visits_count = 0;
+      float prev_wl = 0.0f;
+      float ema_h3 = 0.0f;
+      float q_init = 0.0f;
+      bool is_ema_initialized = false;
+      bool is_q_init_set = false;
+    };
+
+    MoveBudget(Mode mode, TimeManager* manager, Clock::time_point start_time,
+               Clock::time_point hard_deadline, int64_t hard_cap_ms,
+               double fair_move_ms, double nom_target_base_ms,
+               int64_t sp_tolerance_ms, float smart_pruning_factor)
+        : mode_(mode),
+          manager_(manager),
           start_time_(start_time),
-          search_deadline_(search_deadline),
+          hard_deadline_(hard_deadline),
+          hard_cap_ms_(hard_cap_ms),
+          fair_move_ms_(fair_move_ms),
+          nom_target_base_ms_(nom_target_base_ms),
+          sp_tolerance_ms_(sp_tolerance_ms),
           smart_pruning_factor_(smart_pruning_factor) {}
 
-    // Non-null only for an unfinished clock-allocated budget (not movetime,
-    // ponder, or infinite).
-    TimeManager* manager_ = nullptr;
+    void UpdateBatchEma(std::span<const RootEdgeSummary> tried_edges);
+    double ComputeDifficultyMultiplier(const SearchProgress& progress,
+                                       int64_t elapsed_ms,
+                                       bool& is_q_overturn_out);
+    std::optional<uint64_t> ComputeRemainingVisitsEstimate(
+        const SearchProgress& progress, Clock::time_point now,
+        Clock::time_point target_deadline, int64_t elapsed_ms,
+        bool is_q_overturn);
+
+    Mode mode_ = Mode::kUnbounded;
+    // Non-null only for an unfinished timed-game budget (kFirstMove or
+    // kAdaptive).
+    ManagerRef manager_;
     Clock::time_point start_time_{};
-    std::optional<Clock::time_point> search_deadline_;
+    std::optional<Clock::time_point> hard_deadline_;
+    int64_t hard_cap_ms_ = 0;
+    double fair_move_ms_ = 0.0;
+    double nom_target_base_ms_ = 0.0;
+    int64_t sp_tolerance_ms_ = 0;
     float smart_pruning_factor_ = 0.0f;
+
+    // Per-move dynamic state (accessed on the controller thread only).
+    std::optional<Clock::time_point> first_visit_time_;
+    std::vector<EdgeEmaState> edge_states_;
+    std::optional<size_t> initial_best_edge_index_;
+    bool is_leader_flipped_ = false;
   };
 
-  // Resets cross-move state for a new game.
-  void Reset() { saved_time_ms_ = 0; }
+  TimeManager();
 
-  // Allocates a budget for one search.
+  // Resets cross-move state for a new game.
+  void Reset();
+
+  // Allocates a budget for one search without mutating cross-move state;
+  // state updates commit only when MoveBudget::Finish() is called.
   // `game_ply`: 0-based ply of the root position.
-  // `is_first_move_of_game`: true when starting with an empty search graph,
-  // adding a first-move and opening-book bonus to build an initial tree.
   MoveBudget StartMove(Config config, const GoParams& params,
                        bool is_black_to_move, int game_ply,
-                       bool is_first_move_of_game,
                        Clock::time_point start_time);
 
  private:
-  // Unused time banked from earlier clock-budgeted moves in the current game.
-  int64_t saved_time_ms_ = 0;
+  void UpdateEmaNps(uint64_t visits_completed_count, int64_t elapsed_ms);
+
+  bool is_first_move_of_game_ = true;
+  double log_pace_ = 0.0;
+  double ema_nps_ = 0.0;
 };
 
 }  // namespace lc5

@@ -80,7 +80,7 @@ class SearchSession {
   void DrainCompletedBatches(bool is_blocking);
   void FinishCompletedBatch(std::unique_ptr<GatheredBatch> batch);
   void CancelBatchLeaves(GatheredBatch& batch);
-  void RecordCompletedVisits(uint64_t delta_count);
+  void RecordCompletedVisits(uint64_t delta_count, bool is_batch_complete);
 
   // Stop / budget transitions.
   bool IsStopping() const {
@@ -90,15 +90,16 @@ class SearchSession {
   void CapNodeLimit(uint64_t cap);
 
   // Controller helpers.
-  bool ShouldStop(const NodeSummary& root,
-                  std::chrono::steady_clock::time_point now,
-                  std::optional<uint64_t> remaining_visits) const;
+  bool ShouldStop(const NodeSummary& root, uint64_t visits_completed_count,
+                  const TimeManager::BudgetUpdate& budget_update) const;
   void MaybeOutputInfo(const NodeSummary& root,
                        std::chrono::steady_clock::time_point now,
                        std::chrono::steady_clock::time_point& next_info);
   std::chrono::steady_clock::time_point NextWakeup(
       std::chrono::steady_clock::time_point now,
-      std::chrono::steady_clock::time_point next_info) const;
+      std::chrono::steady_clock::time_point next_info,
+      const std::optional<std::chrono::steady_clock::time_point>& next_deadline)
+      const;
   void RespondBestMove();
   ThinkingInfo BuildThinkingInfo(bool is_final) const;
 
@@ -120,7 +121,6 @@ class SearchSession {
   std::atomic<uint64_t> node_limit_{0};
   std::atomic<uint64_t> estimated_remaining_playouts_{kUnlimitedPlayouts};
   ControllerSignal controller_signal_;
-  std::optional<std::chrono::steady_clock::time_point> first_visit_time_;
   int last_depth_ = 0;
   int last_seldepth_ = 0;
   Move last_best_move_{};
