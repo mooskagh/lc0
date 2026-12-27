@@ -70,7 +70,7 @@ Settings::Resolved TestSettings() {
 
 std::unique_ptr<SearchAlgorithm> MakeTestEngine(
     std::string_view policy = "puct", bool sticky_endgames = false,
-    int history_key_length = 7) {
+    int history_key_length = 7, int rule50_key_threshold = 0) {
   OptionsParser parser;
   Settings::Populate(&parser);
   PopulatePolicyOptions(&parser);
@@ -81,6 +81,8 @@ std::unique_ptr<SearchAlgorithm> MakeTestEngine(
   parser.SetUciOption("FpuValue", "0");
   parser.SetUciOption("StickyEndgames", sticky_endgames ? "true" : "false");
   parser.SetUciOption("HistoryKeyLength", std::to_string(history_key_length));
+  parser.SetUciOption("Rule50KeyThreshold",
+                      std::to_string(rule50_key_threshold));
   auto engine = MakeSearchAlgorithm(policy);
   engine->Configure(parser.GetOptionsDict(), {.has_mlh = true,
                                               .has_wdl = true,
@@ -2472,6 +2474,199 @@ TEST(Lc5SearchTest, CollisionScalingMatchesDagClassicCurve) {
                                             .scaling_power = 1.0f};
   EXPECT_EQ(negative_start.MaxVisitsFor(0), 1);
   EXPECT_EQ(negative_start.MaxVisitsFor(50), 51);
+}
+
+TEST(Lc5SearchTest, SettingsRule50KeyThresholdDefaultsAndOverrides) {
+  {
+    OptionsParser parser;
+    Settings::Populate(&parser);
+    Settings settings(parser.GetOptionsDict());
+    EXPECT_EQ(settings.rule50_key_threshold(), 60);
+  }
+  for (const int threshold : {0, 48, 100}) {
+    SCOPED_TRACE(threshold);
+    OptionsParser parser;
+    Settings::Populate(&parser);
+    parser.SetUciOption("Rule50KeyThreshold", std::to_string(threshold));
+    Settings settings(parser.GetOptionsDict());
+    EXPECT_EQ(settings.rule50_key_threshold(), threshold);
+  }
+}
+
+TEST(Lc5SearchTest, Rule50KeyThresholdMergesTranspositionsAndSharesVisits) {
+  // Two move orders from startpos reach the exact same board with different
+  // rule50 plies:
+  //   Path A: 1. e4 Nf6 2. Nc3 (rule50 = 2)
+  //   Path B: 1. Nc3 Nf6 2. e4 (rule50 = 0)
+  const Move e2e4 = Move::White({kFileE, kRank2}, {kFileE, kRank4});
+  const Move b1c3 = Move::White({kFileB, kRank1}, {kFileC, kRank3});
+  Move g8f6 = Move::White({kFileG, kRank8}, {kFileF, kRank6});
+  g8f6.Flip();
+
+  PositionHistory h_root;
+  h_root.Reset(Position::FromFen(ChessBoard::kStartposFen));
+  PositionHistory h_e4 = h_root;
+  h_e4.Append(e2e4);
+  PositionHistory h_e4_nf6 = h_e4;
+  h_e4_nf6.Append(g8f6);
+  PositionHistory h_path_a = h_e4_nf6;
+  h_path_a.Append(b1c3);
+  ASSERT_EQ(h_path_a.Last().GetRule50Ply(), 2);
+
+  PositionHistory h_nc3 = h_root;
+  h_nc3.Append(b1c3);
+  PositionHistory h_nc3_nf6 = h_nc3;
+  h_nc3_nf6.Append(g8f6);
+  PositionHistory h_path_b = h_nc3_nf6;
+  h_path_b.Append(e2e4);
+  ASSERT_EQ(h_path_b.Last().GetRule50Ply(), 0);
+  ASSERT_EQ(h_path_a.Last().GetBoard(), h_path_b.Last().GetBoard());
+
+  struct RunResult {
+    NodeKey key_a{};
+    NodeKey key_b{};
+    NodeSummary summary_a{};
+    NodeSummary summary_b{};
+    size_t graph_size = 0;
+    size_t backend_inputs = 0;
+  };
+  const auto run_with_threshold = [&](int threshold, int64_t nodes,
+                                      int minibatch_size) -> RunResult {
+    auto engine = MakeTestEngine("puct-dag", /*sticky_endgames=*/false,
+                                 /*history_key_length=*/0, threshold);
+    const VisitOrigin root{.key = MakeNodeKey(h_root, 0, threshold),
+                           .history = h_root};
+    // Narrow the top 2 plies to the exact two transposing move orders so all
+    // visits flow through Path A and Path B.
+    EXPECT_TRUE(SeedNode(
+        *engine, root.key, {.moves = {e2e4, b1c3}, .priors = {0.5f, 0.5f}},
+        MakeReachabilityFingerprint(h_root.Last().GetBoard())));
+    EXPECT_TRUE(SeedNode(
+        *engine, MakeNodeKey(h_e4, 0, threshold),
+        {.moves = {g8f6}, .priors = {1.0f}},
+        MakeReachabilityFingerprint(h_e4.Last().GetBoard())));
+    EXPECT_TRUE(SeedNode(
+        *engine, MakeNodeKey(h_e4_nf6, 0, threshold),
+        {.moves = {b1c3}, .priors = {1.0f}},
+        MakeReachabilityFingerprint(h_e4_nf6.Last().GetBoard())));
+    EXPECT_TRUE(SeedNode(
+        *engine, MakeNodeKey(h_nc3, 0, threshold),
+        {.moves = {g8f6}, .priors = {1.0f}},
+        MakeReachabilityFingerprint(h_nc3.Last().GetBoard())));
+    EXPECT_TRUE(SeedNode(
+        *engine, MakeNodeKey(h_nc3_nf6, 0, threshold),
+        {.moves = {e2e4}, .priors = {1.0f}},
+        MakeReachabilityFingerprint(h_nc3_nf6.Last().GetBoard())));
+
+    ControlledBackend backend;
+    RecordingResponder responder;
+    auto settings = TestSettings();
+    settings.minibatch_size = minibatch_size;
+    SearchSession session(
+        engine.get(), &backend, &responder, settings, TimeManager::MoveBudget{},
+        root, GoParams{.nodes = nodes}, std::chrono::steady_clock::now());
+    session.Start();
+    session.Wait();
+
+    const NodeKey key_a = MakeNodeKey(h_path_a, 0, threshold);
+    const NodeKey key_b = MakeNodeKey(h_path_b, 0, threshold);
+    const NodeSummary summary_a = engine->GetNodeSummary(key_a);
+    const NodeSummary summary_b = engine->GetNodeSummary(key_b);
+    const size_t graph_size = engine->GetGraphSize();
+
+    // Evicting unreachable nodes from the root must keep the transposed node(s)
+    // alive!
+    const std::atomic<bool> is_stopping{false};
+    EXPECT_EQ(
+        engine
+            ->EvictUnreachable(
+                root.key, MakeReachabilityFingerprint(h_root.Last().GetBoard()),
+                is_stopping)
+            .evicted_count,
+        0u);
+    EXPECT_TRUE(engine->GetNodeSummary(key_a).materialized);
+    EXPECT_TRUE(engine->GetNodeSummary(key_b).materialized);
+
+    // Changing Rule50KeyThreshold via Configure must clear the graph.
+    OptionsParser parser;
+    Settings::Populate(&parser);
+    PopulatePolicyOptions(&parser);
+    parser.SetUciOption("HistoryKeyLength", "0");
+    parser.SetUciOption("Rule50KeyThreshold",
+                        std::to_string(threshold == 0 ? 60 : 0));
+    engine->Configure(parser.GetOptionsDict(), backend.GetAttributes());
+    EXPECT_EQ(engine->GetGraphSize(), 0u);
+
+    ExpectNoLeakedReservations(*engine);
+    return {.key_a = key_a,
+            .key_b = key_b,
+            .summary_a = summary_a,
+            .summary_b = summary_b,
+            .graph_size = graph_size,
+            .backend_inputs = backend.inputs.load()};
+  };
+
+  // With 6 sequential visits (4 OOO refreshes on pre-inserted ply 1-2 edges,
+  // then 1 visit per move order to ply 3), threshold = 60 merges both move
+  // orders into 1 ply-3 node (1 NN eval, 6 graph nodes), while threshold = 0
+  // creates 2 separate ply-3 nodes (2 NN evals, 7 graph nodes).
+  const RunResult merged_6 = run_with_threshold(60, /*nodes=*/6,
+                                                /*minibatch_size=*/1);
+  const RunResult legacy_6 = run_with_threshold(0, /*nodes=*/6,
+                                                /*minibatch_size=*/1);
+  EXPECT_EQ(merged_6.key_a, merged_6.key_b);
+  EXPECT_NE(legacy_6.key_a, legacy_6.key_b);
+  EXPECT_EQ(merged_6.graph_size, 6u);
+  EXPECT_EQ(legacy_6.graph_size, 7u);
+  EXPECT_EQ(merged_6.backend_inputs, 1u);
+  EXPECT_EQ(legacy_6.backend_inputs, 2u);
+
+  // Over 40 visits, the merged node pools visits from both move orders.
+  const RunResult merged_40 = run_with_threshold(60, /*nodes=*/40,
+                                                 /*minibatch_size=*/4);
+  const RunResult legacy_40 = run_with_threshold(0, /*nodes=*/40,
+                                                 /*minibatch_size=*/4);
+  ASSERT_TRUE(merged_40.summary_a.materialized);
+  ASSERT_TRUE(legacy_40.summary_a.materialized);
+  ASSERT_TRUE(legacy_40.summary_b.materialized);
+  EXPECT_GT(merged_40.summary_a.visits, legacy_40.summary_a.visits);
+  EXPECT_GT(merged_40.summary_a.visits, legacy_40.summary_b.visits);
+}
+
+TEST(Lc5SearchTest, Rule50DrawBoundaryExactAboveDefaultThreshold) {
+  // With default Rule50KeyThreshold (60), ply 99 -> 100 stays exact and proves
+  // the 50-move draw cleanly under StickyEndgames.
+  PositionHistory h_root;
+  h_root.Reset(Position::FromFen("4k3/8/8/8/8/8/3R4/4K3 w - - 99 60"));
+  const Move ke1f1 = Move::White({kFileE, kRank1}, {kFileF, kRank1});
+  PositionHistory h_draw = h_root;
+  h_draw.Append(ke1f1);
+  ASSERT_EQ(h_draw.Last().GetRule50Ply(), 100);
+
+  constexpr int kDefaultThreshold = 60;
+  const VisitOrigin root{.key = MakeNodeKey(h_root, 0, kDefaultThreshold),
+                         .history = h_root};
+  const NodeKey draw_key = MakeNodeKey(h_draw, 0, kDefaultThreshold);
+  EXPECT_NE(root.key, draw_key);
+
+  auto engine = MakeTestEngine("puct-dag", /*sticky_endgames=*/true,
+                               /*history_key_length=*/0, kDefaultThreshold);
+  ASSERT_TRUE(
+      SeedNode(*engine, root.key, {.moves = {ke1f1}, .priors = {1.0f}}));
+  ControlledBackend backend;
+  RecordingResponder responder;
+  SearchSession session(engine.get(), &backend, &responder, TestSettings(),
+                        TimeManager::MoveBudget{}, root,
+                        GoParams{.nodes = 100, .infinite = true},
+                        std::chrono::steady_clock::now());
+  session.Start();
+  session.Wait();
+
+  EXPECT_TRUE(engine->GetNodeSummary(draw_key).materialized);
+  EXPECT_TRUE(engine->GetNodeSummary(draw_key).decided);
+  EXPECT_TRUE(engine->GetNodeSummary(root.key).decided);
+  ExpectLegalBestmove(responder, root);
+  ExpectNoLeakedReservations(*engine);
 }
 
 }  // namespace

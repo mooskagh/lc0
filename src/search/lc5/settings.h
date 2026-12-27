@@ -63,6 +63,8 @@ class Settings {
 
   // Earlier positions hashed into a NodeKey.
   int history_key_length() const { return history_key_length_; }
+  // Rule50 plies strictly below this threshold normalize to 0 in a NodeKey.
+  int rule50_key_threshold() const { return rule50_key_threshold_; }
   int64_t move_overhead_ms() const { return move_overhead_ms_; }
   float smart_pruning_factor() const { return smart_pruning_factor_; }
   bool is_abort_round_on_ooo() const { return is_abort_round_on_ooo_; }
@@ -70,6 +72,7 @@ class Settings {
  private:
   Resolved configured_;  // As set by the user; zero sizes are automatic.
   int history_key_length_;
+  int rule50_key_threshold_;
   int64_t move_overhead_ms_;
   float smart_pruning_factor_;
   bool is_abort_round_on_ooo_;

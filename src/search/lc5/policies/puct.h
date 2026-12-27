@@ -168,6 +168,7 @@ struct PuctPolicy {
     float weight = 1.0f;
     float minimax_q = 0.0f;
     bool is_repetition = false;
+    bool is_rule50_crossing = false;
   };
 
   // Builds a newly materialized node's initial statistics and bounds from
@@ -244,6 +245,17 @@ struct PuctPolicy {
               .minimax_q = 0.0f,
               .is_repetition = true};
     return true;
+  }
+  // Clears rule50-dependent bounds (draw/partial bounds that could originate
+  // from kRule50) and marks the backup incremental when stepping from an
+  // exact-keyed child (`rule50 >= threshold`) into a merged parent
+  // (`rule50 < threshold`). Proven mate bounds (`{1, 1}` / `{-1, -1}`) are
+  // rule50-independent and remain valid at all lower rule50 plies.
+  static void ApplyRule50ThresholdCrossing(BackupValue& backup) {
+    if (!backup.bounds.Proven() || backup.bounds.lower == 0) {
+      backup.bounds = {};
+    }
+    backup.is_rule50_crossing = true;
   }
 
   using BatchEdgePick = lc5::BatchEdgePick<Self>;

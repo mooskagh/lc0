@@ -207,7 +207,7 @@ struct PuctDag : PuctPolicy<PuctDag> {
                                        const Params& params) {
     const bool is_uw_enabled = params.uncertainty_weighting.enabled;
     const bool is_minimax_enabled = params.implicit_minimax.alpha > 0.0f;
-    if (backup.is_repetition ||
+    if (backup.is_repetition || backup.is_rule50_crossing ||
         (edge_stats.visits > 0 &&
          backup.child_visits <= std::max<uint32_t>(1, edge_stats.visits / 2))) {
       if (is_uw_enabled) {

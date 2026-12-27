@@ -1772,6 +1772,138 @@ TEST(Lc5GraphTest, NodeMoveConstructsDirectlyWithoutDefaultOrMoveAssignStats) {
   EXPECT_TRUE(src.tried().empty());
 }
 
+TEST(Lc5GraphTest, MakeNodeKeyRule50ThresholdNormalization) {
+  const auto history_at_rule50 = [](int rule50_ply) {
+    PositionHistory history;
+    history.Reset(Position::FromFen("4k3/8/8/8/8/8/4R3/4K3 w - - " +
+                                    std::to_string(rule50_ply) + " 50"));
+    return history;
+  };
+
+  // Threshold 0 matches PositionHistory::HashLast bit-for-bit everywhere.
+  for (const int rule50_ply : {0, 1, 10, 59, 60, 99, 100}) {
+    const PositionHistory history = history_at_rule50(rule50_ply);
+    for (const int hkl : {0, 7}) {
+      EXPECT_EQ(MakeNodeKey(history, hkl, /*rule50_key_threshold=*/0).hash,
+                history.HashLast(hkl + 1));
+    }
+  }
+
+  // Below threshold, all rule50 values normalize to the rule50 == 0 key.
+  const NodeKey key_r50_0 = MakeNodeKey(history_at_rule50(0), 0, 60);
+  EXPECT_EQ(key_r50_0.hash, history_at_rule50(0).HashLast(1));
+  for (const int rule50_ply : {1, 4, 12, 59}) {
+    EXPECT_EQ(MakeNodeKey(history_at_rule50(rule50_ply), 0, 60), key_r50_0);
+    EXPECT_NE(MakeNodeKey(history_at_rule50(rule50_ply), 0, 0), key_r50_0);
+  }
+
+  // At and above threshold, keys remain exact and match HashLast bit-for-bit.
+  for (const int rule50_ply : {60, 61, 99, 100}) {
+    const PositionHistory history = history_at_rule50(rule50_ply);
+    const NodeKey key = MakeNodeKey(history, 0, 60);
+    EXPECT_EQ(key.hash, history.HashLast(1));
+    EXPECT_NE(key, key_r50_0);
+  }
+  EXPECT_NE(MakeNodeKey(history_at_rule50(59), 0, 60),
+            MakeNodeKey(history_at_rule50(60), 0, 60));
+  EXPECT_NE(MakeNodeKey(history_at_rule50(60), 0, 60),
+            MakeNodeKey(history_at_rule50(61), 0, 60));
+  EXPECT_NE(MakeNodeKey(history_at_rule50(99), 0, 60),
+            MakeNodeKey(history_at_rule50(100), 0, 60));
+
+  // Threshold 100 (and values > 100, clamped to 100) still keeps kRule50
+  // (rule50 == 100) distinct from non-terminal rule50 plies.
+  for (const int threshold : {100, 150}) {
+    EXPECT_EQ(MakeNodeKey(history_at_rule50(99), 0, threshold),
+              MakeNodeKey(history_at_rule50(0), 0, threshold));
+    EXPECT_NE(MakeNodeKey(history_at_rule50(100), 0, threshold),
+              MakeNodeKey(history_at_rule50(0), 0, threshold));
+    EXPECT_EQ(MakeNodeKey(history_at_rule50(100), 0, threshold).hash,
+              history_at_rule50(100).HashLast(1));
+  }
+
+  // Transposition with different rule50 via move order:
+  // 1. e4 Nf6 2. Nc3 (r50 = 1) vs 1. Nc3 Nf6 2. e4 (r50 = 0).
+  const Move e2e4 = Move::White({kFileE, kRank2}, {kFileE, kRank4});
+  const Move b1c3 = Move::White({kFileB, kRank1}, {kFileC, kRank3});
+  Move g8f6 = Move::White({kFileG, kRank8}, {kFileF, kRank6});
+  g8f6.Flip();
+  PositionHistory h_a;
+  h_a.Reset(Position::FromFen(ChessBoard::kStartposFen));
+  h_a.Append(e2e4);
+  h_a.Append(g8f6);
+  h_a.Append(b1c3);
+  ASSERT_EQ(h_a.Last().GetRule50Ply(), 2);
+
+  PositionHistory h_b;
+  h_b.Reset(Position::FromFen(ChessBoard::kStartposFen));
+  h_b.Append(b1c3);
+  h_b.Append(g8f6);
+  h_b.Append(e2e4);
+  ASSERT_EQ(h_b.Last().GetRule50Ply(), 0);
+  ASSERT_EQ(h_a.Last().GetBoard(), h_b.Last().GetBoard());
+
+  EXPECT_NE(MakeNodeKey(h_a, 0, 0), MakeNodeKey(h_b, 0, 0));
+  EXPECT_EQ(MakeNodeKey(h_a, 0, 60), MakeNodeKey(h_b, 0, 60));
+  // Longer history_key_length still distinguishes different move orders.
+  EXPECT_NE(MakeNodeKey(h_a, 2, 60), MakeNodeKey(h_b, 2, 60));
+
+  // Repetition counts stay distinct even below rule50_key_threshold.
+  Position pos_rep0 = Position::FromFen("4k3/8/8/8/8/8/4R3/4K3 w - - 8 20");
+  Position pos_rep1 = pos_rep0;
+  pos_rep1.SetRepetitions(/*repetitions=*/1, /*cycle_length=*/4);
+  Position pos_rep2 = pos_rep0;
+  pos_rep2.SetRepetitions(/*repetitions=*/2, /*cycle_length=*/4);
+  PositionHistory h_rep0, h_rep1, h_rep2;
+  h_rep0.Reset(pos_rep0);
+  h_rep1.Reset(pos_rep1);
+  h_rep2.Reset(pos_rep2);
+  EXPECT_NE(MakeNodeKey(h_rep0, 0, 60), MakeNodeKey(h_rep1, 0, 60));
+  EXPECT_NE(MakeNodeKey(h_rep1, 0, 60), MakeNodeKey(h_rep2, 0, 60));
+  EXPECT_NE(MakeNodeKey(h_rep0, 0, 60), MakeNodeKey(h_rep2, 0, 60));
+}
+
+TEST(Lc5GraphTest, EvictionPreservesMergedRule50NodeWhileReachable) {
+  Graph graph;
+  PositionHistory h_r50_4;
+  h_r50_4.Reset(Position::FromFen("4k3/p7/8/8/8/8/P3R3/4K3 w - - 4 20"));
+  PositionHistory h_r50_12;
+  h_r50_12.Reset(Position::FromFen("4k3/p7/8/8/8/8/P3R3/4K3 w - - 12 24"));
+  const NodeKey merged_key = MakeNodeKey(h_r50_4, 0, 60);
+  ASSERT_EQ(merged_key, MakeNodeKey(h_r50_12, 0, 60));
+
+  const uint64_t fp_r50_4 =
+      MakeReachabilityFingerprint(h_r50_4.Last().GetBoard());
+  const uint64_t fp_r50_12 =
+      MakeReachabilityFingerprint(h_r50_12.Last().GetBoard());
+  EXPECT_EQ(fp_r50_4, fp_r50_12);
+
+  const NodeEval eval{.moves = {M(kFileA, kFileA)}, .priors = {1.0f}};
+  ASSERT_TRUE(graph.InsertNode(merged_key, eval, fp_r50_4));
+
+  // Sweeping from another position with the same pawn/material structure at a
+  // different rule50 ply must keep the merged node alive.
+  const std::atomic<bool> is_stopping{false};
+  const uint64_t fp_reachable_root =
+      FpOf("3k4/p7/8/8/8/8/P4R2/4K3 w - - 12 24");
+  EXPECT_EQ(
+      graph.EvictUnreachableNodes(NodeKey{999}, fp_reachable_root, is_stopping)
+          .evicted_count,
+      0u);
+  EXPECT_TRUE(HasNode(graph, merged_key));
+
+  // Once an irreversible pawn move occurs, the merged node becomes unreachable
+  // and is evicted cleanly.
+  const uint64_t fp_after_pawn_push =
+      FpOf("4k3/p7/8/8/P7/8/4R3/4K3 b - - 0 25");
+  EXPECT_EQ(graph
+                .EvictUnreachableNodes(NodeKey{999}, fp_after_pawn_push,
+                                       is_stopping)
+                .evicted_count,
+            1u);
+  EXPECT_FALSE(HasNode(graph, merged_key));
+}
+
 }  // namespace
 }  // namespace lczero::lc5
 
