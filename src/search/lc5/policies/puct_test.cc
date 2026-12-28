@@ -2771,17 +2771,11 @@ TEST(Lc5PuctTest, GatherBatchHandlesConcurrentRootBecomingInFlightCleanly) {
 }
 
 TEST(Lc5PuctTest, PriorDampingSuppressesConfirmedSuboptimalHighPriorEdge) {
-  // Edge 0 has high prior (0.7) and 20 visits, but Q = -0.30 (trails leader
-  // edge 1 with 40 visits and Q = 0.20 by 0.50 > margin 0.08).
-  // Without damping, edge 0's U = 1 * sqrt(60) * 0.7 / 21 ≈ 0.258 gives
-  // score ≈ -0.042, vs edge 1's U = sqrt(60) * 0.2 / 41 ≈ 0.038 -> 0.238,
-  // and edge 2 (untried, prior 0.1, fpu 0.0) -> U ≈ 0.775 -> 0.775.
-  // Use fpu = -0.50 so untried edges don't interfere and compare edge 0 vs 1:
-  // With cpuct = 2.0, sqrt(60) ≈ 7.746:
+  // With cpuct = 2.0, fpu = -0.5, sqrt(60) ≈ 7.746:
   //   Edge 0 (p=0.80, n=20, Q=-0.30): U = 2*7.746*0.80/21 = 0.590 -> score 0.290
   //   Edge 1 (p=0.15, n=40, Q=+0.20): U = 2*7.746*0.15/41 = 0.057 -> score 0.257
-  // Without damping, edge 0 beats edge 1. With damping, edge 0 is heavily
-  // damped and edge 1 is renormalized up, so edge 1 wins.
+  // Without damping, edge 0 beats edge 1. With damping, edge 0 trails leader
+  // edge 1 by 0.50 > margin 0.08, so edge 0 is damped and edge 1 wins.
   const Node node = MakeNode(
       {.visits = 61, .q = 0.0f},
       {MakeEdge(kFileA, 0.80f), MakeEdge(kFileB, 0.15f),
@@ -2800,42 +2794,59 @@ TEST(Lc5PuctTest, PriorDampingSuppressesConfirmedSuboptimalHighPriorEdge) {
 }
 
 TEST(Lc5PuctTest, PriorDampingRespectsDeadZoneMarginAndMinVisits) {
-  // Same setup as above, except edge 0's Q gap (0.20 - 0.14 = 0.06) is within
-  // the dead-zone margin (0.08), so edge 0 must remain untouched and win.
+  // Edge 0's Q gap (0.20 - 0.14 = 0.06) is within margin 0.08, so edge 0 stays
+  // untouched and beats leader edge 1. Lowering margin to 0.0 crosses the
+  // threshold and flips the pick to edge 1.
   const Node within_margin = MakeNode(
       {.visits = 61, .q = 0.15f},
       {MakeEdge(kFileA, 0.80f), MakeEdge(kFileB, 0.15f),
        MakeEdge(kFileC, 0.05f)},
       {{.visits = 20, .q = 0.14f}, {.visits = 40, .q = 0.20f}});
 
-  PuctParams params = TestParams();
-  params.cpuct = 2.0f;
-  params.fpu_value = -0.5f;
-  params.prior_damping.beta = 8.0f;
-  params.prior_damping.margin = 0.08f;
-  params.prior_damping.min_visits = 8;
-  EXPECT_EQ(PickOneEdge(within_margin, params), 0u);
+  PuctParams margin_params = TestParams();
+  margin_params.cpuct = 0.3f;
+  margin_params.fpu_value = -0.5f;
+  margin_params.prior_damping = {.beta = 20.0f,
+                                 .margin = 0.08f,
+                                 .min_visits = 8,
+                                 .ramp_k = 0.0f,
+                                 .floor = 0.05f};
+  EXPECT_EQ(PickOneEdge(within_margin, margin_params), 0u);
 
-  // When suboptimal edge has visits <= min_visits (8), damping does not fire
-  // even for a huge Q gap (0.20 - (-0.30) = 0.50).
+  PuctParams zero_margin = margin_params;
+  zero_margin.prior_damping.margin = 0.0f;
+  EXPECT_EQ(PickOneEdge(within_margin, zero_margin), 1u);
+
+  // When edge 0 has visits <= min_visits (8), damping does not fire even for a
+  // 0.50 Q gap. Lowering min_visits to 7 crosses the threshold and flips to 1.
   const Node below_min_visits = MakeNode(
       {.visits = 49, .q = 0.10f},
       {MakeEdge(kFileA, 0.80f), MakeEdge(kFileB, 0.15f),
        MakeEdge(kFileC, 0.05f)},
       {{.visits = 8, .q = -0.30f}, {.visits = 40, .q = 0.20f}});
-  EXPECT_EQ(PickOneEdge(below_min_visits, params), 0u);
+
+  PuctParams min_visits_params = TestParams();
+  min_visits_params.cpuct = 1.0f;
+  min_visits_params.fpu_value = -0.5f;
+  min_visits_params.prior_damping = {.beta = 8.0f,
+                                     .margin = 0.08f,
+                                     .min_visits = 8,
+                                     .ramp_k = 0.0f,
+                                     .floor = 0.05f};
+  EXPECT_EQ(PickOneEdge(below_min_visits, min_visits_params), 0u);
+
+  PuctParams lower_min_visits = min_visits_params;
+  lower_min_visits.prior_damping.min_visits = 7;
+  EXPECT_EQ(PickOneEdge(below_min_visits, lower_min_visits), 1u);
 }
 
 TEST(Lc5PuctTest, PriorDampingRenormalizesSiblingsAboveMinVisitsNotUntried) {
-  // Edge 0 (p=0.80, n=30, Q=-0.80) gets heavily damped, creating ~0.75 damped
-  // mass -> renorm factor = 2.5 (capped).
-  // Edge 1 (leader, p=0.10, n=40, Q=0.20) gets boosted by 2.5x -> eff p=0.25.
-  // Edge 2 (tried, n=8 == min_visits, p=0.05, Q=0.15) also gets 2.5x (>= min).
-  // Edge 3 (untried, n=0, p=0.05, fpu=0.10) is NOT boosted.
-  // Without renorm, edge 3's U = 1 * sqrt(78) * 0.05 / 1 = 0.442 -> 0.542.
-  // Edge 2's U without renorm = sqrt(78) * 0.05 / 9 = 0.049 -> 0.199.
-  // Compare edge 1 (leader) vs edge 2 (sibling at min_visits) with high cpuct
-  // and fpu = -1.0, and check multi-visit batch split changes when damped.
+  // Edge 0 (p=0.80, n=30, Q=-0.80) is heavily damped, giving capped renorm 2.5.
+  // Edge 1 (leader, p=0.10, n=40, Q=0.20) and edge 2 (n=8 == min_visits,
+  // p=0.05, Q=0.15) are both renormalized up by 2.5x.
+  // Edge 3 (untried, p=0.05, fpu=-0.25) is NOT renormalized: unboosted it
+  // scores 0.192 (below edges 1 and 2), whereas an erroneous 2.5x boost would
+  // raise it to 0.854 and capture the batch.
   const Node node = MakeNode(
       {.visits = 79, .q = 0.0f},
       {MakeEdge(kFileA, 0.80f), MakeEdge(kFileB, 0.10f),
@@ -2846,25 +2857,110 @@ TEST(Lc5PuctTest, PriorDampingRenormalizesSiblingsAboveMinVisitsNotUntried) {
 
   PuctParams params = TestParams();
   params.cpuct = 1.0f;
-  params.fpu_value = -1.0f;
+  params.fpu_value = -0.25f;
   params.prior_damping = {.beta = 20.0f,
                           .margin = 0.05f,
                           .min_visits = 8,
                           .ramp_k = 0.0f,
                           .floor = 0.05f};
 
+  // Baseline with damping disabled: all 10 visits go to edge 1; edge 2 is not
+  // picked without renormalization.
+  PuctParams baseline = params;
+  baseline.prior_damping.beta = 0.0f;
+  std::vector<TestPolicy::BatchEdgePick> baseline_picks;
+  int baseline_limit = std::numeric_limits<int>::max();
+  TestPolicy::PickEdgesForBatch(node, baseline, /*visits_to_distribute=*/10,
+                                baseline_limit,
+                                std::numeric_limits<uint64_t>::max(),
+                                baseline_picks);
+  ASSERT_EQ(baseline_picks.size(), 1u);
+  EXPECT_EQ(baseline_picks[0].edge_index, 1u);
+  EXPECT_EQ(baseline_picks[0].visit_count, 10);
+
+  // With damping enabled: sibling edge 2 (visits == min_visits) receives visits
+  // via renormalization, while damped edge 0 and untried edge 3 receive none.
   std::vector<TestPolicy::BatchEdgePick> damped_picks;
   int damped_limit = std::numeric_limits<int>::max();
   TestPolicy::PickEdgesForBatch(node, params, /*visits_to_distribute=*/10,
                                 damped_limit,
                                 std::numeric_limits<uint64_t>::max(),
                                 damped_picks);
-  ASSERT_FALSE(damped_picks.empty());
-  // Leader edge 1 should receive the bulk of the batch; edge 0 should not be
-  // picked at all over 10 visits.
-  EXPECT_EQ(damped_picks[0].edge_index, 1u);
-  EXPECT_FALSE(absl::c_any_of(
+  EXPECT_TRUE(absl::c_any_of(damped_picks, [](const auto& p) {
+    return p.edge_index == 1u && p.visit_count > 0;
+  }));
+  EXPECT_TRUE(absl::c_any_of(damped_picks, [](const auto& p) {
+    return p.edge_index == 2u && p.visit_count > 0;
+  }));
+  EXPECT_TRUE(absl::c_none_of(
       damped_picks, [](const auto& p) { return p.edge_index == 0u; }));
+  EXPECT_TRUE(absl::c_none_of(
+      damped_picks, [](const auto& p) { return p.edge_index == 3u; }));
+}
+
+TEST(Lc5PuctTest, PriorDampingLeaderSkipsProvenLossesUnderStickyEndgames) {
+  // Edge 2 is the most-visited edge (50 visits) but is a proven loss. Under
+  // sticky_endgames = true, leader selection must skip edge 2 and use edge 1
+  // (40 visits, Q = 0.20) so suboptimal edge 0 (20 visits, Q = -0.30) is damped
+  // and edge 1 wins. Without damping (or with sticky_endgames = false, where
+  // edge 2's Q = -1.0 becomes the leader), edge 0 wins.
+  Node node = MakeBoundedNode(
+      4, {GameResultBounds{}, GameResultBounds{}, kLoss},
+      {0.70f, 0.15f, 0.10f, 0.05f});
+  node.stats.visits = 111;
+  node.tried_stats(0).visits = 20;
+  node.tried_stats(0).q = -0.30f;
+  node.tried_stats(1).visits = 40;
+  node.tried_stats(1).q = 0.20f;
+  node.tried_stats(2).visits = 50;
+  node.tried_stats(2).q = -1.0f;
+
+  PuctParams params = TestParams();
+  params.cpuct = 2.0f;
+  params.fpu_value = -1.0f;
+  params.sticky_endgames = true;
+  params.prior_damping.beta = 8.0f;
+
+  PuctParams no_damping = params;
+  no_damping.prior_damping.beta = 0.0f;
+  EXPECT_EQ(PickOneEdge(node, no_damping), 0u);
+
+  PuctParams no_sticky = params;
+  no_sticky.sticky_endgames = false;
+  EXPECT_EQ(PickOneEdge(node, no_sticky), 0u);
+
+  EXPECT_EQ(PickOneEdge(node, params), 1u);
+
+  // When all tried edges are proven losses, leader selection cleanly skips
+  // damping and selection still succeeds.
+  Node all_lost = MakeBoundedNode(2, {kLoss, kLoss}, {0.7f, 0.3f});
+  all_lost.stats.visits = 61;
+  all_lost.tried_stats(0).visits = 20;
+  all_lost.tried_stats(1).visits = 40;
+  EXPECT_EQ(PickOneEdge(all_lost, params), 0u);
+}
+
+TEST(Lc5PuctTest, PriorDampingLeaderBreaksEqualVisitTiesByHigherStickyQ) {
+  // Edges 0 and 1 are tied at 20 visits; edge 0 has lower index and higher
+  // prior (0.85, Q = -0.20), while edge 1 has higher Q (0.10, Q = +0.20).
+  // Without damping, edge 0 outscores edge 1. With damping, breaking the
+  // equal-visit tie by higher StickyQ picks edge 1 as leader, damps edge 0,
+  // and flips the pick to edge 1.
+  const Node node = MakeNode(
+      {.visits = 41, .q = 0.0f},
+      {MakeEdge(kFileA, 0.85f), MakeEdge(kFileB, 0.10f),
+       MakeEdge(kFileC, 0.05f)},
+      {{.visits = 20, .q = -0.20f}, {.visits = 20, .q = 0.20f}});
+
+  PuctParams disabled = TestParams();
+  disabled.cpuct = 2.0f;
+  disabled.fpu_value = -1.0f;
+  disabled.prior_damping.beta = 0.0f;
+  EXPECT_EQ(PickOneEdge(node, disabled), 0u);
+
+  PuctParams enabled = disabled;
+  enabled.prior_damping.beta = 8.0f;
+  EXPECT_EQ(PickOneEdge(node, enabled), 1u);
 }
 
 }  // namespace

@@ -293,9 +293,13 @@ void PuctPolicy<Self>::PickEdgesForBatch(
     if (visits > 0) {
       completed_children_visits += visits;
       visited_policy += static_cast<float>(edges[i].prior);
-      if (visits > leader_visits_count) {
-        leader_visits_count = visits;
-        leader_q = StickyQ(tried[i].stats, params);
+      if (!IsProvenLoss(tried[i].stats, params)) {
+        const float q = StickyQ(tried[i].stats, params);
+        if (visits > leader_visits_count ||
+            (visits == leader_visits_count && q > leader_q)) {
+          leader_visits_count = visits;
+          leader_q = q;
+        }
       }
     }
   }
@@ -327,7 +331,7 @@ void PuctPolicy<Self>::PickEdgesForBatch(
           std::fill_n(edge_prior_scale.begin(), tried_count, 1.0f);
           is_prior_damped = true;
         }
-        edge_prior_scale[i] *= mult;
+        edge_prior_scale[i] = mult;
       }
     }
     if (is_prior_damped && damped_mass > 1e-4f) {
