@@ -1292,15 +1292,6 @@ if get_option('gtest')
         dependencies: gtest),
       args: '--gtest_output=xml:lc5_time_manager_test.xml', timeout: 90)
 
-    test('Lc5Settings',
-      executable('lc5_settings_test',
-        'src/search/lc5/settings_test.cc',
-        'src/search/lc5/settings.cc',
-        pb_files,
-        include_directories: includes, link_with: lc0_lib,
-        dependencies: gtest),
-      args: '--gtest_output=xml:lc5_settings_test.xml', timeout: 90)
-
     test('Lc5Puct',
       executable('lc5_puct_test',
         'src/search/lc5/policies/puct_test.cc',
