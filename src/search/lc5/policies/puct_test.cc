@@ -2762,7 +2762,7 @@ TEST(Lc5PuctTest, Rule50ThresholdCrossingPreventsGhiPoisoningAndSpin) {
     // Pre-insert single-edge chain root -> child; leaf is kRule50 terminal.
     // Give root a non-zero initial eval so we can distinguish an unproven
     // blended root from a snapped proven draw via FillThinkingInfo.
-    ASSERT_TRUE(engine->InsertNode(root.key, {.value = {.q = 0.5f, .d = 0.0f},
+    ASSERT_TRUE(engine->InsertNode(root.key, {.leaf = {.q = 0.5f, .d = 0.0f},
                                               .moves = {ke1f1},
                                               .priors = {1.0f}}));
     ASSERT_TRUE(
@@ -2821,7 +2821,7 @@ TEST(Lc5PuctTest, Rule50ThresholdCrossingPreventsGhiPoisoningAndSpin) {
                            .history = h_root};
     const NodeKey child_key = MakeNodeKey(h_child, 0, kThreshold);
 
-    ASSERT_TRUE(engine->InsertNode(root.key, {.value = {.q = 0.5f, .d = 0.0f},
+    ASSERT_TRUE(engine->InsertNode(root.key, {.leaf = {.q = 0.5f, .d = 0.0f},
                                               .moves = {ke1f1},
                                               .priors = {1.0f}}));
     ASSERT_TRUE(
@@ -2899,7 +2899,8 @@ TEST(Lc5PuctTest, PuctDagProvenLossSwapDropsNodeQMonotonicallyAndSnapsOnProof) {
                                             {"FpuValue", "-0.9"},
                                             {"MovesLeft", "false"},
                                             {"StickyEndgames", "true"},
-                                            {"HistoryKeyLength", "0"}});
+                                            {"HistoryKeyLength", "0"},
+                                            {"Rule50KeyThreshold", "0"}});
   auto engine = MakeSearchAlgorithm("puct-dag");
   engine->Configure(parser.GetOptionsDict(), kMlh);
   Metrics metrics;
@@ -3030,7 +3031,8 @@ TEST(Lc5PuctTest, StickyLateNonProvenBackupCannotPoisonProvenDrawOrLossEdge) {
                                               {"FpuValue", "-0.9"},
                                               {"MovesLeft", "false"},
                                               {"StickyEndgames", "true"},
-                                              {"HistoryKeyLength", "0"}});
+                                              {"HistoryKeyLength", "0"},
+                                              {"Rule50KeyThreshold", "0"}});
     auto engine = MakeSearchAlgorithm(policy_name);
     engine->Configure(parser.GetOptionsDict(), kMlh);
     Metrics metrics;

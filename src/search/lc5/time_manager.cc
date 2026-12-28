@@ -363,7 +363,7 @@ TimeManager::MoveBudget::ComputeDifficultyMultiplier(
       second_index = i;
     }
   }
-  if (!best_index_opt) return 1.0;
+  if (!best_index_opt) return {};
   const size_t best_index = *best_index_opt;
   const uint32_t best_visits = tried_edges[best_index].visits;
   const uint32_t second_visits =
