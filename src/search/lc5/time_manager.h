@@ -181,9 +181,6 @@ class TimeManager {
     std::optional<Clock::time_point> first_visit_time_;
     std::vector<EdgeEmaState> edge_states_;
     std::optional<size_t> initial_best_edge_index_;
-    std::optional<size_t> tracked_leader_index_;
-    float leader_peak_ema_h3_ = 0.0f;
-    bool has_leader_peak_ema_ = false;
     bool is_leader_flipped_ = false;
   };
 

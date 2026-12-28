@@ -1141,6 +1141,42 @@ TEST(Lc5TimeManagerTest, StarvedRivalAndThirdMoveOverturnExtendAndSuspendSp) {
     EXPECT_EQ(u_third.remaining_visits_estimate, std::nullopt);
     EXPECT_TRUE(u_ctrl.remaining_visits_estimate.has_value());
   }
+
+  // 3. Monotonicity across rival_visit_ratio = 0.14 -> 0.16: surging rival
+  //    must NOT hit a cliff that contracts target_ms or snaps SP back on.
+  {
+    TimeManager manager;
+    CompleteFirstMove(manager, 200, 2000);
+    auto budget = manager.StartMove(kConfig, params, false, 30, kStart);
+    const std::array<RootEdgeSummary, 2> at_014 = {{
+        {.visits = 10'000, .wl = 0.10f, .d = 0.45f},
+        {.visits = 1'400, .wl = 0.30f, .d = 0.45f},
+    }};
+    const std::array<RootEdgeSummary, 2> at_016 = {{
+        {.visits = 10'000, .wl = 0.10f, .d = 0.45f},
+        {.visits = 1'600, .wl = 0.30f, .d = 0.45f},
+    }};
+    budget.Update({.visits_completed_count = 200,
+                   .batches_completed_count = 2,
+                   .root_edges_count = 20,
+                   .tried_edges = at_014},
+                  kStart + milliseconds(10));
+    const auto u_014 = budget.Update({.visits_completed_count = 11'400,
+                                      .batches_completed_count = 40,
+                                      .root_edges_count = 20,
+                                      .tried_edges = at_014},
+                                     kStart + milliseconds(300));
+    const auto u_016 = budget.Update({.visits_completed_count = 11'600,
+                                      .batches_completed_count = 42,
+                                      .root_edges_count = 20,
+                                      .tried_edges = at_016},
+                                     kStart + milliseconds(310));
+    EXPECT_FALSE(u_014.is_time_up);
+    EXPECT_FALSE(u_016.is_time_up);
+    EXPECT_EQ(u_014.remaining_visits_estimate, std::nullopt);
+    EXPECT_EQ(u_016.remaining_visits_estimate, std::nullopt);
+    EXPECT_GE(DeadlineMs(u_016.next_deadline), DeadlineMs(u_014.next_deadline));
+  }
 }
 
 TEST(Lc5TimeManagerTest, NoiseFloorPreventsFalseStarvedOverturnPanic) {
@@ -1351,6 +1387,46 @@ TEST(Lc5TimeManagerTest, LeaderCollapseTriggersPanicAndSelfClearsOnRecoveryOrSwa
                                        .tried_edges = dropped},
                                       kStart + milliseconds(20));
     EXPECT_LE(DeadlineMs(update.next_deadline), 300);  // 500 - 200 overhead.
+  }
+
+  // 4. Early batch-1 optimism (+0.25 at 100v) that quickly corrects to 0.00
+  //    triggers collapse panic transiently during the drop, then self-clears
+  //    once cumulative WL catches up to EMA (not permanently stuck in panic).
+  {
+    TimeManager manager;
+    CompleteFirstMove(manager, 200, 2000);
+    auto budget = manager.StartMove(kConfig, params, false, 30, kStart);
+    const std::array<RootEdgeSummary, 2> optimistic_batch1 = {{
+        {.visits = 100, .wl = 0.25f, .d = 0.45f},
+        {.visits = 20, .wl = -0.30f, .d = 0.45f},
+    }};
+    const std::array<RootEdgeSummary, 2> corrected_drop = {{
+        {.visits = 300, .wl = 0.00f, .d = 0.45f},  // v_batch = -0.125
+        {.visits = 30, .wl = -0.30f, .d = 0.45f},
+    }};
+    const std::array<RootEdgeSummary, 2> stabilized = {{
+        {.visits = 1500, .wl = 0.00f, .d = 0.45f},  // v_batch = 0.00
+        {.visits = 50, .wl = -0.30f, .d = 0.45f},
+    }};
+    budget.Update({.visits_completed_count = 120,
+                   .batches_completed_count = 1,
+                   .root_edges_count = 20,
+                   .tried_edges = optimistic_batch1},
+                  kStart + milliseconds(10));
+    const auto u_drop = budget.Update({.visits_completed_count = 330,
+                                       .batches_completed_count = 3,
+                                       .root_edges_count = 20,
+                                       .tried_edges = corrected_drop},
+                                      kStart + milliseconds(300));
+    EXPECT_FALSE(u_drop.is_time_up);
+    EXPECT_EQ(u_drop.remaining_visits_estimate, std::nullopt);
+    const auto u_stable = budget.Update({.visits_completed_count = 1550,
+                                         .batches_completed_count = 12,
+                                         .root_edges_count = 20,
+                                         .tried_edges = stabilized},
+                                        kStart + milliseconds(350));
+    EXPECT_FALSE(u_stable.is_time_up);
+    EXPECT_TRUE(u_stable.remaining_visits_estimate.has_value());
   }
 }
 
