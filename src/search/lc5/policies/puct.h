@@ -85,6 +85,13 @@ struct PuctParams {
   // Use proven bounds in selection, the move choice, early stopping and
   // mate scores. Bounds are tracked either way.
   bool sticky_endgames = false;
+  // Root-only WDL Lower Confidence Bound (LCB) move selection: number of
+  // standard deviations subtracted from Q (`0` disables LCB and uses
+  // visit-count selection).
+  float root_lcb_stdevs = 2.0f;
+  // Minimum fraction of the most-visited non-lost root edge's visits required
+  // for a root edge to compete on LCB (edges below fall back to visit order).
+  float root_lcb_min_visit_proportion = 0.10f;
 
   static void Populate(OptionsParser* options);
   // Moves-left stays off if the backend has no moves-left head.
@@ -197,10 +204,13 @@ struct PuctPolicy {
     return std::nullopt;
   }
   // The PV and bestmove move (`node` has edges): most visits, then best Q,
-  // then PreferOnTie. With StickyEndgames, a proven win comes first (shortest
-  // first) and a proven loss last (longest first).
-  static Move GetBestMove(const Node<Self>& node, const Params& params) {
-    return node.edges()[GetBestMoveIndex(node, params)].move;
+  // then PreferOnTie. At the root when `params.root_lcb_stdevs > 0`, edges
+  // meeting `root_lcb_min_visit_proportion` are ranked by WDL-LCB before
+  // visits. With StickyEndgames, a proven win always comes first (shortest
+  // first) and a proven loss always comes last (longest first).
+  static Move GetBestMove(const Node<Self>& node, const Params& params,
+                          bool is_root = false) {
+    return node.edges()[GetBestMoveIndex(node, params, is_root)].move;
   }
   // Fills the score (or mate) and WDL of `info` if the node has visits; with
   // StickyEndgames, uses the proven outcome when the node is proven.
@@ -243,12 +253,117 @@ struct PuctPolicy {
                                    stats.bounds.upper)
                : stats.Q();
   }
+  static float StickyD(const ValueStats& stats, const Params& params) {
+    return params.sticky_endgames && stats.bounds.Proven()
+               ? (stats.bounds.lower == 0 ? 1.0f : 0.0f)
+               : stats.D();
+  }
   static bool IsProvenLoss(const ValueStats& stats, const Params& params) {
     return params.sticky_endgames && stats.bounds.Proven() &&
            stats.bounds.lower < 0;
   }
+  // Resolved root WDL-LCB state for a root node, shared between move selection
+  // and smart-pruning overtake checks.
+  struct RootLcbContext {
+    bool is_active = false;
+    uint32_t min_visits_count = 0;
+    double best_lcb = 0.0;
+  };
+  // Exact zero-state WDL-LCB evaluated at `visits_count` visits: for outcomes
+  // in {-1, 0, +1} with E[X] = q and E[X^2] = 1 - d, Var(X) = 1 - d - q^2.
+  static double EdgeWdlLcbAtVisits(const ValueStats& stats,
+                                   uint64_t visits_count,
+                                   const Params& params) {
+    assert(visits_count > 0);
+    const double q =
+        std::clamp(static_cast<double>(StickyQ(stats, params)), -1.0, 1.0);
+    const double d =
+        std::clamp(static_cast<double>(StickyD(stats, params)), 0.0, 1.0);
+    const double variance = std::max(0.0, 1.0 - d - q * q);
+    return q - static_cast<double>(params.root_lcb_stdevs) *
+                   std::sqrt(variance / static_cast<double>(visits_count));
+  }
+  // Minimum visits required for a non-lost root edge to compete on LCB, or 0
+  // when root LCB is disabled, inapplicable (e.g. a proven win exists), or no
+  // non-lost edge has reached 2 visits.
+  static uint32_t ComputeRootLcbMinVisitsCount(const Node<Self>& node,
+                                               const Params& params) {
+    if (params.root_lcb_stdevs <= 0.0f) return 0;
+    const auto tried = node.tried();
+    uint32_t max_visits_count = 0;
+    for (const auto& edge : tried) {
+      if (edge.stats.visits == 0) continue;
+      const int outcome = params.sticky_endgames && edge.stats.bounds.Proven()
+                              ? edge.stats.bounds.lower
+                              : 0;
+      if (outcome > 0) return 0;
+      if (outcome == 0) {
+        max_visits_count = std::max(max_visits_count, edge.stats.visits);
+      }
+    }
+    if (max_visits_count < 2) return 0;
+    const float proportion =
+        std::clamp(params.root_lcb_min_visit_proportion, 0.0f, 1.0f);
+    if (proportion >= 1.0f) return max_visits_count;
+    // Compensate for float32 decimal drift (e.g. 0.10f * 1000 > 100.0).
+    constexpr double kFloatRoundingTol = 1e-7;
+    const double scaled =
+        static_cast<double>(proportion) * static_cast<double>(max_visits_count);
+    return static_cast<uint32_t>(std::clamp<uint64_t>(
+        static_cast<uint64_t>(std::ceil(scaled * (1.0 - kFloatRoundingTol))),
+        2u, max_visits_count));
+  }
+  // Minimum additional visits a rival edge needs to overtake the current best
+  // move either by catching its visit count or (under active root LCB) by
+  // reaching `lcb_ctx.min_visits_count` and raising its WDL-LCB to `best_lcb`
+  // at its current (Q, D).
+  static uint64_t VisitsNeededToOvertakeBest(const ValueStats& rival_stats,
+                                             uint64_t best_visits_count,
+                                             const RootLcbContext& lcb_ctx,
+                                             const Params& params) {
+    const uint64_t visit_needed_count =
+        best_visits_count > rival_stats.visits
+            ? best_visits_count - rival_stats.visits
+            : 0;
+    if (!lcb_ctx.is_active || rival_stats.visits == 0 ||
+        visit_needed_count == 0) {
+      return visit_needed_count;
+    }
+    const double q = std::clamp(
+        static_cast<double>(StickyQ(rival_stats, params)), -1.0, 1.0);
+    if (q <= lcb_ctx.best_lcb) return visit_needed_count;
+    const double d = std::clamp(
+        static_cast<double>(StickyD(rival_stats, params)), 0.0, 1.0);
+    const double variance = std::max(0.0, 1.0 - d - q * q);
+    const double gap = q - lcb_ctx.best_lcb;
+    const double stdevs = static_cast<double>(params.root_lcb_stdevs);
+    const double raw_n = (stdevs * stdevs * variance) / (gap * gap);
+    if (!(raw_n < static_cast<double>(best_visits_count))) {
+      return visit_needed_count;
+    }
+    uint64_t lcb_target_visits_count =
+        std::max<uint64_t>(1u, static_cast<uint64_t>(std::ceil(raw_n)));
+    if (lcb_target_visits_count > 1 &&
+        EdgeWdlLcbAtVisits(rival_stats, lcb_target_visits_count - 1, params) >=
+            lcb_ctx.best_lcb) {
+      --lcb_target_visits_count;
+    } else if (lcb_target_visits_count < best_visits_count &&
+               EdgeWdlLcbAtVisits(rival_stats, lcb_target_visits_count,
+                                  params) < lcb_ctx.best_lcb) {
+      ++lcb_target_visits_count;
+    }
+    const uint64_t target_visits_count =
+        std::max<uint64_t>(lcb_ctx.min_visits_count, lcb_target_visits_count);
+    const uint64_t lcb_needed_count =
+        target_visits_count > rival_stats.visits
+            ? target_visits_count - rival_stats.visits
+            : 0;
+    return std::min(visit_needed_count, lcb_needed_count);
+  }
   // The index of the best move in `node.edges`.
-  static size_t GetBestMoveIndex(const Node<Self>& node, const Params& params);
+  static size_t GetBestMoveIndex(const Node<Self>& node, const Params& params,
+                                 bool is_root = false,
+                                 RootLcbContext* lcb_ctx_out = nullptr);
   // The node's bounds from its edges' bounds, which are in the node's frame.
   // An untried edge is unknown.
   static GameResultBounds ComputeBoundsFromEdges(const Node<Self>& node);
@@ -309,17 +424,22 @@ void PuctPolicy<Self>::PickEdgesForBatch(
   };
 
   // Per-edge root smart pruning: skip edges that cannot catch the current best
-  // move within `remaining_playouts`. Always keep `protected_best_index`.
+  // move within `remaining_playouts` (respecting WDL-LCB overtake potential
+  // when root LCB is active). Always keep `protected_best_index`.
   uint64_t min_visits_required = 0;
   size_t protected_best_index = edge_count;
+  uint64_t protected_best_visits_count = 0;
+  RootLcbContext root_lcb_ctx;
   if (remaining_playouts < std::numeric_limits<uint64_t>::max() &&
       tried_count > 0) {
-    protected_best_index = GetBestMoveIndex(node, params);
-    const uint64_t best_visits = protected_best_index < tried_count
-                                     ? tried[protected_best_index].stats.visits
-                                     : 0;
-    if (best_visits > remaining_playouts) {
-      min_visits_required = best_visits - remaining_playouts;
+    protected_best_index =
+        GetBestMoveIndex(node, params, /*is_root=*/true, &root_lcb_ctx);
+    protected_best_visits_count =
+        protected_best_index < tried_count
+            ? tried[protected_best_index].stats.visits
+            : 0;
+    if (protected_best_visits_count > remaining_playouts) {
+      min_visits_required = protected_best_visits_count - remaining_playouts;
     }
   }
 
@@ -348,6 +468,16 @@ void PuctPolicy<Self>::PickEdgesForBatch(
   // descending prior order.
   const size_t scan_limit = min_visits_required > 0 ? tried_count : edge_count;
 
+  const auto is_smart_pruned = [&](size_t index) -> bool {
+    if (min_visits_required == 0 || index == protected_best_index) return false;
+    if (index >= tried_count) return true;
+    if (tried[index].stats.visits >= min_visits_required) return false;
+    if (!root_lcb_ctx.is_active) return true;
+    return VisitsNeededToOvertakeBest(tried[index].stats,
+                                      protected_best_visits_count, root_lcb_ctx,
+                                      params) > remaining_playouts;
+  };
+
   size_t cached_edge_count = 0;
   const int parent_max_limit = max_limit_io;
   int cur_limit = visits_to_distribute;
@@ -361,8 +491,7 @@ void PuctPolicy<Self>::PickEdgesForBatch(
     int untried_zero_seen_count = 0;
 
     for (size_t i = 0; i < scan_limit; ++i) {
-      if ((min_visits_required > 0 && i != protected_best_index &&
-           tried[i].stats.visits < min_visits_required) ||
+      if (is_smart_pruned(i) ||
           (exclude_proven_losses && i < tried_count &&
            IsProvenLoss(tried[i].stats, params))) {
         continue;
@@ -492,10 +621,14 @@ std::optional<VisitValue> PuctPolicy<Self>::GetProvenNodeValue(
 
 template <typename Self>
 size_t PuctPolicy<Self>::GetBestMoveIndex(const Node<Self>& node,
-                                          const Params& params) {
+                                          const Params& params, bool is_root,
+                                          RootLcbContext* lcb_ctx_out) {
   const auto edges = node.edges();
   const auto tried = node.tried();
   assert(!edges.empty());
+  const uint32_t min_lcb_visits_count =
+      is_root ? ComputeRootLcbMinVisitsCount(node, params) : 0;
+  const bool is_lcb_active = min_lcb_visits_count > 0;
   const auto rank = [&](const LegalEdge& edge) {
     const size_t i = static_cast<size_t>(&edge - edges.data());
     const EdgeStats s = i < tried.size() && tried[i].stats.visits > 0
@@ -503,19 +636,39 @@ size_t PuctPolicy<Self>::GetBestMoveIndex(const Node<Self>& node,
                             : EdgeStats{};
     const int outcome =
         params.sticky_endgames && s.bounds.Proven() ? s.bounds.lower : 0;
-    return std::tuple(outcome, -outcome * s.bounds.plies, s.visits,
-                      StickyQ(s, params));
+    const bool is_lcb_eligible =
+        is_lcb_active && outcome == 0 && s.visits >= min_lcb_visits_count;
+    const double lcb =
+        is_lcb_eligible ? EdgeWdlLcbAtVisits(s, s.visits, params) : 0.0;
+    return std::tuple(outcome, -outcome * s.bounds.plies, is_lcb_eligible, lcb,
+                      s.visits, StickyQ(s, params));
   };
   // Untried edges share empty stats and are sorted by PreferOnTie, so the first
   // one ties all later ones and wins the tie.
   const std::span candidates(edges.data(),
                              std::min(tried.size() + 1, edges.size()));
-  return static_cast<size_t>(
+  const size_t best_index = static_cast<size_t>(
       absl::c_max_element(candidates,
                           [&](const LegalEdge& a, const LegalEdge& b) {
                             return rank(a) < rank(b);
                           }) -
       candidates.begin());
+  if (lcb_ctx_out != nullptr && is_lcb_active && best_index < tried.size()) {
+    const EdgeStats& best_stats = tried[best_index].stats;
+    const int best_outcome =
+        params.sticky_endgames && best_stats.bounds.Proven()
+            ? best_stats.bounds.lower
+            : 0;
+    if (best_outcome == 0 && best_stats.visits >= min_lcb_visits_count) {
+      *lcb_ctx_out = {
+          .is_active = true,
+          .min_visits_count = min_lcb_visits_count,
+          .best_lcb =
+              EdgeWdlLcbAtVisits(best_stats, best_stats.visits, params),
+      };
+    }
+  }
+  return best_index;
 }
 
 template <typename Self>
@@ -554,7 +707,9 @@ NodeSummary PuctPolicy<Self>::MakeNodeSummary(const Node<Self>& node,
   };
   if (edges.empty()) return summary;
 
-  const size_t best_index = GetBestMoveIndex(node, params);
+  RootLcbContext root_lcb_ctx;
+  const size_t best_index =
+      GetBestMoveIndex(node, params, /*is_root=*/true, &root_lcb_ctx);
   summary.best_move = edges[best_index].move;
   summary.best_edge_visits =
       best_index < tried.size() ? tried[best_index].stats.visits : 0;
@@ -565,21 +720,27 @@ NodeSummary PuctPolicy<Self>::MakeNodeSummary(const Node<Self>& node,
     return index < tried.size() && IsProvenLoss(tried[index].stats, params);
   };
   const bool exclude_proven_losses = !is_proven_loss(best_index);
+  uint64_t min_overtake_visits_count =
+      edges.size() >= 2 ? summary.best_edge_visits : 0;
   for (size_t i = 0; i < tried.size(); ++i) {
     if (i == best_index || (exclude_proven_losses && is_proven_loss(i))) {
       continue;
     }
     summary.second_edge_visits =
         std::max<uint64_t>(summary.second_edge_visits, tried[i].stats.visits);
+    if (edges.size() >= 2) {
+      min_overtake_visits_count = std::min(
+          min_overtake_visits_count,
+          VisitsNeededToOvertakeBest(tried[i].stats, summary.best_edge_visits,
+                                     root_lcb_ctx, params));
+    }
   }
+  summary.min_overtake_visits_count = min_overtake_visits_count;
   summary.tried_edges.reserve(tried.size());
   for (const auto& edge : tried) {
-    const float wl = StickyQ(edge.stats, params);
-    const float d = params.sticky_endgames && edge.stats.bounds.Proven()
-                        ? (edge.stats.bounds.lower == 0 ? 1.0f : 0.0f)
-                        : edge.stats.D();
-    summary.tried_edges.push_back(
-        {.visits = edge.stats.visits, .wl = wl, .d = d});
+    summary.tried_edges.push_back({.visits = edge.stats.visits,
+                                   .wl = StickyQ(edge.stats, params),
+                                   .d = StickyD(edge.stats, params)});
   }
   return summary;
 }

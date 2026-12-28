@@ -56,7 +56,8 @@ concept SearchPolicy =
     requires(const Node<P>& node, const typename P::Params& params,
              typename P::BackupValue& backup, const VisitValue& value,
              TerminalKind terminal, float parent_moves_left, ThinkingInfo& info,
-             const OptionsDict& options, const BackendAttributes& backend) {
+             const OptionsDict& options, const BackendAttributes& backend,
+             bool is_root) {
       {
         P::Params::FromOptions(options, backend)
       } -> std::same_as<typename P::Params>;
@@ -66,7 +67,7 @@ concept SearchPolicy =
       {
         P::ApplyTwoFoldRepetition(backup, parent_moves_left, params)
       } -> std::same_as<bool>;
-      { P::GetBestMove(node, params) } -> std::same_as<Move>;
+      { P::GetBestMove(node, params, is_root) } -> std::same_as<Move>;
       { P::FillThinkingInfo(node, params, info) } -> std::same_as<void>;
       { P::MakeNodeSummary(node, params) } -> std::same_as<NodeSummary>;
     };
@@ -115,11 +116,11 @@ class PolicyAlgorithm final : public SearchAlgorithm {
                         ThinkingInfo& info) const override {
     info.pv.clear();
     const auto best_move_if_expandable =
-        [&](const Node<P>& node) -> std::optional<Move> {
+        [&](const Node<P>& node, bool is_root) -> std::optional<Move> {
       if (node.terminal() != TerminalKind::kNonTerminal) {
         return std::nullopt;
       }
-      return P::GetBestMove(node, params_);
+      return P::GetBestMove(node, params_, is_root);
     };
 
     std::optional<Move> next_move =
@@ -127,7 +128,7 @@ class PolicyAlgorithm final : public SearchAlgorithm {
             .ReadNode(root.key,
                       [&](const Node<P>& node) {
                         P::FillThinkingInfo(node, params_, info);
-                        return best_move_if_expandable(node);
+                        return best_move_if_expandable(node, /*is_root=*/true);
                       })
             .value_or(std::nullopt);
     if (!next_move) return;
@@ -144,7 +145,13 @@ class PolicyAlgorithm final : public SearchAlgorithm {
       const NodeKey key = MakeNodeKey(history, history_key_length_);
       if (!seen.insert(key).second) break;
       next_move =
-          graph_.ReadNode(key, best_move_if_expandable).value_or(std::nullopt);
+          graph_
+              .ReadNode(key,
+                        [&](const Node<P>& node) {
+                          return best_move_if_expandable(node,
+                                                         /*is_root=*/false);
+                        })
+              .value_or(std::nullopt);
     }
   }
 

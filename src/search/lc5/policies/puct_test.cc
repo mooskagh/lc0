@@ -242,6 +242,9 @@ TEST(Lc5PuctTest, OptionDefaultsMatchParams) {
   EXPECT_EQ(params.moves_left.quadratic_factor,
             defaults.moves_left.quadratic_factor);
   EXPECT_FALSE(params.sticky_endgames);
+  EXPECT_EQ(params.root_lcb_stdevs, defaults.root_lcb_stdevs);
+  EXPECT_EQ(params.root_lcb_min_visit_proportion,
+            defaults.root_lcb_min_visit_proportion);
 }
 
 TEST(Lc5PuctTest, OptionsReachParams) {
@@ -252,12 +255,16 @@ TEST(Lc5PuctTest, OptionsReachParams) {
   parser.SetUciOption("MovesLeft", "true");
   parser.SetUciOption("MovesLeftSlope", "0.01");
   parser.SetUciOption("StickyEndgames", "true");
+  parser.SetUciOption("RootLcbStdevs", "3.5");
+  parser.SetUciOption("RootLcbMinVisitProportion", "0.25");
   const auto params = PuctParams::FromOptions(parser.GetOptionsDict(), kMlh);
   EXPECT_EQ(params.cpuct, 3.0f);
   EXPECT_EQ(params.fpu_strategy, FpuStrategy::kAbsolute);
   EXPECT_TRUE(params.moves_left.enabled);
   EXPECT_EQ(params.moves_left.slope, 0.01f);
   EXPECT_TRUE(params.sticky_endgames);
+  EXPECT_FLOAT_EQ(params.root_lcb_stdevs, 3.5f);
+  EXPECT_FLOAT_EQ(params.root_lcb_min_visit_proportion, 0.25f);
   // Without a moves-left head the option has no effect.
   EXPECT_FALSE(
       PuctParams::FromOptions(parser.GetOptionsDict(), MakeAttributes(false))
@@ -2512,6 +2519,317 @@ TEST(Lc5PuctTest, GatherBatchHandlesConcurrentRootBecomingInFlightCleanly) {
   EXPECT_EQ(stats.out_of_order_completed_count, 0u);
   EXPECT_EQ(metrics.collision_events.load(), 0u);
   EXPECT_EQ(metrics.collision_visits.load(), 0u);
+}
+
+TEST(Lc5PuctTest, RootLcbSelectsHigherQRunnerUpAndRespectsZeroStdevs) {
+  auto params = TestParams();
+  params.root_lcb_stdevs = 2.0f;
+  params.root_lcb_min_visit_proportion = 0.10f;
+
+  // Late refutation: visit leader A collapsed to Q = -0.15 while runner-up B
+  // has solid visits and Q = +0.18.
+  const Node node = MakeNode(
+      {.visits = 186}, {MakeEdge(kFileA, 0.6f), MakeEdge(kFileB, 0.4f)},
+      {{.visits = 120, .q = -0.15f, .d = 0.20f},
+       {.visits = 65, .q = 0.18f, .d = 0.20f}});
+
+  // At root, WDL-LCB picks runner-up B.
+  EXPECT_EQ(TestPolicy::GetBestMove(node, params, /*is_root=*/true),
+            node.edges()[1].move);
+  EXPECT_EQ(TestPolicy::MakeNodeSummary(node, params).best_move,
+            node.edges()[1].move);
+
+  // Away from root, move selection stays pure visit-count (picks A).
+  EXPECT_EQ(TestPolicy::GetBestMove(node, params, /*is_root=*/false),
+            node.edges()[0].move);
+
+  // RootLcbStdevs == 0 disables LCB cleanly for exact baseline visit ordering.
+  auto baseline_params = params;
+  baseline_params.root_lcb_stdevs = 0.0f;
+  EXPECT_EQ(TestPolicy::GetBestMove(node, baseline_params, /*is_root=*/true),
+            node.edges()[0].move);
+  EXPECT_EQ(TestPolicy::MakeNodeSummary(node, baseline_params).best_move,
+            node.edges()[0].move);
+
+  // Exact WDL variance distinguishes a low-variance draw (d=0.90, var=0.10)
+  // from a volatile line (d=0.0, var=1.0) at equal Q = 0.0.
+  const Node wdl_node = MakeNode(
+      {.visits = 71}, {MakeEdge(kFileA, 0.6f), MakeEdge(kFileB, 0.4f)},
+      {{.visits = 50, .q = 0.0f, .d = 0.0f},
+       {.visits = 20, .q = 0.0f, .d = 0.90f}});
+  EXPECT_EQ(TestPolicy::GetBestMove(wdl_node, params, /*is_root=*/true),
+            wdl_node.edges()[1].move);
+  EXPECT_EQ(
+      TestPolicy::GetBestMove(wdl_node, baseline_params, /*is_root=*/true),
+      wdl_node.edges()[0].move);
+}
+
+TEST(Lc5PuctTest, RootLcbMinVisitProportionBlocksNoisyLowVisitOutliers) {
+  auto params = TestParams();
+  params.root_lcb_stdevs = 2.0f;
+  params.root_lcb_min_visit_proportion = 0.10f;
+
+  // Max visits is 100, so LCB requires >= 10 visits. Neither a 9-visit nor a
+  // 1-visit high-Q outlier can hijack bestmove.
+  Node node = MakeNode(
+      {.visits = 111},
+      {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.3f), MakeEdge(kFileC, 0.2f)},
+      {{.visits = 100, .q = 0.05f, .d = 0.40f},
+       {.visits = 9, .q = 0.99f, .d = 0.0f},
+       {.visits = 1, .q = 1.0f, .d = 0.0f}});
+  EXPECT_EQ(TestPolicy::GetBestMove(node, params, /*is_root=*/true),
+            node.edges()[0].move);
+
+  // Reaching exactly 10 visits (0.10 * 100) makes edge B LCB-eligible.
+  node.tried()[1].stats.visits = 10;
+  EXPECT_EQ(TestPolicy::GetBestMove(node, params, /*is_root=*/true),
+            node.edges()[1].move);
+
+  // Even with RootLcbMinVisitProportion == 0, a 1-visit move still cannot beat
+  // an eligible move (floor of 2 visits).
+  params.root_lcb_min_visit_proportion = 0.0f;
+  Node one_visit_outlier = MakeNode(
+      {.visits = 102}, {MakeEdge(kFileA, 0.6f), MakeEdge(kFileB, 0.4f)},
+      {{.visits = 100, .q = 0.0f, .d = 0.0f},
+       {.visits = 1, .q = 1.0f, .d = 0.0f}});
+  EXPECT_EQ(
+      TestPolicy::GetBestMove(one_visit_outlier, params, /*is_root=*/true),
+      one_visit_outlier.edges()[0].move);
+  one_visit_outlier.tried()[1].stats.visits = 2;
+  EXPECT_EQ(
+      TestPolicy::GetBestMove(one_visit_outlier, params, /*is_root=*/true),
+      one_visit_outlier.edges()[1].move);
+}
+
+TEST(Lc5PuctTest, RootLcbRespectsProvenWinsLossesAndDrawsUnderStickyEndgames) {
+  auto params = TestParams();
+  params.sticky_endgames = true;
+  params.root_lcb_stdevs = 2.0f;
+  params.root_lcb_min_visit_proportion = 0.10f;
+
+  // Proven win (1 visit) strictly beats a heavily visited unproven move.
+  Node win_node = MakeBoundedNode(2, {GameResultBounds{}, WithPlies(kWin, 5)});
+  win_node.tried()[0].stats = {.visits = 500, .q = 0.99f, .d = 0.0f};
+  EXPECT_EQ(TestPolicy::GetBestMove(win_node, params, /*is_root=*/true),
+            win_node.edges()[1].move);
+
+  // Shorter proven win beats longer proven win regardless of visits.
+  Node two_wins = MakeBoundedNode(2, {WithPlies(kWin, 7), WithPlies(kWin, 3)});
+  two_wins.tried()[0].stats.visits = 500;
+  EXPECT_EQ(TestPolicy::GetBestMove(two_wins, params, /*is_root=*/true),
+            two_wins.edges()[1].move);
+
+  // Proven loss (1000 visits) strictly loses to an unproven 1-visit move and
+  // does not inflate the LCB visit threshold for non-lost candidates.
+  Node loss_and_two_unproven = MakeBoundedNode(
+      3, {WithPlies(kLoss, 3), GameResultBounds{}, GameResultBounds{}});
+  loss_and_two_unproven.tried()[0].stats = {
+      .visits = 1000, .q = 0.5f, .bounds = WithPlies(kLoss, 3)};
+  loss_and_two_unproven.tried()[1].stats = {
+      .visits = 50, .q = -0.20f, .d = 0.20f};
+  loss_and_two_unproven.tried()[2].stats = {
+      .visits = 30, .q = 0.30f, .d = 0.20f};
+  EXPECT_EQ(
+      TestPolicy::GetBestMove(loss_and_two_unproven, params, /*is_root=*/true),
+      loss_and_two_unproven.edges()[2].move);
+
+  // When all moves are proven losses, longest loss wins regardless of LCB.
+  Node all_losses =
+      MakeBoundedNode(2, {WithPlies(kLoss, 2), WithPlies(kLoss, 6)});
+  all_losses.tried()[0].stats.visits = 500;
+  EXPECT_EQ(TestPolicy::GetBestMove(all_losses, params, /*is_root=*/true),
+            all_losses.edges()[1].move);
+
+  // Proven draw has exact (q=0, d=1, var=0 -> LCB=0), beating a more-visited
+  // losing unproven move.
+  Node draw_vs_losing = MakeBoundedNode(2, {GameResultBounds{}, kDraw});
+  draw_vs_losing.tried()[0].stats = {.visits = 100, .q = -0.10f, .d = 0.20f};
+  draw_vs_losing.tried()[1].stats = {
+      .visits = 20, .q = -0.50f, .d = 0.0f, .bounds = kDraw};
+  EXPECT_EQ(TestPolicy::GetBestMove(draw_vs_losing, params, /*is_root=*/true),
+            draw_vs_losing.edges()[1].move);
+}
+
+TEST(Lc5PuctTest, RootLcbSmartPruningGuardProtectsHigherQRival) {
+  auto params = TestParams();
+  params.cpuct = 2.0f;
+  params.root_lcb_stdevs = 2.0f;
+  params.root_lcb_min_visit_proportion = 0.10f;
+
+  // Edge A leads both visits (1000) and LCB (-0.0632), while Edge B (120
+  // visits, Q=+0.10) has higher Q and needs only 29 additional visits to
+  // overtake A's LCB (vs 880 visits under pure visit counting).
+  const Node rival_can_overtake = MakeNode(
+      {.visits = 1121}, {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.5f)},
+      {{.visits = 1000, .q = 0.0f, .d = 0.0f},
+       {.visits = 120, .q = 0.10f, .d = 0.0f}});
+  const NodeSummary lcb_summary =
+      TestPolicy::MakeNodeSummary(rival_can_overtake, params);
+  EXPECT_EQ(lcb_summary.best_move, rival_can_overtake.edges()[0].move);
+  EXPECT_EQ(lcb_summary.best_edge_visits, 1000u);
+  EXPECT_EQ(lcb_summary.second_edge_visits, 120u);
+  EXPECT_GT(lcb_summary.min_overtake_visits_count, 0u);
+  EXPECT_LT(lcb_summary.min_overtake_visits_count, 50u);
+
+  // Per-edge root pruning keeps rival B when remaining_playouts >= overtake
+  // visits (even though 100 << visit gap 880) and prunes B below that threshold.
+  EXPECT_EQ(PickOneEdge(rival_can_overtake, params,
+                        /*remaining_playouts=*/100),
+            1u);
+  EXPECT_EQ(PickOneEdge(rival_can_overtake, params,
+                        /*remaining_playouts=*/lcb_summary
+                            .min_overtake_visits_count),
+            1u);
+  EXPECT_EQ(PickOneEdge(rival_can_overtake, params,
+                        /*remaining_playouts=*/
+                        lcb_summary.min_overtake_visits_count - 1),
+            0u);
+
+  // With LCB disabled, pure visit gap (880) governs both summary and pruning.
+  auto baseline_params = params;
+  baseline_params.root_lcb_stdevs = 0.0f;
+  const NodeSummary baseline_summary =
+      TestPolicy::MakeNodeSummary(rival_can_overtake, baseline_params);
+  EXPECT_EQ(baseline_summary.min_overtake_visits_count, 880u);
+  EXPECT_EQ(PickOneEdge(rival_can_overtake, baseline_params,
+                        /*remaining_playouts=*/100),
+            0u);
+
+  // Near-eligible high-Q rival just below min_lcb_visits (90 vs 100) only
+  // needs 10 visits to qualify and immediately overtake A.
+  const Node near_eligible = MakeNode(
+      {.visits = 1091}, {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.5f)},
+      {{.visits = 1000, .q = -0.10f, .d = 0.0f},
+       {.visits = 90, .q = 0.20f, .d = 0.0f}});
+  const NodeSummary near_summary =
+      TestPolicy::MakeNodeSummary(near_eligible, params);
+  EXPECT_EQ(near_summary.best_move, near_eligible.edges()[0].move);
+  EXPECT_EQ(near_summary.min_overtake_visits_count, 10u);
+  EXPECT_EQ(PickOneEdge(near_eligible, params, /*remaining_playouts=*/10), 1u);
+  EXPECT_EQ(PickOneEdge(near_eligible, params, /*remaining_playouts=*/9), 0u);
+
+  // Once LCB has flipped bestmove to lower-visit edge B, overtake visits drop
+  // to 0 so smart pruning does not stop early while A still leads visits.
+  const Node lcb_flipped = MakeNode(
+      {.visits = 1601}, {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.5f)},
+      {{.visits = 1000, .q = -0.15f, .d = 0.0f},
+       {.visits = 600, .q = 0.18f, .d = 0.0f}});
+  const NodeSummary flipped_summary =
+      TestPolicy::MakeNodeSummary(lcb_flipped, params);
+  EXPECT_EQ(flipped_summary.best_move, lcb_flipped.edges()[1].move);
+  EXPECT_EQ(flipped_summary.best_edge_visits, 600u);
+  EXPECT_EQ(flipped_summary.second_edge_visits, 1000u);
+  EXPECT_EQ(flipped_summary.min_overtake_visits_count, 0u);
+
+  // Inferior rival (Q <= best_lcb) preserves full baseline smart-pruning gap.
+  const Node inferior_rival = MakeNode(
+      {.visits = 1101}, {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.5f)},
+      {{.visits = 1000, .q = 0.20f, .d = 0.0f},
+       {.visits = 100, .q = -0.20f, .d = 0.0f}});
+  EXPECT_EQ(
+      TestPolicy::MakeNodeSummary(inferior_rival, params)
+          .min_overtake_visits_count,
+      900u);
+}
+
+TEST(Lc5PuctTest, FillThinkingInfoAppliesLcbOnlyAtRootAndMatchesSummary) {
+  PositionHistory root_history;
+  root_history.Reset(Position::FromFen(ChessBoard::kStartposFen));
+  const VisitOrigin root{.key = MakeNodeKey(root_history, 0),
+                         .history = root_history};
+  const Move move_a = Move::White({kFileE, kRank2}, {kFileE, kRank4});
+  const Move move_b = Move::White({kFileD, kRank2}, {kFileD, kRank4});
+
+  PositionHistory child_b_history = root_history;
+  child_b_history.Append(move_b);
+  const VisitOrigin child_b{.key = MakeNodeKey(child_b_history, 0),
+                            .history = child_b_history};
+  auto child_b_legal = child_b_history.Last().GetBoard().GenerateLegalMoves();
+  absl::c_sort(child_b_legal,
+               [](Move a, Move b) { return a.raw_data() < b.raw_data(); });
+  const Move reply_0 = child_b_legal[0];
+  const Move reply_1 = child_b_legal[1];
+  Move reply_0_uci = reply_0;
+  reply_0_uci.Flip();
+
+  for (const std::string_view name : {"puct", "puct-dag"}) {
+    SCOPED_TRACE(name);
+    OptionsParser parser = MakeOptionsParser(
+        {{"CPuct", "5.0"},
+         {"CPuctBase", "100"},
+         {"CPuctFactor", "0"},
+         {"FpuStrategy", "absolute"},
+         {"FpuValue", "0.0"},
+         {"MovesLeft", "false"},
+         {"StickyEndgames", "false"},
+         {"HistoryKeyLength", "0"},
+         {"RootLcbStdevs", "2.0"},
+         {"RootLcbMinVisitProportion", "0.10"}});
+    auto engine = MakeSearchAlgorithm(name);
+    engine->Configure(parser.GetOptionsDict(), kMlh);
+
+    Metrics metrics;
+    ASSERT_TRUE(engine->InsertNode(root.key, {.leaf = {.q = 0.0f, .d = 0.5f},
+                                              .moves = {move_a, move_b},
+                                              .priors = {0.9f, 0.1f}}));
+    // Give move_a higher visits with worse Q (-0.4 at root) while move_b gets
+    // fewer visits (still well above 10%) with higher Q (+0.5 at root).
+    for (int i = 0; i < 25; ++i) {
+      const auto b = GatherOne(*engine, root, metrics);
+      ASSERT_EQ(b.leaves.size(), 1u);
+      if (b.leaves[0].path.front().move == move_a) {
+        BackupLeaf(*engine, b.leaves[0], {.q = 0.4f, .d = 0.5f}, metrics);
+      } else {
+        BackupLeaf(*engine, b.leaves[0], {.q = -0.5f, .d = 0.5f}, metrics);
+      }
+    }
+    // Materialize child_b and give reply_0 more visits with worse Q for Black
+    // than reply_1 (so at ply 1, LCB would pick reply_1 if misapplied, whereas
+    // non-root visit selection MUST pick reply_0).
+    ASSERT_TRUE(engine->InsertNode(child_b.key,
+                                   {.leaf = {.q = -0.5f, .d = 0.5f},
+                                    .moves = {reply_0, reply_1},
+                                    .priors = {0.9f, 0.1f}}));
+    for (int i = 0; i < 25; ++i) {
+      const auto b = GatherOne(*engine, child_b, metrics);
+      ASSERT_EQ(b.leaves.size(), 1u);
+      if (b.leaves[0].path.front().move == reply_0) {
+        BackupLeaf(*engine, b.leaves[0], {.q = 0.4f, .d = 0.5f}, metrics);
+      } else {
+        BackupLeaf(*engine, b.leaves[0], {.q = -0.5f, .d = 0.5f}, metrics);
+      }
+    }
+
+    const NodeSummary root_summary = engine->GetNodeSummary(root.key);
+    ASSERT_EQ(root_summary.tried_edges.size(), 2u);
+    ASSERT_GT(root_summary.tried_edges[0].visits,
+              root_summary.tried_edges[1].visits);
+    ASSERT_GT(root_summary.tried_edges[1].wl, root_summary.tried_edges[0].wl);
+
+    const NodeSummary child_summary = engine->GetNodeSummary(child_b.key);
+    ASSERT_EQ(child_summary.tried_edges.size(), 2u);
+    ASSERT_GT(child_summary.tried_edges[0].visits,
+              child_summary.tried_edges[1].visits);
+    ASSERT_GT(child_summary.tried_edges[1].wl, child_summary.tried_edges[0].wl);
+
+    // With RootLcbStdevs = 2.0, root picks move_b (LCB), while ply 1 picks
+    // reply_0 (pure visit count, NOT reply_1).
+    ThinkingInfo lcb_info;
+    engine->FillThinkingInfo(root, lcb_info);
+    ASSERT_GE(lcb_info.pv.size(), 2u);
+    EXPECT_EQ(root_summary.best_move, move_b);
+    EXPECT_EQ(lcb_info.pv[0], move_b);
+    EXPECT_EQ(lcb_info.pv[1], reply_0_uci);
+
+    // With RootLcbStdevs = 0.0, root switches back to visit leader move_a.
+    parser.SetUciOption("RootLcbStdevs", "0.0");
+    engine->Configure(parser.GetOptionsDict(), kMlh);
+    ThinkingInfo baseline_info;
+    engine->FillThinkingInfo(root, baseline_info);
+    ASSERT_GE(baseline_info.pv.size(), 1u);
+    EXPECT_EQ(engine->GetNodeSummary(root.key).best_move, move_a);
+    EXPECT_EQ(baseline_info.pv[0], move_a);
+  }
 }
 
 }  // namespace

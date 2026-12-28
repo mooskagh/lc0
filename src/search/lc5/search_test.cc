@@ -2242,6 +2242,122 @@ TEST(Lc5SearchTest, DeepPathLeavesUseFlatPathStorageCleanly) {
   ExpectNoLeakedReservations(*engine);
 }
 
+TEST(Lc5SearchTest, RootLcbSmartPruningGuardPreventsPrematureSessionStop) {
+  // Verify SearchSession::ShouldStop respects NodeSummary::min_overtake_visits_count:
+  // when a lower-visit runner-up has higher Q and can overtake the visit
+  // leader's WDL-LCB within remaining visits, SearchSession must NOT stop
+  // prematurely based on the raw visit gap alone.
+  class FixedSummaryAlgorithm final : public SearchAlgorithm {
+   public:
+    explicit FixedSummaryAlgorithm(NodeSummary summary)
+        : summary_(std::move(summary)) {}
+
+    void Configure(const OptionsDict&, const BackendAttributes&) override {}
+    void Clear() override {}
+    std::unique_ptr<BatchGatherer> CreateBatchGatherer(
+        const VisitOrigin& root) override {
+      class CountingGatherer final : public BatchGatherer {
+       public:
+        explicit CountingGatherer(std::atomic<uint64_t>* completed_count)
+            : completed_count_(completed_count) {}
+        BatchGatherStats GatherBatch(const BatchGatherConfig& config,
+                                     LeafSink& leaf_sink, Metrics&) override {
+          if (leaf_sink.ShouldStopGathering() ||
+              config.visit_budget_remaining == 0) {
+            return {};
+          }
+          // Complete 1 OOO visit per batch with a brief pause so the
+          // controller tick observes smart-pruning conditions cleanly.
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          completed_count_->fetch_add(1, std::memory_order_relaxed);
+          return {.out_of_order_completed_count = 1};
+        }
+
+       private:
+        std::atomic<uint64_t>* completed_count_;
+      };
+      (void)root;
+      return std::make_unique<CountingGatherer>(&completed_count_);
+    }
+    void BackupPath(absl::Span<const PathStep>, const VisitValue&,
+                    LocalMetrics&, TerminalKind, std::optional<size_t>,
+                    int) override {}
+    void CancelPath(absl::Span<const PathStep>) override {}
+    void FillThinkingInfo(const VisitOrigin&,
+                          ThinkingInfo& info) const override {
+      info.pv = {summary_.best_move};
+    }
+    NodeSummary GetNodeSummary(NodeKey) const override { return summary_; }
+    size_t GetGraphSize() const override { return 1; }
+    void PrepareRoot(NodeKey) override {}
+    bool InsertNode(NodeKey, const NodeEval&, uint64_t) override {
+      return false;
+    }
+    size_t EvictUnreachable(NodeKey, uint64_t,
+                            const std::atomic<bool>&) override {
+      return 0;
+    }
+
+    uint64_t completed_count() const {
+      return completed_count_.load(std::memory_order_relaxed);
+    }
+
+   private:
+    NodeSummary summary_;
+    std::atomic<uint64_t> completed_count_{0};
+  };
+
+  const auto root = Origin();
+  const Move move_a = Move::White({kFileE, kRank2}, {kFileE, kRank4});
+
+  const auto run_with_overtake_visits = [&](uint64_t min_overtake_visits) {
+    NodeSummary summary;
+    summary.materialized = true;
+    summary.visits = 10000;
+    summary.edges = 2;
+    summary.best_move = move_a;
+    summary.best_edge_visits = 9000;
+    summary.second_edge_visits = 1000;
+    summary.min_overtake_visits_count = min_overtake_visits;
+    summary.tried_edges = {
+        {.visits = 9000, .wl = 0.0f, .d = 0.0f},
+        {.visits = 1000, .wl = 0.1f, .d = 0.0f},
+    };
+    FixedSummaryAlgorithm algorithm(std::move(summary));
+    ControlledBackend backend;
+    RecordingResponder responder;
+    TimeManager tm;
+    const auto start = std::chrono::steady_clock::now();
+    // First-move clock budget (~1076ms total) with SPF=1.33 so smart-pruning
+    // activates right after 200ms tolerance with ~650 remaining visits.
+    GoParams go;
+    go.wtime = 20000;
+    go.nodes = 350;
+    auto budget = tm.StartMove(TestTimeManagement(), go,
+                               /*is_black_to_move=*/false, /*game_ply=*/0,
+                               start);
+    SearchSession session(&algorithm, &backend, &responder, TestSettings(),
+                          std::move(budget), root, go, start);
+    session.Start();
+    session.Wait();
+    EXPECT_EQ(responder.bestmoves.size(), 1u);
+    if (!responder.bestmoves.empty()) {
+      EXPECT_EQ(responder.bestmoves.front().bestmove, move_a);
+    }
+    return algorithm.completed_count();
+  };
+
+  // Large raw visit gap (8000): smart pruning stops shortly after 200ms
+  // tolerance, well before the 350-node cap.
+  const uint64_t pruned_nodes = run_with_overtake_visits(8000);
+  EXPECT_LT(pruned_nodes, 300u);
+
+  // Small LCB overtake visits (10): smart pruning guard keeps searching all
+  // the way to the 350-node cap!
+  const uint64_t guarded_nodes = run_with_overtake_visits(10);
+  EXPECT_EQ(guarded_nodes, 350u);
+}
+
 }  // namespace
 }  // namespace lczero::lc5
 

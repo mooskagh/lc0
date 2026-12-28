@@ -68,6 +68,10 @@ struct NodeSummary {
   size_t edges = 0;
   uint64_t best_edge_visits = 0;
   uint64_t second_edge_visits = 0;
+  // Minimum additional visits any rival edge needs to overtake `best_move`
+  // (accounting for root LCB when enabled); 0 if a rival already meets or
+  // exceeds the threshold, or when `edges < 2`.
+  uint64_t min_overtake_visits_count = 0;
   Move best_move{};
   // The node's result is proven (and StickyEndgames is enabled).
   bool decided = false;

@@ -77,6 +77,15 @@ const OptionId kStickyEndgames{
     "Prove wins, draws and losses from terminal positions up the tree and use "
     "them in selection, the move choice, early stopping and mate scores. "
     "Repetition draws are not proven."};
+const OptionId kRootLcbStdevs{
+    "root-lcb-stdevs", "RootLcbStdevs",
+    "Number of WDL standard deviations subtracted from Q for root-only Lower "
+    "Confidence Bound move selection. 0 disables LCB and uses visit-count "
+    "selection."};
+const OptionId kRootLcbMinVisitProportion{
+    "root-lcb-min-visit-proportion", "RootLcbMinVisitProportion",
+    "Minimum fraction of the most-visited non-lost root edge's visits required "
+    "for a root edge to compete on LCB."};
 
 }  // namespace
 
@@ -103,6 +112,10 @@ void PuctParams::Populate(OptionsParser* options) {
   options->Add<FloatOption>(kMovesLeftQuadraticFactor, -1.0f, 1.0f) =
       ml.quadratic_factor;
   options->Add<BoolOption>(kStickyEndgames) = defaults.sticky_endgames;
+  options->Add<FloatOption>(kRootLcbStdevs, 0.0f, 10.0f) =
+      defaults.root_lcb_stdevs;
+  options->Add<FloatOption>(kRootLcbMinVisitProportion, 0.0f, 1.0f) =
+      defaults.root_lcb_min_visit_proportion;
 }
 
 PuctParams PuctParams::FromOptions(const OptionsDict& options,
@@ -125,7 +138,10 @@ PuctParams PuctParams::FromOptions(const OptionsDict& options,
            .constant_factor = options.Get<float>(kMovesLeftConstantFactor),
            .scaled_factor = options.Get<float>(kMovesLeftScaledFactor),
            .quadratic_factor = options.Get<float>(kMovesLeftQuadraticFactor)},
-      .sticky_endgames = options.Get<bool>(kStickyEndgames)};
+      .sticky_endgames = options.Get<bool>(kStickyEndgames),
+      .root_lcb_stdevs = options.Get<float>(kRootLcbStdevs),
+      .root_lcb_min_visit_proportion =
+          options.Get<float>(kRootLcbMinVisitProportion)};
 }
 
 float PuctParams::MovesLeft::Utility(float child_m, float node_m,
