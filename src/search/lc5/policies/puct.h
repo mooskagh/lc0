@@ -85,6 +85,19 @@ struct PuctParams {
   // Use proven bounds in selection, the move choice, early stopping and
   // mate scores. Bounds are tracked either way.
   bool sticky_endgames = false;
+  // Pi-bar regularized pruned backup (RPB) strength for puct-dag. 0 disables
+  // pruning (bit-identical to raw visit-weighted mean); 1 prunes to lc5's own
+  // current PUCT equilibrium; > 1 prunes harder.
+  float backup_prune_strength = 1.0f;
+  // Minimum completed node visits before RPB activates (CPU guard).
+  uint32_t backup_prune_min_visits = 32;
+  // Rank root/PV move choices by pruned equilibrium visit weight instead of raw
+  // completed visits (requires backup_prune_strength > 0).
+  bool pruned_visits_move_selection = false;
+
+  float CpuctAt(uint32_t visits) const {
+    return cpuct + cpuct_factor * std::log((visits + cpuct_base) / cpuct_base);
+  }
 
   static void Populate(OptionsParser* options);
   // Moves-left stays off if the backend has no moves-left head.
@@ -155,7 +168,8 @@ struct PuctPolicy {
                                                     const Params& params) {
     const auto value = GetProvenNodeValue(node, params);
     if (!value) return std::nullopt;
-    return BackupLeaf(node, *value, /*is_repetition=*/false);
+    node.stats.Add(*value);
+    return Self::MakeProvenParentBackup(std::as_const(node), *value, params);
   }
   // Substitutes a parent-frame repetition draw when stepping past an in-search
   // two-fold repetition, unless `backup` is already proven under
@@ -212,6 +226,55 @@ struct PuctPolicy {
                                      const Params& params);
 
  protected:
+  // Snapshot of visited edges needed to solve the current PUCT water level
+  // `alpha*` for RPB and pruned-visit move selection. Arrays are left
+  // uninitialized; only indices `[0, visited_edges_count)` are written/read.
+  struct WaterLevelInput {
+    std::array<double, kMaxEdges> edge_q;
+    std::array<double, kMaxEdges> edge_kp;
+    std::array<uint32_t, kMaxEdges> edge_visits;
+    std::array<uint8_t, kMaxEdges> edge_index;
+    size_t visited_edges_count = 0;
+    uint64_t children_visits_count = 0;
+    double q_max = -2.0;
+    double alpha_lo = 0.0;
+    double alpha_hi = -2.0;
+  };
+
+  // Clamps `stats.Q()` to `[bounds.lower, bounds.upper]` when StickyEndgames is
+  // enabled (for proven nodes `lower == upper`, returning the exact outcome).
+  static float StickyQ(const ValueStats& stats, const Params& params) {
+    return params.sticky_endgames
+               ? std::clamp<float>(stats.Q(), stats.bounds.lower,
+                                   stats.bounds.upper)
+               : stats.Q();
+  }
+
+  // Value reported by `FillThinkingInfo` for a non-proven node; policies such
+  // as `PuctDag` may override to report their regularized node value.
+  static VisitValue DisplayNodeValue(const Node<Self>& node,
+                                     const Params& /*params*/) {
+    return {.q = node.stats.Q(), .d = node.stats.D(), .m = node.stats.M()};
+  }
+
+  // Parent-frame backup after `TryBackupProven` updates a proven node; defaults
+  // to `MakeLeafParentBackup`.
+  static BackupValue MakeProvenParentBackup(const Node<Self>& node,
+                                            const VisitValue& value,
+                                            const Params& /*params*/) {
+    return Self::MakeLeafParentBackup(node, value, /*is_repetition=*/false);
+  }
+
+  // Populates `input` from `node`'s visited edges; returns false if fewer than
+  // 2 visited edges exist or any parameter/input is degenerate.
+  static bool BuildWaterLevelInput(const Node<Self>& node, const Params& params,
+                                   WaterLevelInput& input);
+
+  // Solves `sum_e max(0, K * P_e / (alpha - c_e) - 1) == N_c` via safeguarded
+  // Newton/geometric-bisection on `[alpha_lo, alpha_hi]`. Returns `nullopt` if
+  // the node is already at equilibrium (`f(alpha_hi) >= -1e-6`) or degenerate.
+  static std::optional<double> SolveWaterLevel(const WaterLevelInput& input);
+
   // Tightens `edge`'s bounds with `bounds` and, if they changed, recomputes
   // `node`'s bounds from its edges.
   static void TightenEdgeBounds(Node<Self>& node, TriedEdge<Self>& edge,
@@ -234,14 +297,6 @@ struct PuctPolicy {
     node.stats.Add(value);
     return Self::MakeLeafParentBackup(std::as_const(node), value,
                                       is_repetition);
-  }
-  // Clamps `stats.Q()` to `[bounds.lower, bounds.upper]` when StickyEndgames is
-  // enabled (for proven nodes `lower == upper`, returning the exact outcome).
-  static float StickyQ(const ValueStats& stats, const Params& params) {
-    return params.sticky_endgames
-               ? std::clamp<float>(stats.Q(), stats.bounds.lower,
-                                   stats.bounds.upper)
-               : stats.Q();
   }
   static bool IsProvenLoss(const ValueStats& stats, const Params& params) {
     return params.sticky_endgames && stats.bounds.Proven() &&
@@ -283,10 +338,7 @@ void PuctPolicy<Self>::PickEdgesForBatch(
     }
   }
 
-  const float cpuct =
-      params.cpuct +
-      params.cpuct_factor *
-          std::log((stats.visits + params.cpuct_base) / params.cpuct_base);
+  const float cpuct = params.CpuctAt(stats.visits);
   const float puct_mult =
       cpuct * std::sqrt(static_cast<float>(
                   std::max<uint64_t>(1, completed_children_visits)));
@@ -491,11 +543,213 @@ std::optional<VisitValue> PuctPolicy<Self>::GetProvenNodeValue(
 }
 
 template <typename Self>
+bool PuctPolicy<Self>::BuildWaterLevelInput(const Node<Self>& node,
+                                            const Params& params,
+                                            WaterLevelInput& input) {
+  const auto edges = node.edges();
+  const auto tried = node.tried();
+  if (tried.size() < 2) return false;
+
+  // Floor zero/underflowed priors strictly positive so `f(alpha) -> +inf` as
+  // `alpha -> q_max+` even if the max-Q edge had a zero FP16 prior. Decode
+  // PackedPrior into float32 first (hardware F16C) to avoid GCC emitting soft
+  // `__extendhfdf2` calls on direct `_Float16 -> double` casts.
+  constexpr float kMinPrior = 1e-7f;
+  std::array<float, kMaxEdges> edge_prior;
+  size_t visited_edges_count = 0;
+  uint64_t children_visits_count = 0;
+  double q_max = -std::numeric_limits<double>::infinity();
+  for (size_t i = 0; i < tried.size(); ++i) {
+    const uint32_t visits = tried[i].stats.visits;
+    if (visits == 0) continue;
+    const double q = static_cast<double>(StickyQ(tried[i].stats, params));
+    if (!std::isfinite(q)) return false;
+    const float raw_prior = static_cast<float>(edges[i].prior);
+    edge_prior[visited_edges_count] =
+        (std::isfinite(raw_prior) && raw_prior > kMinPrior) ? raw_prior
+                                                            : kMinPrior;
+    input.edge_index[visited_edges_count] = static_cast<uint8_t>(i);
+    input.edge_q[visited_edges_count] = q;
+    input.edge_visits[visited_edges_count] = visits;
+    children_visits_count += visits;
+    if (q > q_max) q_max = q;
+    ++visited_edges_count;
+  }
+  if (visited_edges_count < 2 || children_visits_count == 0) return false;
+
+  const double k = static_cast<double>(params.CpuctAt(node.stats.visits)) *
+                   std::sqrt(static_cast<double>(children_visits_count)) /
+                   static_cast<double>(params.backup_prune_strength);
+  if (!(k > 0.0) || !std::isfinite(k)) return false;
+
+  double q_max_kp_sum = 0.0;
+  size_t q_max_edges_count = 0;
+  double alpha_hi = -std::numeric_limits<double>::infinity();
+  for (size_t j = 0; j < visited_edges_count; ++j) {
+    const double kp = k * static_cast<double>(edge_prior[j]);
+    input.edge_kp[j] = kp;
+    const double edge_alpha =
+        input.edge_q[j] +
+        kp / (1.0 + static_cast<double>(input.edge_visits[j]));
+    if (edge_alpha > alpha_hi) alpha_hi = edge_alpha;
+    if (input.edge_q[j] == q_max) {
+      q_max_kp_sum += kp;
+      ++q_max_edges_count;
+    }
+  }
+
+  double alpha_lo = q_max + q_max_kp_sum /
+                                (static_cast<double>(q_max_edges_count) +
+                                 static_cast<double>(children_visits_count));
+  if (alpha_lo > alpha_hi) alpha_lo = alpha_hi;
+  if (!(alpha_lo > q_max) || !std::isfinite(alpha_lo) ||
+      !std::isfinite(alpha_hi)) {
+    return false;
+  }
+
+  input.visited_edges_count = visited_edges_count;
+  input.children_visits_count = children_visits_count;
+  input.q_max = q_max;
+  input.alpha_lo = alpha_lo;
+  input.alpha_hi = alpha_hi;
+  return true;
+}
+
+template <typename Self>
+std::optional<double> PuctPolicy<Self>::SolveWaterLevel(
+    const WaterLevelInput& input) {
+  const size_t visited_edges_count = input.visited_edges_count;
+  const double target_total = static_cast<double>(input.children_visits_count);
+
+  // Fast-path: at `alpha_hi = max_e(c_e + K * P_e / (1 + N_e))`, every edge
+  // satisfies `n_e(alpha_hi) <= N_e`, so `-f(alpha_hi)` upper-bounds the total
+  // visits that could be pruned at `alpha* <= alpha_hi`. Evaluate `df_hi` in
+  // the same pass so near-equilibrium nodes converge in 1 Newton step from
+  // `alpha_hi`.
+  double sum_hi = 0.0;
+  double df_hi = 0.0;
+  for (size_t j = 0; j < visited_edges_count; ++j) {
+    const double inv_gap = 1.0 / (input.alpha_hi - input.edge_q[j]);
+    const double ratio = input.edge_kp[j] * inv_gap;
+    const bool is_active = ratio > 1.0;
+    sum_hi += is_active ? (ratio - 1.0) : 0.0;
+    df_hi -= is_active ? (ratio * inv_gap) : 0.0;
+  }
+  const double f_hi = sum_hi - target_total;
+  if (!std::isfinite(f_hi) || f_hi >= -1e-6) return std::nullopt;
+  const double f_tol = std::clamp(1e-4 * target_total, 1e-4, 0.25);
+  if (f_hi >= -f_tol) return input.alpha_hi;
+
+  double lo = input.alpha_lo;
+  double hi = input.alpha_hi;
+  double alpha = lo;
+  double prev_abs_f = std::abs(f_hi);
+  bool is_last_step_newton = false;
+  if (df_hi < 0.0 && std::isfinite(df_hi)) {
+    const double candidate = hi - f_hi / df_hi;
+    if (candidate > lo && candidate < hi) {
+      alpha = candidate;
+      is_last_step_newton = true;
+    }
+  }
+
+  constexpr int kMaxIterations = 12;
+  for (int iter = 0; iter < kMaxIterations; ++iter) {
+    double sum = 0.0;
+    double df = 0.0;
+    for (size_t j = 0; j < visited_edges_count; ++j) {
+      const double inv_gap = 1.0 / (alpha - input.edge_q[j]);
+      const double ratio = input.edge_kp[j] * inv_gap;
+      const bool is_active = ratio > 1.0;
+      sum += is_active ? (ratio - 1.0) : 0.0;
+      df -= is_active ? (ratio * inv_gap) : 0.0;
+    }
+    const double f = sum - target_total;
+    if (!std::isfinite(f) || !std::isfinite(df)) break;
+    if (std::abs(f) <= f_tol) return alpha;
+
+    if (f > 0.0) {
+      lo = alpha;
+    } else {
+      hi = alpha;
+    }
+    if (hi - lo <= 1e-13 * (1.0 + std::abs(alpha))) {
+      return 0.5 * (lo + hi);
+    }
+
+    double next = std::numeric_limits<double>::quiet_NaN();
+    const bool should_try_newton =
+        df < 0.0 && (!is_last_step_newton || std::abs(f) <= 0.4 * prev_abs_f);
+    if (should_try_newton) {
+      const double candidate = alpha - f / df;
+      if (candidate > lo && candidate < hi) {
+        next = candidate;
+        is_last_step_newton = true;
+      }
+    }
+    if (!std::isfinite(next)) {
+      const double d_lo = lo - input.q_max;
+      const double d_hi = hi - input.q_max;
+      const double geometric_mid = input.q_max + std::sqrt(d_lo * d_hi);
+      if (geometric_mid > lo && geometric_mid < hi) {
+        next = geometric_mid;
+      } else {
+        next = 0.5 * (lo + hi);
+        if (!(next > lo && next < hi)) return hi;
+      }
+      is_last_step_newton = false;
+    }
+    prev_abs_f = std::abs(f);
+    alpha = next;
+  }
+  return 0.5 * (lo + hi);
+}
+
+template <typename Self>
 size_t PuctPolicy<Self>::GetBestMoveIndex(const Node<Self>& node,
                                           const Params& params) {
   const auto edges = node.edges();
   const auto tried = node.tried();
   assert(!edges.empty());
+  if (params.pruned_visits_move_selection &&
+      params.backup_prune_strength > 0.0f &&
+      node.stats.visits >= params.backup_prune_min_visits &&
+      tried.size() >= 2) {
+    WaterLevelInput input;
+    if (BuildWaterLevelInput(node, params, input)) {
+      if (const std::optional<double> alpha = SolveWaterLevel(input)) {
+        std::array<double, kMaxEdges> pruned_visits;
+        const size_t candidate_count = std::min(tried.size() + 1, edges.size());
+        std::fill_n(pruned_visits.begin(), candidate_count, 0.0);
+        for (size_t j = 0; j < input.visited_edges_count; ++j) {
+          const uint8_t edge_index = input.edge_index[j];
+          const double gap = *alpha - input.edge_q[j];
+          const double kp = input.edge_kp[j];
+          const double target = kp > gap ? (kp / gap - 1.0) : 0.0;
+          pruned_visits[edge_index] =
+              std::min<double>(input.edge_visits[j], target);
+        }
+        const auto rank = [&](const LegalEdge& edge) {
+          const size_t i = static_cast<size_t>(&edge - edges.data());
+          const EdgeStats s = i < tried.size() && tried[i].stats.visits > 0
+                                  ? tried[i].stats
+                                  : EdgeStats{};
+          const int outcome =
+              params.sticky_endgames && s.bounds.Proven() ? s.bounds.lower : 0;
+          return std::tuple(outcome, -outcome * s.bounds.plies,
+                            pruned_visits[i], StickyQ(s, params));
+        };
+        const std::span candidates(edges.data(),
+                                   std::min(tried.size() + 1, edges.size()));
+        return static_cast<size_t>(
+            absl::c_max_element(candidates,
+                                [&](const LegalEdge& a, const LegalEdge& b) {
+                                  return rank(a) < rank(b);
+                                }) -
+            candidates.begin());
+      }
+    }
+  }
   const auto rank = [&](const LegalEdge& edge) {
     const size_t i = static_cast<size_t>(&edge - edges.data());
     const EdgeStats s = i < tried.size() && tried[i].stats.visits > 0
@@ -525,8 +779,14 @@ void PuctPolicy<Self>::FillThinkingInfo(const Node<Self>& node,
   const NodeStats& stats = node.stats;
   if (!stats.visits) return;
   const std::optional<VisitValue> proven = GetProvenNodeValue(node, params);
-  const float q = StickyQ(stats, params);
-  const float d = proven ? proven->d : stats.D();
+  const VisitValue display =
+      proven ? *proven : Self::DisplayNodeValue(node, params);
+  const float q =
+      proven ? proven->q
+      : params.sticky_endgames
+          ? std::clamp<float>(display.q, stats.bounds.lower, stats.bounds.upper)
+          : display.q;
+  const float d = proven ? proven->d : display.d;
   info.wdl = WdlFromValue(q, d);
   const GameResultBounds& bounds = stats.bounds;
   // A terminal root (0 plies) has no move to show a mate for.

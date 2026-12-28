@@ -242,6 +242,9 @@ TEST(Lc5PuctTest, OptionDefaultsMatchParams) {
   EXPECT_EQ(params.moves_left.quadratic_factor,
             defaults.moves_left.quadratic_factor);
   EXPECT_FALSE(params.sticky_endgames);
+  EXPECT_EQ(params.backup_prune_strength, defaults.backup_prune_strength);
+  EXPECT_EQ(params.backup_prune_min_visits, defaults.backup_prune_min_visits);
+  EXPECT_FALSE(params.pruned_visits_move_selection);
 }
 
 TEST(Lc5PuctTest, OptionsReachParams) {
@@ -252,12 +255,18 @@ TEST(Lc5PuctTest, OptionsReachParams) {
   parser.SetUciOption("MovesLeft", "true");
   parser.SetUciOption("MovesLeftSlope", "0.01");
   parser.SetUciOption("StickyEndgames", "true");
+  parser.SetUciOption("BackupPruneStrength", "1.5");
+  parser.SetUciOption("BackupPruneMinVisits", "64");
+  parser.SetUciOption("PrunedVisitsMoveSelection", "true");
   const auto params = PuctParams::FromOptions(parser.GetOptionsDict(), kMlh);
   EXPECT_EQ(params.cpuct, 3.0f);
   EXPECT_EQ(params.fpu_strategy, FpuStrategy::kAbsolute);
   EXPECT_TRUE(params.moves_left.enabled);
   EXPECT_EQ(params.moves_left.slope, 0.01f);
   EXPECT_TRUE(params.sticky_endgames);
+  EXPECT_EQ(params.backup_prune_strength, 1.5f);
+  EXPECT_EQ(params.backup_prune_min_visits, 64u);
+  EXPECT_TRUE(params.pruned_visits_move_selection);
   // Without a moves-left head the option has no effect.
   EXPECT_FALSE(
       PuctParams::FromOptions(parser.GetOptionsDict(), MakeAttributes(false))
@@ -2512,6 +2521,572 @@ TEST(Lc5PuctTest, GatherBatchHandlesConcurrentRootBecomingInFlightCleanly) {
   EXPECT_EQ(stats.out_of_order_completed_count, 0u);
   EXPECT_EQ(metrics.collision_events.load(), 0u);
   EXPECT_EQ(metrics.collision_visits.load(), 0u);
+}
+
+std::unique_ptr<SearchAlgorithm> MakeRpbEngine(
+    std::string_view backup_prune_strength,
+    std::string_view backup_prune_min_visits = "32",
+    bool sticky_endgames = false,
+    bool pruned_visits_move_selection = false,
+    std::string_view cpuct = "2") {
+  OptionsParser parser = MakeOptionsParser(
+      {{"CPuct", cpuct},
+       {"CPuctBase", "100"},
+       {"CPuctFactor", "0"},
+       {"FpuStrategy", "absolute"},
+       {"FpuValue", "0"},
+       {"MovesLeft", "false"},
+       {"StickyEndgames", sticky_endgames ? "true" : "false"},
+       {"BackupPruneStrength", backup_prune_strength},
+       {"BackupPruneMinVisits", backup_prune_min_visits},
+       {"PrunedVisitsMoveSelection",
+        pruned_visits_move_selection ? "true" : "false"},
+       {"HistoryKeyLength", "0"}});
+  auto engine = MakeSearchAlgorithm("puct-dag");
+  engine->Configure(parser.GetOptionsDict(), kMlh);
+  return engine;
+}
+
+TEST(Lc5PuctTest, PuctDagRpbDisabledIsBitIdenticalToRawMean) {
+  PositionHistory parent_h;
+  parent_h.Reset(Position::FromFen(ChessBoard::kStartposFen));
+  const auto parent_legal = parent_h.Last().GetBoard().GenerateLegalMoves();
+  const Move m_to_node = parent_legal[0];
+
+  PositionHistory node_h = parent_h;
+  node_h.Append(m_to_node);
+  auto node_legal = node_h.Last().GetBoard().GenerateLegalMoves();
+  absl::c_sort(node_legal,
+               [](Move a, Move b) { return a.raw_data() < b.raw_data(); });
+  const Move m_stale = node_legal[0];
+  const Move m_refute = node_legal[1];
+
+  const VisitOrigin parent{.key = MakeNodeKey(parent_h, 0),
+                           .history = parent_h};
+  const VisitOrigin node{.key = MakeNodeKey(node_h, 0), .history = node_h};
+
+  auto engine = MakeRpbEngine(/*backup_prune_strength=*/"0", "4");
+  Metrics metrics;
+  ASSERT_TRUE(engine->InsertNode(
+      parent.key,
+      {.leaf = {.q = 0.0f, .d = 0.2f, .m = 10.0f},
+       .moves = {m_to_node},
+       .priors = {1.0f}}));
+  ASSERT_TRUE(engine->InsertNode(
+      node.key,
+      {.leaf = {.q = 0.0f, .d = 0.2f, .m = 10.0f},
+       .moves = {m_stale, m_refute},
+       .priors = {0.8f, 0.2f}}));
+
+  // Sync parent -> node first (TT hit).
+  const auto sync = GatherOne(*engine, parent, metrics);
+  ASSERT_TRUE(sync.leaves.empty());
+
+  // Drive asymmetric visits at `node` where `m_stale` has 80 visits at Q=-0.4
+  // and `m_refute` has 20 visits at Q=+0.6.
+  int stale_count = 0;
+  int refute_count = 0;
+  for (int i = 0; i < 100; ++i) {
+    const auto batch = GatherOne(*engine, parent, metrics);
+    ASSERT_EQ(batch.leaves.size(), 1u);
+    ASSERT_EQ(batch.leaves[0].path.size(), 2u);
+    const Move picked = batch.leaves[0].path[1].move;
+    if (picked == m_stale) {
+      ++stale_count;
+      // Child frame is negated: q = +0.4 -> node sees -0.4.
+      BackupLeaf(*engine, batch.leaves[0], {.q = 0.4f, .d = 0.3f, .m = 19.0f},
+                 metrics);
+    } else {
+      ASSERT_EQ(picked, m_refute);
+      ++refute_count;
+      // Child frame is negated: q = -0.6 -> node sees +0.6.
+      BackupLeaf(*engine, batch.leaves[0], {.q = -0.6f, .d = 0.1f, .m = 9.0f},
+                 metrics);
+    }
+  }
+  ASSERT_GT(stale_count, 0);
+  ASSERT_GT(refute_count, 0);
+
+  // With BackupPruneStrength == 0, parent's cached edge value must match the
+  // exact raw visit-weighted mean of `node` (v0 + stale + refute).
+  const double total_visits = 1.0 + stale_count + refute_count;
+  const double expected_node_q =
+      (0.0 + stale_count * (-0.4) + refute_count * 0.6) / total_visits;
+  const double expected_node_d =
+      (0.2 + stale_count * 0.3 + refute_count * 0.1) / total_visits;
+  const NodeSummary parent_summary = engine->GetNodeSummary(parent.key);
+  ASSERT_EQ(parent_summary.tried_edges.size(), 1u);
+  EXPECT_NEAR(parent_summary.tried_edges[0].wl, -expected_node_q, 1e-5);
+  EXPECT_NEAR(parent_summary.tried_edges[0].d, expected_node_d, 1e-5);
+}
+
+TEST(Lc5PuctTest, PuctDagRpbEquilibriumNoOpMatchesRawMean) {
+  // When a node's edges are in PUCT equilibrium (equal Q and visits
+  // proportional to priors with `N_e + 1` proportional to `P_e`), RPB must
+  // match the raw visit-weighted mean with zero distortion.
+  PositionHistory parent_h;
+  parent_h.Reset(Position::FromFen(ChessBoard::kStartposFen));
+  const Move m_to_node = parent_h.Last().GetBoard().GenerateLegalMoves()[0];
+  PositionHistory node_h = parent_h;
+  node_h.Append(m_to_node);
+  auto node_legal = node_h.Last().GetBoard().GenerateLegalMoves();
+  absl::c_sort(node_legal,
+               [](Move a, Move b) { return a.raw_data() < b.raw_data(); });
+  const Move m0 = node_legal[0];
+  const Move m1 = node_legal[1];
+  const Move m2 = node_legal[2];
+
+  const VisitOrigin parent{.key = MakeNodeKey(parent_h, 0),
+                           .history = parent_h};
+  const NodeKey node_key = MakeNodeKey(node_h, 0);
+
+  auto base_engine = MakeRpbEngine(/*backup_prune_strength=*/"0", "8");
+  auto rpb_engine = MakeRpbEngine(/*backup_prune_strength=*/"1", "8");
+  Metrics base_metrics;
+  Metrics rpb_metrics;
+
+  for (SearchAlgorithm* eng : {base_engine.get(), rpb_engine.get()}) {
+    ASSERT_TRUE(eng->InsertNode(
+        parent.key, {.leaf = {.q = 0.0f, .d = 0.4f, .m = 20.0f},
+                     .moves = {m_to_node},
+                     .priors = {1.0f}}));
+    ASSERT_TRUE(eng->InsertNode(
+        node_key, {.leaf = {.q = 0.2f, .d = 0.4f, .m = 19.0f},
+                   .moves = {m0, m1, m2},
+                   .priors = {0.5f, 0.3f, 0.2f}}));
+  }
+
+  // Run 200 PUCT visits through `parent -> node` with stationary child values.
+  // Because PUCT allocates visits along its own equilibrium, RPB (s = 1) must
+  // track the raw mean closely.
+  for (int i = 0; i < 201; ++i) {
+    const auto b_base = GatherOne(*base_engine, parent, base_metrics);
+    const auto b_rpb = GatherOne(*rpb_engine, parent, rpb_metrics);
+    ASSERT_EQ(b_base.leaves.size(), b_rpb.leaves.size());
+    if (!b_base.leaves.empty()) {
+      const auto value_for = [&](Move m) -> VisitValue {
+        if (m == m0) return {.q = -0.30f, .d = 0.20f, .m = 18.0f};
+        if (m == m1) return {.q = -0.20f, .d = 0.30f, .m = 18.0f};
+        return {.q = -0.10f, .d = 0.40f, .m = 18.0f};
+      };
+      BackupLeaf(*base_engine, b_base.leaves[0],
+                 value_for(b_base.leaves[0].path[1].move), base_metrics);
+      BackupLeaf(*rpb_engine, b_rpb.leaves[0],
+                 value_for(b_rpb.leaves[0].path[1].move), rpb_metrics);
+    }
+  }
+
+  const NodeSummary base_parent = base_engine->GetNodeSummary(parent.key);
+  const NodeSummary rpb_parent = rpb_engine->GetNodeSummary(parent.key);
+  ASSERT_EQ(base_parent.tried_edges.size(), 1u);
+  ASSERT_EQ(rpb_parent.tried_edges.size(), 1u);
+  EXPECT_NEAR(rpb_parent.tried_edges[0].wl, base_parent.tried_edges[0].wl,
+              2e-3);
+  EXPECT_NEAR(rpb_parent.tried_edges[0].d, base_parent.tried_edges[0].d, 2e-3);
+}
+
+TEST(Lc5PuctTest, PuctDagRpbFastFlipOnSurpriseAndMirageReversion) {
+  // Build `parent -> node -> {m_stale -> child_stale, m_refute -> child_refute}`.
+  // Phase 1: `m_stale` accumulates ~2,000 visits at Q = +0.20 (from `node`).
+  // Phase 2: `child_stale` blunders (`m_stale` drops to -0.20) while `m_refute`
+  //          rises to +0.40. RPB must flip `parent`'s cached value in
+  //          O(sqrt(N)/Delta) visits (matching the analytic water-level weight)
+  //          while baseline remains stuck near the stale average.
+  // Phase 3 (Mirage): `m_refute` turns out to be a mirage and drops to -0.40
+  //          while `m_stale` recovers to +0.20. Because RPB is stateless, it
+  //          must revert smoothly with zero residue.
+  PositionHistory parent_h;
+  parent_h.Reset(Position::FromFen(ChessBoard::kStartposFen));
+  const Move m_to_node = parent_h.Last().GetBoard().GenerateLegalMoves()[0];
+  PositionHistory node_h = parent_h;
+  node_h.Append(m_to_node);
+  auto node_legal = node_h.Last().GetBoard().GenerateLegalMoves();
+  absl::c_sort(node_legal,
+               [](Move a, Move b) { return a.raw_data() < b.raw_data(); });
+  const Move m_stale = node_legal[0];
+  const Move m_refute = node_legal[1];
+
+  PositionHistory stale_h = node_h;
+  stale_h.Append(m_stale);
+  const Move stale_reply = stale_h.Last().GetBoard().GenerateLegalMoves()[0];
+
+  PositionHistory refute_h = node_h;
+  refute_h.Append(m_refute);
+  const Move refute_reply = refute_h.Last().GetBoard().GenerateLegalMoves()[0];
+
+  const VisitOrigin parent{.key = MakeNodeKey(parent_h, 0),
+                           .history = parent_h};
+  const VisitOrigin node{.key = MakeNodeKey(node_h, 0), .history = node_h};
+  const VisitOrigin child_stale{.key = MakeNodeKey(stale_h, 0),
+                                .history = stale_h};
+  const VisitOrigin child_refute{.key = MakeNodeKey(refute_h, 0),
+                                 .history = refute_h};
+
+  auto base_engine = MakeRpbEngine(/*backup_prune_strength=*/"0", "32");
+  auto rpb_engine = MakeRpbEngine(/*backup_prune_strength=*/"1", "32");
+  Metrics base_metrics;
+  Metrics rpb_metrics;
+
+  for (SearchAlgorithm* eng : {base_engine.get(), rpb_engine.get()}) {
+    ASSERT_TRUE(eng->InsertNode(
+        parent.key, {.leaf = {.q = 0.0f, .d = 0.2f, .m = 20.0f},
+                     .moves = {m_to_node},
+                     .priors = {1.0f}}));
+    ASSERT_TRUE(eng->InsertNode(
+        node.key, {.leaf = {.q = 0.0f, .d = 0.2f, .m = 19.0f},
+                   .moves = {m_stale, m_refute},
+                   .priors = {0.7f, 0.3f}}));
+    ASSERT_TRUE(eng->InsertNode(
+        child_stale.key, {.leaf = {.q = -0.2f, .d = 0.3f, .m = 18.0f},
+                          .moves = {stale_reply},
+                          .priors = {1.0f}}));
+    ASSERT_TRUE(eng->InsertNode(
+        child_refute.key, {.leaf = {.q = 0.2f, .d = 0.2f, .m = 18.0f},
+                           .moves = {refute_reply},
+                           .priors = {1.0f}}));
+  }
+
+  // Phase 1: 10,000 visits where `m_stale` is clearly better (+0.20 vs -0.20).
+  const auto run_visits = [](SearchAlgorithm& eng, const VisitOrigin& origin,
+                             int count, const VisitValue& stale_leaf_val,
+                             const VisitValue& refute_leaf_val, Move m_stale_mv,
+                             Metrics& metrics) {
+    for (int i = 0; i < count; ++i) {
+      const auto b = GatherOne(eng, origin, metrics);
+      if (!b.leaves.empty()) {
+        const bool is_stale = b.leaves[0].path.size() >= 2 &&
+                              b.leaves[0].path[1].move == m_stale_mv;
+        BackupLeaf(eng, b.leaves[0],
+                   is_stale ? stale_leaf_val : refute_leaf_val, metrics);
+      }
+    }
+  };
+  // Note: leaf is at depth 3 (grandchild, same side as `node`).
+  // So grandchild q = +0.20 -> child_stale sees -0.20 -> `node` sees +0.20.
+  const VisitValue phase1_stale_leaf{.q = 0.20f, .d = 0.30f, .m = 17.0f};
+  const VisitValue phase1_refute_leaf{.q = -0.20f, .d = 0.20f, .m = 17.0f};
+  run_visits(*base_engine, parent, 10000, phase1_stale_leaf, phase1_refute_leaf,
+             m_stale, base_metrics);
+  run_visits(*rpb_engine, parent, 10000, phase1_stale_leaf, phase1_refute_leaf,
+             m_stale, rpb_metrics);
+
+  const NodeSummary rpb_node_p1 = rpb_engine->GetNodeSummary(node.key);
+  ASSERT_EQ(rpb_node_p1.tried_edges.size(), 2u);
+  ASSERT_GT(rpb_node_p1.tried_edges[0].visits, 9500u);
+
+  // Phase 2: Blunder/refutation! `m_refute` jumps to +0.50 while `m_stale`
+  // remains at +0.20 (Delta = 0.30). Drive 600 visits into `child_refute` to
+  // flip its mean, then 600 visits from `parent` (O(sqrt(N)/Delta) ~ 500
+  // visits, vs O(N) ~ 10,000 for baseline!).
+  const VisitValue phase2_refute_leaf{.q = 0.50f, .d = 0.10f, .m = 17.0f};
+  for (SearchAlgorithm* eng : {base_engine.get(), rpb_engine.get()}) {
+    Metrics m;
+    for (int i = 0; i < 600; ++i) {
+      const auto b = GatherOne(*eng, child_refute, m);
+      if (!b.leaves.empty()) BackupLeaf(*eng, b.leaves[0], phase2_refute_leaf, m);
+    }
+  }
+  run_visits(*base_engine, parent, 600, phase1_stale_leaf, phase2_refute_leaf,
+             m_stale, base_metrics);
+  run_visits(*rpb_engine, parent, 600, phase1_stale_leaf, phase2_refute_leaf,
+             m_stale, rpb_metrics);
+
+  // Parent caches `-V(node)`. With `m_stale` at ~9,800 visits (Q = +0.20) and
+  // `m_refute` at ~800 visits (Q ~ +0.43), baseline is stuck near +0.22 while
+  // RPB caps `m_stale`'s weight at w_S ~ K*P_s/Delta ~ 600 << 9,800, shifting
+  // node V well above +0.32!
+  const NodeSummary base_parent_p2 = base_engine->GetNodeSummary(parent.key);
+  const NodeSummary rpb_parent_p2 = rpb_engine->GetNodeSummary(parent.key);
+  const float base_node_v_p2 = -base_parent_p2.tried_edges[0].wl;
+  const float rpb_node_v_p2 = -rpb_parent_p2.tried_edges[0].wl;
+  EXPECT_LT(base_node_v_p2, 0.23f);
+  EXPECT_GT(rpb_node_v_p2, 0.32f);
+  EXPECT_GT(rpb_node_v_p2 - base_node_v_p2, 0.10f);
+
+  // Verify RPB matches the exact analytic water-level weight `w_S` for Q & D!
+  const NodeSummary rpb_node_p2 = rpb_engine->GetNodeSummary(node.key);
+  ASSERT_EQ(rpb_node_p2.tried_edges.size(), 2u);
+  const double n_s = static_cast<double>(rpb_node_p2.tried_edges[0].visits);
+  const double q_s = static_cast<double>(rpb_node_p2.tried_edges[0].wl);
+  const double d_s = static_cast<double>(rpb_node_p2.tried_edges[0].d);
+  const double n_r = static_cast<double>(rpb_node_p2.tried_edges[1].visits);
+  const double q_r = static_cast<double>(rpb_node_p2.tried_edges[1].wl);
+  const double d_r = static_cast<double>(rpb_node_p2.tried_edges[1].d);
+  const double n_c = n_s + n_r;
+  const double k_p2 = 2.0 * std::sqrt(n_c);
+  // Solve `k*0.7/(a - q_s) - 1 + k*0.3/(a - q_r) - 1 = n_c` by bisection to
+  // cross-check the production solver independently.
+  double lo_a = q_r + 1e-12;
+  double hi_a = std::max(q_s + k_p2 * 0.7 / (1.0 + n_s),
+                         q_r + k_p2 * 0.3 / (1.0 + n_r));
+  for (int it = 0; it < 100; ++it) {
+    const double mid = 0.5 * (lo_a + hi_a);
+    const double f = std::max(0.0, k_p2 * 0.7 / (mid - q_s) - 1.0) +
+                     std::max(0.0, k_p2 * 0.3 / (mid - q_r) - 1.0) - n_c;
+    if (f > 0.0) {
+      lo_a = mid;
+    } else {
+      hi_a = mid;
+    }
+  }
+  const double alpha_ref = 0.5 * (lo_a + hi_a);
+  const double w_s =
+      std::min(n_s, std::max(0.0, k_p2 * 0.7 / (alpha_ref - q_s) - 1.0));
+  const double w_r =
+      std::min(n_r, std::max(0.0, k_p2 * 0.3 / (alpha_ref - q_r) - 1.0));
+  const double expected_v_q = (0.0 + w_s * q_s + w_r * q_r) / (1.0 + w_s + w_r);
+  const double expected_v_d = (0.2 + w_s * d_s + w_r * d_r) / (1.0 + w_s + w_r);
+  EXPECT_LT(w_s, 800.0);
+  EXPECT_NEAR(rpb_node_v_p2, expected_v_q, 1e-4);
+  EXPECT_NEAR(rpb_parent_p2.tried_edges[0].d, expected_v_d, 1e-4);
+
+  // WDL validity check on parent's cached edge and root ThinkingInfo.
+  EXPECT_LE(std::abs(rpb_parent_p2.tried_edges[0].wl) +
+                rpb_parent_p2.tried_edges[0].d,
+            1.0f + 1e-6f);
+  ThinkingInfo rpb_node_info;
+  rpb_engine->FillThinkingInfo(node, rpb_node_info);
+  EXPECT_EQ(rpb_node_info.score, CentipawnsFromQ(rpb_node_v_p2));
+
+  // Phase 3 (Mirage): `m_refute` collapses back to -0.30! Drive 1,500 visits
+  // into `child_refute` at -0.30, then 100 visits from `parent`. RPB must
+  // revert smoothly back toward `m_stale` (+0.20) with no stale residue.
+  const VisitValue phase3_mirage_leaf{.q = -0.30f, .d = 0.20f, .m = 17.0f};
+  for (int i = 0; i < 1500; ++i) {
+    const auto b = GatherOne(*rpb_engine, child_refute, rpb_metrics);
+    if (!b.leaves.empty()) {
+      BackupLeaf(*rpb_engine, b.leaves[0], phase3_mirage_leaf, rpb_metrics);
+    }
+  }
+  run_visits(*rpb_engine, parent, 100, phase1_stale_leaf, phase3_mirage_leaf,
+             m_stale, rpb_metrics);
+  const NodeSummary rpb_parent_p3 = rpb_engine->GetNodeSummary(parent.key);
+  const float rpb_node_v_p3 = -rpb_parent_p3.tried_edges[0].wl;
+  EXPECT_NEAR(rpb_node_v_p3, 0.19f, 0.03f);
+  EXPECT_LE(std::abs(rpb_parent_p3.tried_edges[0].wl) +
+                rpb_parent_p3.tried_edges[0].d,
+            1.0f + 1e-6f);
+}
+
+TEST(Lc5PuctTest, PuctDagRpbContinuityAndDivergenceIdempotence) {
+  // 1. Continuity: an epsilon perturbation in a child's Q produces an
+  //    O(epsilon) change in parent's cached RPB value (no jump discontinuity).
+  PositionHistory root_h;
+  root_h.Reset(Position::FromFen("k7/p7/P7/8/8/8/8/7K w - - 0 1"));
+  const Move kg1 = Move::White({kFileH, kRank1}, {kFileG, kRank1});
+  const Move kh2 = Move::White({kFileH, kRank1}, {kFileH, kRank2});
+  const Move kb8 = Move::White({kFileA, kRank1}, {kFileB, kRank1});
+  const Move kg1_kg2 = Move::White({kFileG, kRank1}, {kFileG, kRank2});
+  const Move kh2_kg2 = Move::White({kFileH, kRank2}, {kFileG, kRank2});
+
+  PositionHistory p1_h = root_h;
+  p1_h.Append(kg1);
+  p1_h.Append(kb8);
+  PositionHistory p2_h = root_h;
+  p2_h.Append(kh2);
+  p2_h.Append(kb8);
+  PositionHistory shared_h = p1_h;
+  shared_h.Append(kg1_kg2);
+  auto shared_legal = shared_h.Last().GetBoard().GenerateLegalMoves();
+  absl::c_sort(shared_legal,
+               [](Move a, Move b) { return a.raw_data() < b.raw_data(); });
+  const Move s0 = shared_legal[0];
+  const Move s1 = shared_legal[1];
+
+  const VisitOrigin p1{.key = MakeNodeKey(p1_h, 0), .history = p1_h};
+  const VisitOrigin p2{.key = MakeNodeKey(p2_h, 0), .history = p2_h};
+  const VisitOrigin shared{.key = MakeNodeKey(shared_h, 0),
+                           .history = shared_h};
+
+  const auto eval_with_delta = [&](float delta_q) -> float {
+    auto eng = MakeRpbEngine(/*backup_prune_strength=*/"1.5", "32");
+    Metrics m;
+    eng->InsertNode(p1.key, {.moves = {kg1_kg2}, .priors = {1.0f}});
+    eng->InsertNode(shared.key, {.moves = {s0, s1}, .priors = {0.7f, 0.3f}});
+    // Sync p1 -> shared, then run 80 visits with s0 poor and s1 strong.
+    for (int i = 0; i < 81; ++i) {
+      const auto b = GatherOne(*eng, p1, m);
+      if (!b.leaves.empty()) {
+        const bool is_s0 = b.leaves[0].path[1].move == s0;
+        const float leaf_q = is_s0 ? 0.30f : (-0.30f - delta_q);
+        BackupLeaf(*eng, b.leaves[0], {.q = leaf_q, .d = 0.2f, .m = 10.0f}, m);
+      }
+    }
+    return eng->GetNodeSummary(p1.key).tried_edges[0].wl;
+  };
+  const float v0 = eval_with_delta(0.0f);
+  const float v1 = eval_with_delta(1e-4f);
+  EXPECT_LT(std::abs(v1 - v0), 1e-3f);
+
+  // 2. DAG divergence refresh idempotence under RPB: p2 shifts `shared` (with
+  //    RPB active), p1 refreshes ONCE via kNodeDiverged (0 leaves), and the
+  //    very next visit from p1 descends cleanly without spinning.
+  auto eng = MakeRpbEngine(/*backup_prune_strength=*/"1.5", "32");
+  Metrics m;
+  ASSERT_TRUE(eng->InsertNode(p1.key, {.moves = {kg1_kg2}, .priors = {1.0f}}));
+  ASSERT_TRUE(eng->InsertNode(p2.key, {.moves = {kh2_kg2}, .priors = {1.0f}}));
+  ASSERT_TRUE(eng->InsertNode(shared.key,
+                              {.moves = {s0, s1}, .priors = {0.7f, 0.3f}}));
+
+  ASSERT_TRUE(GatherOne(*eng, p1, m).leaves.empty());
+  ASSERT_TRUE(GatherOne(*eng, p2, m).leaves.empty());
+  for (int i = 0; i < 80; ++i) {
+    const auto b = GatherOne(*eng, p2, m);
+    ASSERT_EQ(b.leaves.size(), 1u);
+    const bool is_s0 = b.leaves[0].path[1].move == s0;
+    BackupLeaf(*eng, b.leaves[0],
+               {.q = is_s0 ? 0.40f : -0.50f, .d = 0.20f, .m = 10.0f}, m);
+  }
+
+  const uint64_t shared_visits_before = eng->GetNodeSummary(shared.key).visits;
+  const auto refresh = GatherOne(*eng, p1, m);
+  ASSERT_TRUE(refresh.leaves.empty());
+  EXPECT_EQ(refresh.out_of_order_completed_count, 1u);
+  EXPECT_EQ(eng->GetNodeSummary(shared.key).visits, shared_visits_before);
+
+  const auto descend = GatherOne(*eng, p1, m);
+  ASSERT_EQ(descend.leaves.size(), 1u);
+  EXPECT_EQ(descend.out_of_order_completed_count, 0u);
+  EXPECT_EQ(descend.leaves[0].path.size(), 2u);
+  eng->CancelPath(descend.leaves[0].path);
+}
+
+TEST(Lc5PuctTest, PuctDagRpbRespectsProvenBoundsAndZeroPriorEdges) {
+  // 1. Proven win child under StickyEndgames yields exact proven parent backup
+  //    (q = -1, d = 0) even with 50 prior losing visits on a sibling edge, and
+  //    stays idempotent across subsequent TryBackupProven short-circuits.
+  PositionHistory root_h;
+  root_h.Reset(Position::FromFen(ChessBoard::kStartposFen));
+  const Move m_to_node = root_h.Last().GetBoard().GenerateLegalMoves()[0];
+  PositionHistory node_h = root_h;
+  node_h.Append(m_to_node);
+  auto node_legal = node_h.Last().GetBoard().GenerateLegalMoves();
+  absl::c_sort(node_legal,
+               [](Move a, Move b) { return a.raw_data() < b.raw_data(); });
+  const Move m_stale = node_legal[0];
+  const Move m_mate = node_legal[1];
+  PositionHistory mate_h = node_h;
+  mate_h.Append(m_mate);
+
+  const VisitOrigin root{.key = MakeNodeKey(root_h, 0), .history = root_h};
+  const NodeKey node_key = MakeNodeKey(node_h, 0);
+  const NodeKey mate_key = MakeNodeKey(mate_h, 0);
+
+  auto eng = MakeRpbEngine(/*backup_prune_strength=*/"1.0", "32",
+                           /*sticky_endgames=*/true);
+  Metrics m;
+  ASSERT_TRUE(
+      eng->InsertNode(root.key, {.moves = {m_to_node}, .priors = {1.0f}}));
+  // Deliberately give `m_mate` a zero prior (0.0f) to also test zero-prior
+  // safety when the highest-Q edge has prior == 0!
+  ASSERT_TRUE(eng->InsertNode(
+      node_key, {.leaf = {.q = -0.5f, .d = 0.5f, .m = 20.0f},
+                 .moves = {m_stale, m_mate},
+                 .priors = {1.0f, 0.0f}}));
+
+  // Sync root -> node, then give `m_stale` 50 visits with positive Q (+0.1 >
+  // fpu = 0.0) so `m_stale` accumulates 50 visits before `m_mate` is visited.
+  ASSERT_TRUE(GatherOne(*eng, root, m).leaves.empty());
+  for (int i = 0; i < 50; ++i) {
+    const auto b = GatherOne(*eng, root, m);
+    ASSERT_EQ(b.leaves.size(), 1u);
+    ASSERT_EQ(b.leaves[0].path[1].move, m_stale);
+    BackupLeaf(*eng, b.leaves[0], {.q = -0.1f, .d = 0.5f, .m = 19.0f}, m);
+  }
+
+  // Materialize `mate_key` as a checkmate leaf (winning for `node`, losing for
+  // `root`), then drop `m_stale` below fpu = 0 so PUCT selects `m_mate` and
+  // proves `node` a win.
+  ASSERT_TRUE(eng->InsertNode(mate_key,
+                              {.terminal = TerminalKind::kCheckmate,
+                               .leaf = TerminalValue(TerminalKind::kCheckmate),
+                               .moves = {},
+                               .priors = {}}));
+  bool is_proven_now = false;
+  for (int i = 0; i < 60 && !is_proven_now; ++i) {
+    const auto b = GatherOne(*eng, root, m);
+    if (b.leaves.empty()) {
+      is_proven_now = true;
+    } else {
+      BackupLeaf(*eng, b.leaves[0], {.q = 0.9f, .d = 0.1f, .m = 19.0f}, m);
+    }
+  }
+  ASSERT_TRUE(is_proven_now);
+
+  const NodeSummary root_after_prove = eng->GetNodeSummary(root.key);
+  EXPECT_TRUE(root_after_prove.decided);
+  ASSERT_EQ(root_after_prove.tried_edges.size(), 1u);
+  EXPECT_FLOAT_EQ(root_after_prove.tried_edges[0].wl, -1.0f);
+  EXPECT_FLOAT_EQ(root_after_prove.tried_edges[0].d, 0.0f);
+
+  // A follow-up visit hits TryBackupProven on `node` and must preserve exact
+  // `-1.0f / 0.0f` idempotently.
+  const auto follow_up = GatherOne(*eng, root, m);
+  ASSERT_TRUE(follow_up.leaves.empty());
+  EXPECT_EQ(follow_up.out_of_order_completed_count, 1u);
+  const NodeSummary root_after_followup = eng->GetNodeSummary(root.key);
+  EXPECT_FLOAT_EQ(root_after_followup.tried_edges[0].wl, -1.0f);
+  EXPECT_FLOAT_EQ(root_after_followup.tried_edges[0].d, 0.0f);
+
+  // 2. Non-proven zero-prior max-Q edge: verify finite, bounded, valid WDL.
+  auto zero_prior_eng = MakeRpbEngine(/*backup_prune_strength=*/"2.0", "16");
+  ASSERT_TRUE(zero_prior_eng->InsertNode(
+      root.key, {.moves = {m_to_node}, .priors = {1.0f}}));
+  ASSERT_TRUE(zero_prior_eng->InsertNode(
+      node_key, {.leaf = {.q = 0.0f, .d = 0.5f, .m = 10.0f},
+                 .moves = {m_stale, m_mate},
+                 .priors = {1.0f, 0.0f}}));
+  ASSERT_TRUE(GatherOne(*zero_prior_eng, root, m).leaves.empty());
+  for (int i = 0; i < 40; ++i) {
+    const auto b = GatherOne(*zero_prior_eng, root, m);
+    ASSERT_EQ(b.leaves.size(), 1u);
+    const bool is_stale = b.leaves[0].path[1].move == m_stale;
+    // m_stale -> -0.5, m_mate (zero prior!) -> +0.8 (max Q!).
+    BackupLeaf(*zero_prior_eng, b.leaves[0],
+               {.q = is_stale ? 0.5f : -0.8f, .d = 0.2f, .m = 10.0f}, m);
+  }
+  const NodeSummary zp_root = zero_prior_eng->GetNodeSummary(root.key);
+  ASSERT_EQ(zp_root.tried_edges.size(), 1u);
+  EXPECT_TRUE(std::isfinite(zp_root.tried_edges[0].wl));
+  EXPECT_TRUE(std::isfinite(zp_root.tried_edges[0].d));
+  EXPECT_GE(zp_root.tried_edges[0].wl, -1.0f);
+  EXPECT_LE(zp_root.tried_edges[0].wl, 1.0f);
+  EXPECT_GE(zp_root.tried_edges[0].d, 0.0f);
+  EXPECT_LE(std::abs(zp_root.tried_edges[0].wl) + zp_root.tried_edges[0].d,
+            1.0f + 1e-6f);
+  // Zero-prior best edge (Q = +0.8) must NOT be pruned away.
+  EXPECT_LT(zp_root.tried_edges[0].wl, -0.5f);
+}
+
+TEST(Lc5PuctTest, PrunedVisitsMoveSelectionBreaksRootVisitInertia) {
+  // Stale edge A has 10,000 visits at Q = -0.10 (P = 0.6). Rising challenger B
+  // has 400 visits at Q = +0.40 (P = 0.4). At cpuct = 2, s = 1, K ~ 204, so
+  // edge A's pruned weight is ~ 204 * 0.6 / 0.5 - 1 ~ 244 < 400.
+  const Node node = MakeNode(
+      {.visits = 10401, .q = -0.08f},
+      {MakeEdge(kFileA, 0.6f), MakeEdge(kFileB, 0.4f)},
+      {{.visits = 10000, .q = -0.10f}, {.visits = 400, .q = 0.40f}});
+
+  PuctParams default_params = TestParams();
+  default_params.cpuct = 2.0f;
+  default_params.backup_prune_strength = 1.0f;
+  default_params.backup_prune_min_visits = 32;
+  default_params.pruned_visits_move_selection = false;
+  EXPECT_EQ(TestPolicy::GetBestMove(node, default_params), M(kFileA, kFileA));
+
+  PuctParams s1b_params = default_params;
+  s1b_params.pruned_visits_move_selection = true;
+  EXPECT_EQ(TestPolicy::GetBestMove(node, s1b_params), M(kFileB, kFileB));
+
+  // Proven win still overrides pruned visit weights under StickyEndgames.
+  Node proven_node = MakeNode(
+      {.visits = 10401, .q = -0.08f},
+      {MakeEdge(kFileA, 0.6f), MakeEdge(kFileB, 0.4f)},
+      {{.visits = 10000, .q = -0.10f, .bounds = {.lower = 1, .upper = 1, .plies = 3}},
+       {.visits = 400, .q = 0.40f}});
+  s1b_params.sticky_endgames = true;
+  EXPECT_EQ(TestPolicy::GetBestMove(proven_node, s1b_params),
+            M(kFileA, kFileA));
 }
 
 }  // namespace

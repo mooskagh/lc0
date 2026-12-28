@@ -197,8 +197,8 @@ class PolicyAlgorithm final : public SearchAlgorithm {
         ++metrics.two_fold_visits_count;
       }
       const PathStep& step = path[step_index];
-      backup =
-          graph_.BackupThroughEdgeByIndex(step.key, step.edge_index, backup);
+      backup = graph_.BackupThroughEdgeByIndex(step.key, step.edge_index,
+                                               backup, params_);
     }
   }
 

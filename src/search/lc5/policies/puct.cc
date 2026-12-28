@@ -77,6 +77,18 @@ const OptionId kStickyEndgames{
     "Prove wins, draws and losses from terminal positions up the tree and use "
     "them in selection, the move choice, early stopping and mate scores. "
     "Repetition draws are not proven."};
+const OptionId kBackupPruneStrength{
+    "backup-prune-strength", "BackupPruneStrength",
+    "Pi-bar regularized pruned backup strength for puct-dag. 0 disables "
+    "pruning (raw visit-weighted mean); 1 prunes to lc5's current PUCT "
+    "equilibrium; higher values prune harder."};
+const OptionId kBackupPruneMinVisits{
+    "backup-prune-min-visits", "BackupPruneMinVisits",
+    "Minimum completed node visits before regularized backup pruning activates."};
+const OptionId kPrunedVisitsMoveSelection{
+    "pruned-visits-move-selection", "PrunedVisitsMoveSelection",
+    "Rank move choices by pruned equilibrium visit weight instead of raw "
+    "completed visits (requires BackupPruneStrength > 0)."};
 
 }  // namespace
 
@@ -103,6 +115,12 @@ void PuctParams::Populate(OptionsParser* options) {
   options->Add<FloatOption>(kMovesLeftQuadraticFactor, -1.0f, 1.0f) =
       ml.quadratic_factor;
   options->Add<BoolOption>(kStickyEndgames) = defaults.sticky_endgames;
+  options->Add<FloatOption>(kBackupPruneStrength, 0.0f, 10.0f) =
+      defaults.backup_prune_strength;
+  options->Add<IntOption>(kBackupPruneMinVisits, 0, 1000000) =
+      static_cast<int>(defaults.backup_prune_min_visits);
+  options->Add<BoolOption>(kPrunedVisitsMoveSelection) =
+      defaults.pruned_visits_move_selection;
 }
 
 PuctParams PuctParams::FromOptions(const OptionsDict& options,
@@ -125,7 +143,12 @@ PuctParams PuctParams::FromOptions(const OptionsDict& options,
            .constant_factor = options.Get<float>(kMovesLeftConstantFactor),
            .scaled_factor = options.Get<float>(kMovesLeftScaledFactor),
            .quadratic_factor = options.Get<float>(kMovesLeftQuadraticFactor)},
-      .sticky_endgames = options.Get<bool>(kStickyEndgames)};
+      .sticky_endgames = options.Get<bool>(kStickyEndgames),
+      .backup_prune_strength = options.Get<float>(kBackupPruneStrength),
+      .backup_prune_min_visits =
+          static_cast<uint32_t>(options.Get<int>(kBackupPruneMinVisits)),
+      .pruned_visits_move_selection =
+          options.Get<bool>(kPrunedVisitsMoveSelection)};
 }
 
 float PuctParams::MovesLeft::Utility(float child_m, float node_m,

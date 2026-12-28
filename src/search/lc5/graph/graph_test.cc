@@ -56,7 +56,8 @@ struct TestPolicy : PuctPolicy<TestPolicy> {
 
   static BackupValue BackupThroughEdge(Node<TestPolicy>& node,
                                        TriedEdge<TestPolicy>& edge,
-                                       const BackupValue& backup) {
+                                       const BackupValue& backup,
+                                       const Params& /*params*/) {
     node.stats.Add(backup.value);
     edge.stats.Add(backup.value);
     TightenEdgeBounds(node, edge, backup.bounds);
@@ -373,7 +374,8 @@ TEST(Lc5GraphTest, DuplicatePublicationDoesNotDisturbExistingNode) {
   ASSERT_EQ(SelectForBatch(graph, key, TestParams(), false, picks).status,
             BatchSelectResult::kEdgesPicked);
   ASSERT_EQ(picks.size(), 1u);
-  graph.BackupThroughEdgeByIndex(key, picks[0].edge_index, {0.25f, 0.5f, 3.0f});
+  graph.BackupThroughEdgeByIndex(key, picks[0].edge_index, {0.25f, 0.5f, 3.0f},
+                                 TestParams());
   EXPECT_EQ(NodeVisits(graph, key), 2u);
   ASSERT_EQ(SelectForBatch(graph, key, TestParams(), false, picks).status,
             BatchSelectResult::kEdgesPicked);
@@ -495,7 +497,8 @@ TEST(Lc5GraphTest, ProvenBoundsGoUpAndStopSelectionWhenAsked) {
   EXPECT_EQ(from_child.backup.bounds,
             (GameResultBounds{.lower = 1, .upper = 1, .plies = 1}));
   const auto up = graph.BackupThroughEdgeByIndex(parent, picks[0].edge_index,
-                                                 from_child.backup);
+                                                 from_child.backup,
+                                                 TestParams());
   EXPECT_EQ(up.bounds,
             (GameResultBounds{.lower = -1, .upper = -1, .plies = 2}));
   EXPECT_EQ(graph.ReadNode(parent,
@@ -618,8 +621,8 @@ TEST(Lc5GraphTest, BackupThroughEdgeCommitsNodeAndEdgeSums) {
   ASSERT_EQ(SelectForBatch(graph, key, TestParams(), false, picks).status,
             BatchSelectResult::kEdgesPicked);
   ASSERT_EQ(picks.size(), 1u);
-  auto edge_result = graph.BackupThroughEdgeByIndex(key, picks[0].edge_index,
-                                                    {-0.5f, 0.25f, 4.0f});
+  auto edge_result = graph.BackupThroughEdgeByIndex(
+      key, picks[0].edge_index, {-0.5f, 0.25f, 4.0f}, TestParams());
   EXPECT_FLOAT_EQ(edge_result.value.q, 0.5f);
   EXPECT_FLOAT_EQ(edge_result.value.d, 0.25f);
   EXPECT_FLOAT_EQ(edge_result.value.m, 5.0f);
@@ -655,7 +658,7 @@ TEST(Lc5GraphTest, ReservationsAreExactAndCancellationDoesNotCommit) {
   EXPECT_EQ(picks2[0].move, second);
   graph.ReleaseEdgeInFlight(key, picks1[0].edge_index, 1);
   graph.BackupThroughEdgeByIndex(key, picks2[0].edge_index,
-                                 {{0.4f, 0.2f, 2.0f}});
+                                 {{0.4f, 0.2f, 2.0f}}, params);
   ASSERT_TRUE(graph.ReadNode(key, [](const Graph::Node& node) {
     EXPECT_EQ(TriedAt(node, 0).stats.visits, 0u);
     EXPECT_EQ(TriedAt(node, 0).in_flight(), 0u);
@@ -691,7 +694,7 @@ TEST(Lc5GraphTest, TriedPrefixGrowsInPriorOrder) {
     ASSERT_EQ(picks.size(), 1u);
     EXPECT_EQ(picks[0].move, eval.moves[i]);
     EXPECT_EQ(tried_size(key), i + 1);
-    graph.BackupThroughEdgeByIndex(key, picks[0].edge_index, {});
+    graph.BackupThroughEdgeByIndex(key, picks[0].edge_index, {}, params);
     EXPECT_EQ(tried_size(key), i + 1);
   }
   ASSERT_EQ(SelectForBatch(graph, key, params, false, picks).status,
@@ -747,7 +750,8 @@ TEST(Lc5GraphTest, FirstUntriedEdgeCompetesWithTriedOnes) {
               BatchSelectResult::kEdgesPicked);
     ASSERT_EQ(picks.size(), 1u);
     ASSERT_EQ(picks[0].move, eval.moves[0]);
-    graph.BackupThroughEdgeByIndex(key, picks[0].edge_index, {q, 0.0f, 0.0f});
+    graph.BackupThroughEdgeByIndex(key, picks[0].edge_index, {q, 0.0f, 0.0f},
+                                   params);
     // The tried edge scores q + 0.25 and the first untried one 0.3.
     const bool tried_wins = q > 0.05f;
     ASSERT_EQ(SelectForBatch(graph, key, params, false, picks).status,
@@ -799,7 +803,7 @@ TEST(Lc5GraphTest, IncomingParentsKeepIndependentEdgeStatistics) {
   ASSERT_EQ(SelectForBatch(graph, NodeKey{1}, params, false, picks).status,
             BatchSelectResult::kEdgesPicked);
   ASSERT_EQ(picks.size(), 1u);
-  graph.BackupThroughEdgeByIndex(NodeKey{1}, picks[0].edge_index, {});
+  graph.BackupThroughEdgeByIndex(NodeKey{1}, picks[0].edge_index, {}, params);
   const auto edge0_visits = [](const Graph::Node& n) {
     return TriedAt(n, 0).stats.visits;
   };
@@ -849,7 +853,7 @@ TEST(Lc5GraphTest, EvictUnreachableNodesSkipsReservedNodes) {
   std::vector<BatchEdgePick> picks;
   ASSERT_EQ(SelectForBatch(graph, idle, params, false, picks).status,
             BatchSelectResult::kEdgesPicked);
-  graph.BackupThroughEdgeByIndex(idle, picks[0].edge_index, {});
+  graph.BackupThroughEdgeByIndex(idle, picks[0].edge_index, {}, params);
   ASSERT_EQ(SelectForBatch(graph, reserved, params, false, picks).status,
             BatchSelectResult::kEdgesPicked);
   EXPECT_EQ(graph.ReadNode(reserved, &Graph::Node::in_flight), 1u);
@@ -876,7 +880,8 @@ TEST(Lc5GraphTest, EvictUnreachableNodesErasesInPlaceAndProtectsKeep) {
   ASSERT_EQ(
       SelectForBatch(graph, multi_visit, TestParams(), false, picks).status,
       BatchSelectResult::kEdgesPicked);
-  graph.BackupThroughEdgeByIndex(multi_visit, picks[0].edge_index, {});
+  graph.BackupThroughEdgeByIndex(multi_visit, picks[0].edge_index, {},
+                                 TestParams());
 
   const std::atomic<bool> is_stopping{false};
   EXPECT_EQ(graph.EvictUnreachableNodes(keep, fp_e4, is_stopping), 2u);
@@ -1048,7 +1053,8 @@ TEST(Lc5GraphTest, NonPrefixEdgeReservationExpandsTriedCleanly) {
     }
     static BackupValue BackupThroughEdge(Node<NonPrefixPolicy>& node,
                                          TriedEdge<NonPrefixPolicy>& edge,
-                                         const BackupValue& backup) {
+                                         const BackupValue& backup,
+                                         const Params& /*params*/) {
       node.stats.Add(backup.value);
       edge.stats.Add(backup.value);
       return {backup.value.Parent(), node.stats.bounds.Parent()};
@@ -1081,7 +1087,7 @@ TEST(Lc5GraphTest, NonPrefixEdgeReservationExpandsTriedCleanly) {
     EXPECT_EQ(node.tried()[2].in_flight(), 1u);
     EXPECT_EQ(node.in_flight(), 1u);
   }));
-  graph.BackupThroughEdgeByIndex(key, 2, {.value = {.q = 0.5f}});
+  graph.BackupThroughEdgeByIndex(key, 2, {.value = {.q = 0.5f}}, TestParams());
   ASSERT_TRUE(graph.ReadNode(key, [](const Node<NonPrefixPolicy>& node) {
     EXPECT_EQ(node.in_flight(), 0u);
     EXPECT_EQ(node.tried()[2].in_flight(), 0u);
@@ -1123,7 +1129,8 @@ TEST(Lc5GraphTest, CustomNonValueStatsPolicyWorksWithGameGraph) {
     }
     static BackupValue BackupThroughEdge(Node<CustomPolicy>& node,
                                          TriedEdge<CustomPolicy>& edge,
-                                         const BackupValue& backup) {
+                                         const BackupValue& backup,
+                                         const Params& /*params*/) {
       ++node.stats.sample_count;
       ++edge.stats.traversal_count;
       node.stats.is_pinned |= backup.is_pin;
@@ -1209,7 +1216,7 @@ TEST(Lc5GraphTest, CustomNonValueStatsPolicyWorksWithGameGraph) {
   EXPECT_TRUE(term_sel.backup.is_pin);
   EXPECT_EQ(sample_count(terminal_key), 2u);
 
-  graph.BackupThroughEdgeByIndex(pinned_key, 0, term_sel.backup);
+  graph.BackupThroughEdgeByIndex(pinned_key, 0, term_sel.backup, {});
   EXPECT_EQ(sample_count(pinned_key), 2u);
 
   const std::atomic<bool> is_stopping{false};
@@ -1243,7 +1250,8 @@ TEST(Lc5GraphTest, SelectEdgesForBatchReturnsDivergedWithoutReserving) {
     }
     static BackupValue BackupThroughEdge(Node<DivergingPolicy>& node,
                                          TriedEdge<DivergingPolicy>& edge,
-                                         const BackupValue& backup) {
+                                         const BackupValue& backup,
+                                         const Params& /*params*/) {
       node.stats.Add(backup.value);
       edge.stats.Add(backup.value);
       TightenEdgeBounds(node, edge, backup.bounds);
@@ -1267,7 +1275,8 @@ TEST(Lc5GraphTest, SelectEdgesForBatchReturnsDivergedWithoutReserving) {
                 .status,
             lc5::BatchSelectResult<DivergingPolicy>::kEdgesPicked);
   graph.BackupThroughEdgeByIndex(
-      key, picks[0].edge_index, {.value = {.q = 0.6f, .d = 0.2f, .m = 10.0f}});
+      key, picks[0].edge_index, {.value = {.q = 0.6f, .d = 0.2f, .m = 10.0f}},
+      TestParams());
 
   // No incoming edge stats -> skips divergence check and reserves normally.
   const auto without_incoming = graph.SelectEdgesForBatch(
@@ -1347,7 +1356,8 @@ TEST(Lc5GraphTest, SelectEdgesForBatchAppliesMixedMultiEdgeReservations) {
     }
     static BackupValue BackupThroughEdge(Node<MixedPicksPolicy>& node,
                                          TriedEdge<MixedPicksPolicy>& edge,
-                                         const BackupValue& backup) {
+                                         const BackupValue& backup,
+                                         const Params& /*params*/) {
       node.stats.Add(backup.value);
       edge.stats.Add(backup.value);
       return {backup.value.Parent(), node.stats.bounds.Parent()};
@@ -1371,8 +1381,8 @@ TEST(Lc5GraphTest, SelectEdgesForBatchAppliesMixedMultiEdgeReservations) {
                   .status,
               lc5::BatchSelectResult<MixedPicksPolicy>::kEdgesPicked);
   }
-  graph.BackupThroughEdgeByIndex(key, 0, {.value = {.q = 0.25f}});
-  graph.BackupThroughEdgeByIndex(key, 1, {.value = {.q = -0.5f}});
+  graph.BackupThroughEdgeByIndex(key, 0, {.value = {.q = 0.25f}}, TestParams());
+  graph.BackupThroughEdgeByIndex(key, 1, {.value = {.q = -0.5f}}, TestParams());
   graph.AddEdgeInFlight(key, 1, 1);
 
   // Trigger the mixed 4-edge batch pick.
@@ -1570,7 +1580,7 @@ TEST(Lc5GraphTest, ConcurrentOperationsAndEvictionMaintainConsistency) {
           graph.AddEdgeInFlight(live_key, pick.edge_index, 1);
           graph.ReleaseEdgeInFlight(live_key, pick.edge_index, reserved_count);
           graph.BackupThroughEdgeByIndex(live_key, pick.edge_index,
-                                         {.value = {.q = 0.1f}});
+                                         {.value = {.q = 0.1f}}, params);
         }
         EXPECT_TRUE(HasNode(graph, live_key));
 
