@@ -1296,7 +1296,7 @@ if get_option('gtest')
         'src/search/lc5/time_manager_test.cc',
         'src/search/lc5/time_manager.cc',
         include_directories: includes, link_with: lc0_lib,
-        dependencies: gtest),
+        dependencies: [gtest, absl_flat_hash_map_dep]),
       args: '--gtest_output=xml:lc5_time_manager_test.xml', timeout: 90)
 
     test('Lc5Settings',
