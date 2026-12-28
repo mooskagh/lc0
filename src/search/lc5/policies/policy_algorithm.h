@@ -313,7 +313,6 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
       const size_t ooo_before_count = state.stats.out_of_order_completed_count;
       state.round_rejections_count = 0;
 
-      dfs_stack_.clear();
       dfs_stack_.push_back(DfsFrame{.visit_count = state.round_limit});
       while (!dfs_stack_.empty()) {
         const DfsFrame frame = dfs_stack_.back();
@@ -321,18 +320,11 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
         scratch_history_.Trim(root_history_length_ +
                               static_cast<int>(frame.parent_depth));
         if (frame.incoming_step) {
-          // Pre-reserve before popping so a bad_alloc leaves `frame` on
-          // `dfs_stack_` for ReleaseRemainingFrames().
-          full_path_.reserve(frame.parent_depth + 1);
-          scratch_history_.Reserve(root_history_length_ +
-                                   static_cast<int>(frame.parent_depth) + 1);
-        }
-        dfs_stack_.pop_back();
-        if (frame.incoming_step) {
           full_path_.push_back(*frame.incoming_step);
           scratch_history_.Append(frame.incoming_step->move);
         }
-        state.active_visits_count = frame.visit_count;
+        dfs_stack_.pop_back();
+        state.active_visits_count = full_path_.empty() ? 0 : frame.visit_count;
         StepFrame(frame, state);
         if (state.is_stopped) return state.stats;
         assert(state.active_visits_count == 0);
@@ -427,14 +419,20 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
 
   void RecordCollision(std::span<const PathStep> path, int visit_count,
                        int max_visit_count = 0) {
-    collision_paths_.reserve(collision_paths_.size() + path.size());
-    collisions_.reserve(collisions_.size() + 1);
     const size_t path_offset = collision_paths_.size();
     collision_paths_.insert(collision_paths_.end(), path.begin(), path.end());
     collisions_.push_back({.path_offset = path_offset,
                            .path_length = path.size(),
                            .visit_count = visit_count,
                            .max_visit_count = max_visit_count});
+  }
+
+  void PeelExtraActiveVisits(BatchState& state) {
+    if (state.active_visits_count > 1) {
+      assert(!full_path_.empty());
+      RecordCollision(full_path_, state.active_visits_count - 1);
+      state.active_visits_count = 1;
+    }
   }
 
   void ReleaseRemainingFrames() {
@@ -453,16 +451,13 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
     }
   }
 
-  void CompleteOutOfOrder(int visit_count, typename P::BackupValue backup,
+  void CompleteOutOfOrder(typename P::BackupValue backup,
                           size_t leaf_steps_count, TwoFoldContext two_fold,
                           BatchState& state) {
     RecordSelectedDepth(full_path_.size(), state);
-    if (!full_path_.empty() && visit_count > 1) {
-      RecordCollision(full_path_, visit_count - 1);
-      state.active_visits_count = 1;
-    }
-    algorithm_.BackupPathSteps(full_path_, backup, leaf_steps_count, two_fold,
-                               state.local_metrics);
+    PeelExtraActiveVisits(state);
+    algorithm_.BackupPathSteps(full_path_, std::move(backup), leaf_steps_count,
+                               two_fold, state.local_metrics);
     state.active_visits_count = 0;
     ++state.stats.out_of_order_completed_count;
     ++state.budget_used_count;
@@ -506,18 +501,18 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
         return;
       case BatchSelectResult<P>::kNodeTerminal:
         ++state.local_metrics.terminal_visits_count;
-        CompleteOutOfOrder(frame.visit_count, std::move(selection.backup),
-                           /*leaf_steps_count=*/1, two_fold, state);
+        CompleteOutOfOrder(std::move(selection.backup), /*leaf_steps_count=*/1,
+                           two_fold, state);
         return;
       case BatchSelectResult<P>::kNodeProven:
         ++state.local_metrics.proven_visits_count;
-        CompleteOutOfOrder(frame.visit_count, std::move(selection.backup),
-                           /*leaf_steps_count=*/1, two_fold, state);
+        CompleteOutOfOrder(std::move(selection.backup), /*leaf_steps_count=*/1,
+                           two_fold, state);
         return;
       case BatchSelectResult<P>::kNodeDiverged:
         assert(!is_root);
-        CompleteOutOfOrder(frame.visit_count, std::move(selection.backup),
-                           /*leaf_steps_count=*/0, two_fold, state);
+        CompleteOutOfOrder(std::move(selection.backup), /*leaf_steps_count=*/0,
+                           two_fold, state);
         return;
       case BatchSelectResult<P>::kEdgesPicked:
         PushPickedChildren(node_key, node_max_limit, two_fold, state);
@@ -533,19 +528,15 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
         // Concurrent gatherers sharing a LeafSink may race on an unmaterialized
         // root: stop cleanly without recording a phantom collision.
         state.is_root_queued = true;
+      } else {
+        RecordCollision(
+            full_path_, frame.visit_count,
+            UpsizeLimit(frame.visit_count, frame.max_limit, state.round_limit));
         state.active_visits_count = 0;
-        return;
       }
-      RecordCollision(
-          full_path_, frame.visit_count,
-          UpsizeLimit(frame.visit_count, frame.max_limit, state.round_limit));
-      state.active_visits_count = 0;
       return;
     }
-    if (!full_path_.empty() && frame.visit_count > 1) {
-      RecordCollision(full_path_, frame.visit_count - 1);
-      state.active_visits_count = 1;
-    }
+    PeelExtraActiveVisits(state);
 
     NodeEval eval = DetectTerminal(scratch_history_.Last(), is_root);
     if (eval.terminal == TerminalKind::kNonTerminal) {
@@ -591,32 +582,6 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
   void PushPickedChildren(NodeKey node_key, int node_max_limit,
                           TwoFoldContext two_fold, BatchState& state) {
     assert(!picked_edges_.empty());
-    size_t extra_frames_count = 0;
-    size_t extra_collisions_count = 0;
-    for (const auto& pick : picked_edges_) {
-      if (pick.kind == BatchPickKind::kCollision) {
-        ++extra_collisions_count;
-      } else {
-        ++extra_frames_count;
-        if (pick.kind == BatchPickKind::kVisitUnvisited &&
-            pick.visit_count > 1) {
-          ++extra_collisions_count;
-        }
-      }
-    }
-    // Pre-reserve before transferring ownership so an allocation failure cannot
-    // leak child edge reservations committed by SelectEdgesForBatch.
-    absl::Cleanup release_child_edges_on_throw = [&] {
-      for (const auto& pick : picked_edges_) {
-        algorithm_.graph_.ReleaseEdgeInFlight(node_key, pick.edge_index,
-                                              pick.ReservedVisitsCount());
-      }
-    };
-    dfs_stack_.reserve(dfs_stack_.size() + extra_frames_count);
-    collisions_.reserve(collisions_.size() + extra_collisions_count);
-    collision_paths_.reserve(collision_paths_.size() +
-                             extra_collisions_count * full_path_.size());
-    std::move(release_child_edges_on_throw).Cancel();
     state.active_visits_count = 0;
 
     // Push in reverse so the highest-visit_count pick (index 0) is popped
