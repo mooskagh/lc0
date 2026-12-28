@@ -58,6 +58,7 @@ constexpr double kMaxPaceRatio = 3.5;
 // Per-move difficulty multiplier bounds and safety caps.
 constexpr double kMinDiffMult = 0.25;
 constexpr double kMaxDiffMult = 3.20;
+constexpr double kMaxPanicDiffMult = 4.50;
 constexpr double kMaxSingleMoveFraction = 0.35;
 constexpr int kRepeatingTcGuardMoves = 3;
 
@@ -82,6 +83,17 @@ constexpr uint32_t kOverturnMinVisits = 16;
 constexpr float kOverturnQGap = -0.002f;
 constexpr float kOverturnEmaMargin = 0.012f;
 constexpr float kOverturnMinVisitRatio = 0.15f;
+constexpr float kStarvedOverturnMinVisitRatio = 0.02f;
+constexpr float kStarvedOverturnEmaMargin = 0.025f;
+constexpr float kStarvedPanicEmaMargin = 0.05f;
+constexpr float kStarvedPanicLcbZ = 1.5f;
+constexpr uint32_t kCollapsePeakMinVisits = 64;
+constexpr uint32_t kCollapseMinLeaderVisits = 256;
+constexpr float kCollapseBaseDropMargin = 0.12f;
+constexpr float kCollapseUncertaintyScale = 0.06f;
+constexpr float kCollapseActiveMaxEma = 0.65f;
+constexpr float kCollapseActiveMinPeakEma = -0.65f;
+constexpr float kCollapsePanicWeight = 0.45f;
 constexpr float kLeaderFlipMinVisitRatio = 0.20f;
 
 constexpr float kVisitRatioWeight = 0.75f;
@@ -204,7 +216,7 @@ TimeManager::MoveBudget TimeManager::StartMove(Config config,
       static_cast<double>(max_safe_budget_ms),
       std::min<double>(single_move_cap_ms,
                        std::max(fair_move_ms,
-                                nom_target_base_ms * kMaxDiffMult)));
+                                nom_target_base_ms * kMaxPanicDiffMult)));
   const int64_t hard_cap_ms = static_cast<int64_t>(hard_cap_f);
   const int64_t sp_tolerance_ms = std::clamp<int64_t>(
       static_cast<int64_t>(kSpToleranceFraction * fair_move_ms),
@@ -250,7 +262,7 @@ TimeManager::BudgetUpdate TimeManager::MoveBudget::Update(
       return {.is_time_up = false,
               .remaining_visits_estimate = ComputeRemainingVisitsEstimate(
                   progress, now, *hard_deadline_, elapsed_ms,
-                  /*is_q_overturn=*/false),
+                  /*is_q_overturn=*/false, /*is_collapse_panic=*/false),
               .next_deadline = hard_deadline_};
     }
     case Mode::kAdaptive: {
@@ -263,11 +275,11 @@ TimeManager::BudgetUpdate TimeManager::MoveBudget::Update(
           std::chrono::duration_cast<std::chrono::milliseconds>(now -
                                                                 start_time_)
               .count();
-      bool is_q_overturn = false;
-      const double diff_mult =
-          ComputeDifficultyMultiplier(progress, elapsed_ms, is_q_overturn);
+      const DifficultyResult difficulty =
+          ComputeDifficultyMultiplier(progress, elapsed_ms);
       const int64_t target_ms = static_cast<int64_t>(std::min<double>(
-          static_cast<double>(hard_cap_ms_), nom_target_base_ms_ * diff_mult));
+          static_cast<double>(hard_cap_ms_),
+          nom_target_base_ms_ * difficulty.multiplier));
       const Clock::time_point target_deadline =
           start_time_ + std::chrono::milliseconds(target_ms);
       if (now >= target_deadline) {
@@ -277,7 +289,8 @@ TimeManager::BudgetUpdate TimeManager::MoveBudget::Update(
       }
       return {.is_time_up = false,
               .remaining_visits_estimate = ComputeRemainingVisitsEstimate(
-                  progress, now, target_deadline, elapsed_ms, is_q_overturn),
+                  progress, now, target_deadline, elapsed_ms,
+                  difficulty.is_q_overturn, difficulty.is_collapse_panic),
               .next_deadline = target_deadline};
     }
   }
@@ -317,13 +330,12 @@ void TimeManager::MoveBudget::UpdateBatchEma(
   }
 }
 
-double TimeManager::MoveBudget::ComputeDifficultyMultiplier(
-    const SearchProgress& progress, int64_t elapsed_ms,
-    bool& is_q_overturn_out) {
-  is_q_overturn_out = false;
+TimeManager::MoveBudget::DifficultyResult
+TimeManager::MoveBudget::ComputeDifficultyMultiplier(
+    const SearchProgress& progress, int64_t elapsed_ms) {
   const auto tried_edges = progress.tried_edges;
   if (progress.root_edges_count < 2 || tried_edges.empty()) {
-    return 1.0;
+    return {};
   }
 
   UpdateBatchEma(tried_edges);
@@ -357,7 +369,7 @@ double TimeManager::MoveBudget::ComputeDifficultyMultiplier(
   const uint32_t best_visits = tried_edges[best_index].visits;
   const uint32_t second_visits =
       second_index ? tried_edges[*second_index].visits : 0;
-  if (best_visits == 0) return 1.0;
+  if (best_visits == 0) return {};
 
   if (!initial_best_edge_index_ &&
       progress.visits_completed_count >= kLeaderFlipMinNodes) {
@@ -367,46 +379,114 @@ double TimeManager::MoveBudget::ComputeDifficultyMultiplier(
     is_leader_flipped_ = true;
   }
 
-  const float best_wl = tried_edges[best_index].wl;
-  const float best_d = tried_edges[best_index].d;
-  std::optional<float> best_other_wl;
-  for (size_t i = 0; i < tried_edges.size(); ++i) {
-    if (i != best_index && is_eligible(i) &&
-        tried_edges[i].visits >= kRivalMinVisits &&
-        (!best_other_wl || tried_edges[i].wl > *best_other_wl)) {
-      best_other_wl = tried_edges[i].wl;
+  // Track the current leader's peak EMA so a sharp late refutation/collapse is
+  // detected regardless of how starved rivals are; resets cleanly on lead swap.
+  if (!tracked_leader_index_ || *tracked_leader_index_ != best_index) {
+    tracked_leader_index_ = best_index;
+    has_leader_peak_ema_ = false;
+    leader_peak_ema_h3_ = 0.0f;
+  }
+  const bool is_best_ema_ready = edge_states_[best_index].is_initialized;
+  const float best_ema =
+      is_best_ema_ready ? edge_states_[best_index].ema_h3 : 0.0f;
+  if (is_best_ema_ready && best_visits >= kCollapsePeakMinVisits) {
+    if (!has_leader_peak_ema_ || best_ema > leader_peak_ema_h3_) {
+      leader_peak_ema_h3_ = best_ema;
+      has_leader_peak_ema_ = true;
     }
   }
 
-  const float visit_ratio = static_cast<float>(second_visits) /
-                            std::max(1.0f, static_cast<float>(best_visits));
+  const float best_wl = tried_edges[best_index].wl;
+  const float best_d = tried_edges[best_index].d;
+  const float best_visits_f = std::max(1.0f, static_cast<float>(best_visits));
+
+  std::optional<float> best_other_wl;
+  bool is_ema_overturn = false;
+  bool is_starved_rival_panic = false;
+  for (size_t i = 0; i < tried_edges.size(); ++i) {
+    if (i == best_index || !is_eligible(i)) continue;
+    const uint32_t rival_visits = tried_edges[i].visits;
+    if (rival_visits >= kRivalMinVisits &&
+        (!best_other_wl || tried_edges[i].wl > *best_other_wl)) {
+      best_other_wl = tried_edges[i].wl;
+    }
+    if (tried_edges[i].is_proven_loss || rival_visits < kOverturnMinVisits ||
+        !is_best_ema_ready || !edge_states_[i].is_initialized) {
+      continue;
+    }
+    const float rival_visit_ratio =
+        static_cast<float>(rival_visits) / best_visits_f;
+    if (rival_visit_ratio < kStarvedOverturnMinVisitRatio) {
+      continue;
+    }
+    const float rival_ema = edge_states_[i].ema_h3;
+    const bool is_starved_rival = rival_visit_ratio <= kOverturnMinVisitRatio;
+    const float required_ema_margin =
+        is_starved_rival ? kStarvedOverturnEmaMargin : kOverturnEmaMargin;
+    if (rival_ema > best_ema + required_ema_margin) {
+      is_ema_overturn = true;
+    }
+    if (is_starved_rival) {
+      const float rival_wl = tried_edges[i].wl;
+      const float rival_var =
+          std::max(0.0f, 1.0f - tried_edges[i].d - rival_wl * rival_wl);
+      const float rival_lcb =
+          rival_wl -
+          kStarvedPanicLcbZ *
+              std::sqrt(rival_var / static_cast<float>(rival_visits));
+      if (rival_ema > best_ema + kStarvedPanicEmaMargin ||
+          rival_lcb > best_wl) {
+        is_starved_rival_panic = true;
+      }
+    }
+  }
+
+  bool is_leader_collapse = false;
+  if (!tried_edges[best_index].is_proven_loss && is_best_ema_ready &&
+      has_leader_peak_ema_ && best_visits >= kCollapseMinLeaderVisits &&
+      best_ema < kCollapseActiveMaxEma &&
+      leader_peak_ema_h3_ > kCollapseActiveMinPeakEma) {
+    const float leader_sigma =
+        std::sqrt(std::max(0.0f, 1.0f - best_d - best_wl * best_wl));
+    const float collapse_margin =
+        kCollapseBaseDropMargin + kCollapseUncertaintyScale * leader_sigma;
+    if (leader_peak_ema_h3_ - best_ema >= collapse_margin) {
+      is_leader_collapse = true;
+    }
+  }
+
+  const float visit_ratio = static_cast<float>(second_visits) / best_visits_f;
   const bool is_q_gap_overturn =
       best_other_wl && (best_wl - *best_other_wl) < kOverturnQGap;
-  const bool is_ema_overturn =
-      second_index && edge_states_[best_index].is_initialized &&
-      edge_states_[*second_index].is_initialized &&
-      edge_states_[*second_index].ema_h3 >
-          edge_states_[best_index].ema_h3 + kOverturnEmaMargin &&
-      second_visits >= kOverturnMinVisits &&
-      visit_ratio > kOverturnMinVisitRatio;
-  is_q_overturn_out = is_q_gap_overturn || is_ema_overturn;
+  const bool is_q_overturn = is_q_gap_overturn || is_ema_overturn;
+  const bool is_collapse_panic = is_leader_collapse || is_starved_rival_panic;
 
   float log_m = 0.0f;
-  // 1. Root visit competition, WL gap, leader flip, and overturn signal.
-  log_m += kVisitRatioWeight *
-           std::clamp((visit_ratio - kVisitRatioCenter) * kVisitRatioSlope,
-                      kVisitRatioMin, kVisitRatioMax);
-  const float q_gap_term =
+  // 1. Root visit competition, WL gap, leader flip, and overturn/panic signal.
+  float visit_ratio_term =
+      std::clamp((visit_ratio - kVisitRatioCenter) * kVisitRatioSlope,
+                 kVisitRatioMin, kVisitRatioMax);
+  float q_gap_term =
       best_other_wl
           ? std::clamp((kQGapCenter - (best_wl - *best_other_wl)) / kQGapScale,
                        kQGapMin, kQGapMax)
           : kQGapMin;
+  if (is_collapse_panic) {
+    // Stale visit dominance and stale mean-WL gap must not suppress time
+    // extension during an active leader collapse or starved-rival overturn.
+    visit_ratio_term = std::max(0.0f, visit_ratio_term);
+    q_gap_term = std::max(0.0f, q_gap_term);
+  }
+  log_m += kVisitRatioWeight * visit_ratio_term;
   log_m += kQGapWeight * q_gap_term;
   if (is_leader_flipped_ && visit_ratio > kLeaderFlipMinVisitRatio) {
     log_m += kLeaderFlipWeight;
   }
-  if (is_q_overturn_out) {
+  if (is_q_overturn || is_collapse_panic) {
     log_m += kQOverturnWeight;
+  }
+  if (is_collapse_panic) {
+    log_m += kCollapsePanicWeight;
   }
 
   // 2. Position sharpness (low draw probability) minus decisiveness (|WL|).
@@ -441,8 +521,7 @@ double TimeManager::MoveBudget::ComputeDifficultyMultiplier(
   }
 
   // 4. Move-session leader WL shift.
-  if (edge_states_[best_index].is_initialized &&
-      progress.visits_completed_count >= kQShiftMinNodes) {
+  if (is_best_ema_ready && progress.visits_completed_count >= kQShiftMinNodes) {
     log_m += kQShiftWeight *
              std::clamp((std::fabs(best_wl - edge_states_[best_index].q_init) -
                          kQShiftCenter) /
@@ -450,13 +529,20 @@ double TimeManager::MoveBudget::ComputeDifficultyMultiplier(
                         kQShiftMin, kQShiftMax);
   }
 
-  return std::clamp(std::exp(static_cast<double>(log_m)), kMinDiffMult,
-                    kMaxDiffMult);
+  const double max_diff_mult =
+      is_collapse_panic ? kMaxPanicDiffMult : kMaxDiffMult;
+  return {
+      .multiplier = std::clamp(std::exp(static_cast<double>(log_m)),
+                               kMinDiffMult, max_diff_mult),
+      .is_q_overturn = is_q_overturn,
+      .is_collapse_panic = is_collapse_panic,
+  };
 }
 
 std::optional<uint64_t> TimeManager::MoveBudget::ComputeRemainingVisitsEstimate(
     const SearchProgress& progress, Clock::time_point now,
-    Clock::time_point target_deadline, int64_t elapsed_ms, bool is_q_overturn) {
+    Clock::time_point target_deadline, int64_t elapsed_ms, bool is_q_overturn,
+    bool is_collapse_panic) {
   if (smart_pruning_factor_ <= 0.0f || progress.root_edges_count == 0) {
     return std::nullopt;
   }
@@ -464,6 +550,9 @@ std::optional<uint64_t> TimeManager::MoveBudget::ComputeRemainingVisitsEstimate(
     if (progress.visits_completed_count > 0) {
       first_visit_time_ = now;
     }
+    return std::nullopt;
+  }
+  if (is_collapse_panic) {
     return std::nullopt;
   }
   if (now - *first_visit_time_ < std::chrono::milliseconds(sp_tolerance_ms_)) {
