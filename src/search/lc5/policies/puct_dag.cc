@@ -54,15 +54,17 @@ namespace {
 struct PuctDag : PuctPolicy<PuctDag> {
   static constexpr std::string_view kName = "puct-dag";
 
-  // Sent to the parent during backprop: the node's current mean and bounds.
+  // Sent to the parent during backprop: the node's current mean, stdev, and
+  // bounds.
   static BackupValue MakeCurrentBackup(const Node<PuctDag>& node,
                                        bool is_repetition = false) {
-    const ValueStats& stats = node.stats;
+    const NodeValueStats& stats = node.stats;
     return {
         .value =
             VisitValue{.q = stats.Q(), .d = stats.D(), .m = stats.M()}.Parent(),
         .bounds = stats.bounds.Parent(),
         .child_visits = stats.visits,
+        .q_stdev = ValueStats::QuantizeQStdev(stats.QStdev()),
         .is_repetition = is_repetition};
   }
 
@@ -115,33 +117,43 @@ struct PuctDag : PuctPolicy<PuctDag> {
   static BackupValue BackupThroughEdge(Node<PuctDag>& node,
                                        TriedEdge<PuctDag>& edge,
                                        const BackupValue& backup) {
+    const double new_edge_q_sq =
+        ValueStats::SecondMomentFromQAndStdev(backup.value.q, backup.q_stdev);
     if (backup.is_repetition ||
         (edge.stats.visits > 0 &&
          backup.child_visits <= std::max<uint32_t>(1, edge.stats.visits / 2))) {
-      node.stats.Add(backup.value);
-      edge.stats.Add(backup.value);
+      node.stats.Add(backup.value, new_edge_q_sq);
+      edge.stats.AddWithSecondMoment(backup.value, new_edge_q_sq);
     } else {
-      ValueStats& stats = node.stats;
+      NodeValueStats& stats = node.stats;
       ValueStats& edge_stats = edge.stats;
       const VisitValue& value = backup.value;
+      const double old_edge_q_sq = edge_stats.QSecondMoment();
       const double n = static_cast<double>(edge_stats.visits++);
       const double total = static_cast<double>(++stats.visits);
-      const auto update_mean = [n, total](float current, float old_edge,
-                                          float new_value) {
-        const double delta = (n * (static_cast<double>(new_value) - old_edge) +
-                              (static_cast<double>(new_value) - current)) /
-                             total;
-        return static_cast<float>(static_cast<double>(current) + delta);
+      const auto update_mean = [n, total](double current, double old_edge,
+                                          double new_value) {
+        const double delta =
+            (n * (new_value - old_edge) + (new_value - current)) / total;
+        return current + delta;
       };
       // Against float drift.
-      stats.q = std::clamp(update_mean(stats.q, edge_stats.q, value.q), -1.0f,
-                           1.0f);
-      stats.d = std::clamp(update_mean(stats.d, edge_stats.d, value.d), 0.0f,
-                           1.0f);
-      stats.m = std::max(0.0f, update_mean(stats.m, edge_stats.m, value.m));
+      stats.q = std::clamp(
+          static_cast<float>(update_mean(stats.q, edge_stats.q, value.q)),
+          -1.0f, 1.0f);
+      stats.d = std::clamp(
+          static_cast<float>(update_mean(stats.d, edge_stats.d, value.d)), 0.0f,
+          1.0f);
+      stats.m = std::max(0.0f, static_cast<float>(update_mean(
+                                   stats.m, edge_stats.m, value.m)));
+      const float min_q_sq = std::min(1.0f, stats.q * stats.q);
+      stats.q_sq = std::clamp(static_cast<float>(update_mean(
+                                  stats.q_sq, old_edge_q_sq, new_edge_q_sq)),
+                              min_q_sq, 1.0f);
       edge_stats.q = value.q;
       edge_stats.d = value.d;
       edge_stats.m = value.m;
+      edge_stats.q_stdev = backup.q_stdev;
     }
     TightenEdgeBounds(node, edge, backup.bounds);
     return MakeCurrentBackup(node);

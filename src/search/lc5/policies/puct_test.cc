@@ -45,6 +45,7 @@
 #include "search/lc5/policies/registry.h"
 #include "search/lc5/search_algorithm.h"
 #include "search/lc5/settings.h"
+#include "utils/exception.h"
 
 namespace lczero::lc5 {
 namespace {
@@ -63,7 +64,7 @@ LegalEdge MakeEdge(File file, float prior) {
   return {.move = M(file, file), .prior = prior};
 }
 
-Node MakeNode(ValueStats stats, std::initializer_list<LegalEdge> edges,
+Node MakeNode(NodeValueStats stats, std::initializer_list<LegalEdge> edges,
               std::initializer_list<ValueStats> tried = {}) {
   NodeEval eval;
   eval.moves.reserve(edges.size());
@@ -101,6 +102,7 @@ PuctParams TestParams() {
   return {.cpuct = 1.0f,
           .cpuct_base = 100.0f,
           .cpuct_factor = 0.0f,
+          .cpuct_utility_stdev_scale = 0.0f,
           .fpu_strategy = FpuStrategy::kAbsolute,
           .fpu_value = 0.0f};
 }
@@ -125,6 +127,7 @@ std::unique_ptr<SearchAlgorithm> MakeConfiguredEngine(
       {{"CPuct", "1"},
        {"CPuctBase", "100"},
        {"CPuctFactor", "0"},
+       {"CPuctUtilityStdevScale", "0"},
        {"FpuStrategy", "absolute"},
        {"FpuValue", "0"},
        {"MovesLeft", "false"},
@@ -230,6 +233,12 @@ TEST(Lc5PuctTest, OptionDefaultsMatchParams) {
   EXPECT_EQ(params.cpuct, defaults.cpuct);
   EXPECT_EQ(params.cpuct_base, defaults.cpuct_base);
   EXPECT_EQ(params.cpuct_factor, defaults.cpuct_factor);
+  EXPECT_EQ(params.cpuct_utility_stdev_scale,
+            defaults.cpuct_utility_stdev_scale);
+  EXPECT_EQ(params.cpuct_utility_stdev_prior,
+            defaults.cpuct_utility_stdev_prior);
+  EXPECT_EQ(params.cpuct_utility_stdev_prior_weight,
+            defaults.cpuct_utility_stdev_prior_weight);
   EXPECT_EQ(params.fpu_strategy, FpuStrategy::kReduction);
   EXPECT_EQ(params.fpu_value, defaults.fpu_value);
   EXPECT_TRUE(params.moves_left.enabled);
@@ -248,12 +257,18 @@ TEST(Lc5PuctTest, OptionsReachParams) {
   OptionsParser parser;
   PopulatePolicyOptions(&parser);
   parser.SetUciOption("CPuct", "3");
+  parser.SetUciOption("CPuctUtilityStdevScale", "0.85");
+  parser.SetUciOption("CPuctUtilityStdevPrior", "0.22");
+  parser.SetUciOption("CPuctUtilityStdevPriorWeight", "4.5");
   parser.SetUciOption("FpuStrategy", "absolute");
   parser.SetUciOption("MovesLeft", "true");
   parser.SetUciOption("MovesLeftSlope", "0.01");
   parser.SetUciOption("StickyEndgames", "true");
   const auto params = PuctParams::FromOptions(parser.GetOptionsDict(), kMlh);
   EXPECT_EQ(params.cpuct, 3.0f);
+  EXPECT_FLOAT_EQ(params.cpuct_utility_stdev_scale, 0.85f);
+  EXPECT_FLOAT_EQ(params.cpuct_utility_stdev_prior, 0.22f);
+  EXPECT_FLOAT_EQ(params.cpuct_utility_stdev_prior_weight, 4.5f);
   EXPECT_EQ(params.fpu_strategy, FpuStrategy::kAbsolute);
   EXPECT_TRUE(params.moves_left.enabled);
   EXPECT_EQ(params.moves_left.slope, 0.01f);
@@ -699,7 +714,7 @@ TEST(Lc5PuctTest, WdlFromValueInvariantsAndEdgeCases) {
 }
 
 TEST(Lc5PuctTest, FillThinkingInfoNeedsVisits) {
-  const auto describe = [](ValueStats stats, ThinkingInfo& info) {
+  const auto describe = [](NodeValueStats stats, ThinkingInfo& info) {
     TestPolicy::FillThinkingInfo(MakeNode(stats, {}), TestParams(), info);
   };
   ThinkingInfo info;
@@ -2512,6 +2527,322 @@ TEST(Lc5PuctTest, GatherBatchHandlesConcurrentRootBecomingInFlightCleanly) {
   EXPECT_EQ(stats.out_of_order_completed_count, 0u);
   EXPECT_EQ(metrics.collision_events.load(), 0u);
   EXPECT_EQ(metrics.collision_visits.load(), 0u);
+}
+
+TEST(Lc5PuctTest, CpuctUtilityStdevOptionsValidateBounds) {
+  OptionsParser parser;
+  PopulatePolicyOptions(&parser);
+  // Boundary values succeed.
+  EXPECT_NO_THROW(parser.SetUciOption("CPuctUtilityStdevScale", "0.0"));
+  EXPECT_NO_THROW(parser.SetUciOption("CPuctUtilityStdevScale", "2.0"));
+  EXPECT_NO_THROW(parser.SetUciOption("CPuctUtilityStdevPrior", "0.01"));
+  EXPECT_NO_THROW(parser.SetUciOption("CPuctUtilityStdevPrior", "1.0"));
+  EXPECT_NO_THROW(parser.SetUciOption("CPuctUtilityStdevPriorWeight", "0.1"));
+  EXPECT_NO_THROW(parser.SetUciOption("CPuctUtilityStdevPriorWeight", "100.0"));
+
+  // Out-of-range values are rejected.
+  EXPECT_THROW(parser.SetUciOption("CPuctUtilityStdevScale", "-0.01"),
+               Exception);
+  EXPECT_THROW(parser.SetUciOption("CPuctUtilityStdevScale", "2.01"),
+               Exception);
+  EXPECT_THROW(parser.SetUciOption("CPuctUtilityStdevPrior", "0.0"), Exception);
+  EXPECT_THROW(parser.SetUciOption("CPuctUtilityStdevPrior", "1.01"),
+               Exception);
+  EXPECT_THROW(parser.SetUciOption("CPuctUtilityStdevPriorWeight", "0.05"),
+               Exception);
+  EXPECT_THROW(parser.SetUciOption("CPuctUtilityStdevPriorWeight", "101.0"),
+               Exception);
+}
+
+TEST(Lc5PuctTest, CpuctUtilityStdevScaleZeroAndSingleVisitMatchBaseline) {
+  PuctParams baseline = TestParams();
+  baseline.cpuct = 1.745f;
+  baseline.cpuct_utility_stdev_scale = 0.0f;
+  baseline.cpuct_utility_stdev_prior = 0.14f;
+  baseline.cpuct_utility_stdev_prior_weight = 10.0f;
+
+  // With scale == 0, varying prior/prior_weight and node variance produces
+  // identical batch picks and max_limit_io.
+  PuctParams other_prior = baseline;
+  other_prior.cpuct_utility_stdev_prior = 0.50f;
+  other_prior.cpuct_utility_stdev_prior_weight = 1.0f;
+
+  for (const float q_sq : {0.0f, 0.04f, 0.36f, 0.90f}) {
+    const Node node = MakeNode(
+        {.visits = 60, .q = 0.0f, .q_sq = q_sq},
+        {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.35f),
+         MakeEdge(kFileC, 0.15f)},
+        {{.visits = 35, .q = 0.12f}, {.visits = 24, .q = -0.05f}});
+    std::vector<TestPolicy::BatchEdgePick> base_picks;
+    std::vector<TestPolicy::BatchEdgePick> other_picks;
+    int base_limit = std::numeric_limits<int>::max();
+    int other_limit = std::numeric_limits<int>::max();
+    TestPolicy::PickEdgesForBatch(node, baseline, /*visits_to_distribute=*/16,
+                                  base_limit,
+                                  std::numeric_limits<uint64_t>::max(),
+                                  base_picks);
+    TestPolicy::PickEdgesForBatch(node, other_prior,
+                                  /*visits_to_distribute=*/16, other_limit,
+                                  std::numeric_limits<uint64_t>::max(),
+                                  other_picks);
+    EXPECT_EQ(base_limit, other_limit);
+    ASSERT_EQ(base_picks.size(), other_picks.size());
+    for (size_t i = 0; i < base_picks.size(); ++i) {
+      EXPECT_EQ(base_picks[i].edge_index, other_picks[i].edge_index);
+      EXPECT_EQ(base_picks[i].visit_count, other_picks[i].visit_count);
+      EXPECT_EQ(base_picks[i].kind, other_picks[i].kind);
+    }
+  }
+
+  // Newly materialized node (visits == 1, 0 completed child visits) is
+  // completely unaffected even with large scale.
+  PuctParams active = baseline;
+  active.cpuct_utility_stdev_scale = 1.5f;
+  const Node fresh_node =
+      MakeNode({.visits = 1, .q = 0.2f, .q_sq = 0.04f},
+               {MakeEdge(kFileA, 0.55f), MakeEdge(kFileB, 0.45f)});
+  std::vector<TestPolicy::BatchEdgePick> fresh_base_picks;
+  std::vector<TestPolicy::BatchEdgePick> fresh_active_picks;
+  int fresh_base_limit = std::numeric_limits<int>::max();
+  int fresh_active_limit = std::numeric_limits<int>::max();
+  TestPolicy::PickEdgesForBatch(fresh_node, baseline,
+                                /*visits_to_distribute=*/8, fresh_base_limit,
+                                std::numeric_limits<uint64_t>::max(),
+                                fresh_base_picks);
+  TestPolicy::PickEdgesForBatch(fresh_node, active,
+                                /*visits_to_distribute=*/8, fresh_active_limit,
+                                std::numeric_limits<uint64_t>::max(),
+                                fresh_active_picks);
+  EXPECT_EQ(fresh_base_limit, fresh_active_limit);
+  ASSERT_EQ(fresh_base_picks.size(), fresh_active_picks.size());
+  for (size_t i = 0; i < fresh_base_picks.size(); ++i) {
+    EXPECT_EQ(fresh_base_picks[i].edge_index, fresh_active_picks[i].edge_index);
+    EXPECT_EQ(fresh_base_picks[i].visit_count,
+              fresh_active_picks[i].visit_count);
+    EXPECT_EQ(fresh_base_picks[i].kind, fresh_active_picks[i].kind);
+  }
+}
+
+TEST(Lc5PuctTest, HighVarianceNodeExploresMoreThanLowVarianceNode) {
+  PuctParams params = TestParams();
+  params.cpuct = 1.0f;
+  params.cpuct_utility_stdev_scale = 0.5f;
+  params.cpuct_utility_stdev_prior = 0.15f;
+  params.cpuct_utility_stdev_prior_weight = 5.0f;
+
+  // Completed children visits = 100 -> sqrt(N) = 10.
+  // Edge A: N=80, Q=+0.15, P=0.50 -> score = 0.15 + 0.06173 * cpuct
+  // Edge B: N=20, Q= 0.00, P=0.50 -> score = 0.00 + 0.23810 * cpuct
+  // Break-even cpuct = 0.15 / (0.23810 - 0.06173) = 0.8505.
+  // Quiet node (stdev ~ 0) shrinks cpuct below 0.85 -> picks greedy edge A (0).
+  // Tactical node (stdev ~ 0.6) raises cpuct above 1.0 -> picks edge B (1).
+  const Node quiet_node = MakeNode(
+      {.visits = 101, .q = 0.0f, .q_sq = 0.0f},
+      {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.5f)},
+      {{.visits = 80, .q = 0.15f}, {.visits = 20, .q = 0.0f}});
+  const Node tactical_node = MakeNode(
+      {.visits = 101, .q = 0.0f, .q_sq = 0.36f},
+      {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.5f)},
+      {{.visits = 80, .q = 0.15f}, {.visits = 20, .q = 0.0f}});
+
+  EXPECT_EQ(PickOneEdge(quiet_node, params), 0u);
+  EXPECT_EQ(PickOneEdge(tactical_node, params), 1u);
+
+  // Even at extreme scale=2.0 and stdev=0 (quiet) or very small prior=0.01
+  // (tactical), multiplier clamping [0.25, 4.0] keeps cpuct strictly positive
+  // and finite.
+  PuctParams extreme = params;
+  extreme.cpuct_utility_stdev_scale = 2.0f;
+  extreme.cpuct_utility_stdev_prior = 0.01f;
+  EXPECT_EQ(PickOneEdge(quiet_node, extreme), 0u);
+  EXPECT_EQ(PickOneEdge(tactical_node, extreme), 1u);
+}
+
+TEST(Lc5PuctTest, PuctDagPropagatesVarianceAcrossTranspositionsAndSwaps) {
+  // Compare two puct-dag engines on identical root/child/grandchild topologies
+  // where grandchild gc1 has identical mean Q = 0.0 in both cases, but either
+  // 0 subtree variance (all 0.0 leaves) or high subtree variance (alternating
+  // +0.85 / -0.85 leaves). Variance must propagate recursively gc1 -> child_a
+  // -> root across DAG OOO refreshes and edge swaps: with dynamic cpuct
+  // enabled, the volatile root allocates strictly more exploration visits to
+  // sibling B than the quiet root, while scale=0 allocates identically.
+  const auto run_scenario = [](bool is_volatile,
+                               std::string_view stdev_scale) -> uint32_t {
+    PositionHistory root_h;
+    root_h.Reset(Position::FromFen(ChessBoard::kStartposFen));
+    const auto root_moves = root_h.Last().GetBoard().GenerateLegalMoves();
+    const Move move_a = root_moves[0];
+    const Move move_b = root_moves[1];
+
+    PositionHistory child_a_h = root_h;
+    child_a_h.Append(move_a);
+    const Move gc1 = child_a_h.Last().GetBoard().GenerateLegalMoves()[0];
+
+    PositionHistory gc1_h = child_a_h;
+    gc1_h.Append(gc1);
+    const Move ggc1 = gc1_h.Last().GetBoard().GenerateLegalMoves()[0];
+
+    const VisitOrigin root{.key = MakeNodeKey(root_h, 0), .history = root_h};
+    const NodeKey child_a_key = MakeNodeKey(child_a_h, 0);
+    const NodeKey gc1_key = MakeNodeKey(gc1_h, 0);
+
+    OptionsParser parser = MakeOptionsParser(
+        {{"CPuct", "1.0"},
+         {"CPuctBase", "100000"},
+         {"CPuctFactor", "0"},
+         {"CPuctUtilityStdevScale", stdev_scale},
+         {"CPuctUtilityStdevPrior", "0.14"},
+         {"CPuctUtilityStdevPriorWeight", "5.0"},
+         {"FpuStrategy", "absolute"},
+         {"FpuValue", "-0.25"},
+         {"MovesLeft", "false"},
+         {"HistoryKeyLength", "0"}});
+    auto engine = MakeSearchAlgorithm("puct-dag");
+    engine->Configure(parser.GetOptionsDict(), kMlh);
+
+    // Root has two moves: A (high prior 0.7) and B (prior 0.3).
+    EXPECT_TRUE(engine->InsertNode(root.key,
+                                   {.leaf = {.q = 0.0f, .d = 0.5f, .m = 20.0f},
+                                    .moves = {move_a, move_b},
+                                    .priors = {0.7f, 0.3f}}));
+    EXPECT_TRUE(engine->InsertNode(child_a_key,
+                                   {.leaf = {.q = 0.0f, .d = 0.5f, .m = 19.0f},
+                                    .moves = {gc1},
+                                    .priors = {1.0f}}));
+    EXPECT_TRUE(engine->InsertNode(gc1_key,
+                                   {.leaf = {.q = 0.0f, .d = 0.5f, .m = 18.0f},
+                                    .moves = {ggc1},
+                                    .priors = {1.0f}}));
+
+    // Drive 40 visits directly on gc1 (even number of +/- pairs so mean Q is
+    // exact 0.0 in both quiet and volatile cases, while stdev is 0 vs ~0.84).
+    const float q_spread = is_volatile ? 0.85f : 0.0f;
+    Metrics metrics;
+    const VisitOrigin gc1_origin{.key = gc1_key, .history = gc1_h};
+    for (int i = 0; i < 40; ++i) {
+      const auto batch = GatherOne(*engine, gc1_origin, metrics);
+      EXPECT_EQ(batch.leaves.size(), 1u);
+      const float leaf_q = (i % 2 == 0) ? q_spread : -q_spread;
+      BackupLeaf(*engine, batch.leaves[0], {.q = leaf_q, .d = 0.1f, .m = 17.0f},
+                 metrics);
+    }
+
+    // Sync child_a <- gc1 via transposition OOO refresh, then run 60 visits
+    // from root so root pulls child_a's mean Q (= 0.0) and recursively
+    // propagated quantized stdev via DAG refresh + edge swaps.
+    const VisitOrigin child_a_origin{.key = child_a_key, .history = child_a_h};
+    const auto child_sync = GatherOne(*engine, child_a_origin, metrics);
+    EXPECT_TRUE(child_sync.leaves.empty());
+    EXPECT_EQ(child_sync.out_of_order_completed_count, 1u);
+
+    int gc_leaf_count = 0;
+    for (int i = 0; i < 60; ++i) {
+      const auto batch = GatherOne(*engine, root, metrics);
+      if (!batch.leaves.empty()) {
+        const auto& leaf = batch.leaves[0];
+        if (leaf.path[0].edge_index == 1) {
+          // Sibling B always returns -0.25 in root's frame (+0.25 at child B).
+          BackupLeaf(*engine, leaf, {.q = 0.25f, .d = 0.5f, .m = 19.0f},
+                     metrics);
+        } else {
+          // Alternate +/- q_spread in pairs so child_a stays centered at Q=0.
+          const float leaf_q =
+              (gc_leaf_count++ % 2 == 0) ? q_spread : -q_spread;
+          BackupLeaf(*engine, leaf, {.q = leaf_q, .d = 0.1f, .m = 17.0f},
+                     metrics);
+        }
+      }
+    }
+
+    // Verify ThinkingInfo stays valid and finite.
+    ThinkingInfo info;
+    engine->FillThinkingInfo(root, info);
+    EXPECT_TRUE(info.score.has_value());
+    EXPECT_TRUE(info.wdl.has_value());
+
+    const NodeSummary summary = engine->GetNodeSummary(root.key);
+    return summary.tried_edges.size() >= 2 ? summary.tried_edges[1].visits : 0u;
+  };
+
+  // With dynamic cpuct enabled, high-variance root explores sibling B strictly
+  // more than quiet root despite identical edge Q means (~0.0 vs -0.25).
+  const uint32_t quiet_b_visits = run_scenario(/*is_volatile=*/false, "1.0");
+  const uint32_t volatile_b_visits = run_scenario(/*is_volatile=*/true, "1.0");
+  EXPECT_GT(volatile_b_visits, quiet_b_visits);
+
+  // With scale == 0, both quiet and volatile roots produce identical sibling B
+  // visits because child_a's mean Q stays ~0.0.
+  const uint32_t quiet_off_visits = run_scenario(/*is_volatile=*/false, "0.0");
+  const uint32_t volatile_off_visits =
+      run_scenario(/*is_volatile=*/true, "0.0");
+  EXPECT_EQ(quiet_off_visits, volatile_off_visits);
+}
+
+TEST(Lc5PuctTest, PuctDagRepeatedOscillatingSwapsPreserveFiniteStats) {
+  // Stress DAG swap idempotency and numerical safety over 2,000 oscillating
+  // backups through a shared chain: verify zero NaN/negative-variance failures
+  // and exact mean tracking.
+  PositionHistory root_h;
+  root_h.Reset(Position::FromFen(ChessBoard::kStartposFen));
+  const Move m1 = root_h.Last().GetBoard().GenerateLegalMoves()[0];
+  PositionHistory child_h = root_h;
+  child_h.Append(m1);
+  const Move m2 = child_h.Last().GetBoard().GenerateLegalMoves()[0];
+
+  const VisitOrigin root{.key = MakeNodeKey(root_h, 0), .history = root_h};
+  const NodeKey child_key = MakeNodeKey(child_h, 0);
+
+  OptionsParser parser = MakeOptionsParser(
+      {{"CPuct", "1.745"},
+       {"CPuctUtilityStdevScale", "1.0"},
+       {"CPuctUtilityStdevPrior", "0.14"},
+       {"CPuctUtilityStdevPriorWeight", "10.0"},
+       {"HistoryKeyLength", "0"}});
+  auto engine = MakeSearchAlgorithm("puct-dag");
+  engine->Configure(parser.GetOptionsDict(), kMlh);
+
+  ASSERT_TRUE(
+      engine->InsertNode(root.key, {.leaf = {.q = 0.0f, .d = 0.0f, .m = 20.0f},
+                                    .moves = {m1},
+                                    .priors = {1.0f}}));
+  ASSERT_TRUE(
+      engine->InsertNode(child_key, {.leaf = {.q = 0.0f, .d = 0.0f, .m = 19.0f},
+                                     .moves = {m2},
+                                     .priors = {1.0f}}));
+
+  Metrics metrics;
+  auto gatherer = engine->CreateBatchGatherer(root);
+  const BatchGatherConfig config{
+      .target_batch_size = 1,
+      .max_out_of_order_count = 1,
+      .visit_budget_remaining = 1,
+  };
+  // Initial OOO sync of root -> child.
+  {
+    RecordingLeafSink sink;
+    gatherer->GatherBatch(config, sink, metrics);
+    ASSERT_TRUE(sink.leaves.empty());
+  }
+
+  constexpr int kOscillationsCount = 2000;
+  for (int i = 0; i < kOscillationsCount; ++i) {
+    RecordingLeafSink sink;
+    gatherer->GatherBatch(config, sink, metrics);
+    ASSERT_EQ(sink.leaves.size(), 1u);
+    const float q = (i % 2 == 0) ? 0.9f : -0.9f;
+    BackupLeaf(*engine, sink.leaves[0], {.q = q, .d = 0.0f, .m = 18.0f},
+               metrics);
+  }
+
+  const NodeSummary summary = engine->GetNodeSummary(root.key);
+  ASSERT_EQ(summary.tried_edges.size(), 1u);
+  EXPECT_EQ(summary.tried_edges[0].visits,
+            static_cast<uint32_t>(kOscillationsCount + 1));
+  EXPECT_NEAR(summary.tried_edges[0].wl, 0.0f, 1e-5f);
+  ThinkingInfo info;
+  engine->FillThinkingInfo(root, info);
+  ASSERT_TRUE(info.score.has_value());
+  EXPECT_EQ(*info.score, 0);
 }
 
 }  // namespace

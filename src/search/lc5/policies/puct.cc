@@ -41,6 +41,15 @@ const OptionId kCpuct{"cpuct", "CPuct", "Lc5 PUCT initial constant."};
 const OptionId kCpuctBase{"cpuct-base", "CPuctBase", "Lc5 PUCT growth base."};
 const OptionId kCpuctFactor{"cpuct-factor", "CPuctFactor",
                             "Lc5 PUCT growth multiplier."};
+const OptionId kCpuctUtilityStdevScale{
+    "cpuct-utility-stdev-scale", "CPuctUtilityStdevScale",
+    "Scale factor for variance-scaled dynamic CPuct (0 disables)."};
+const OptionId kCpuctUtilityStdevPrior{
+    "cpuct-utility-stdev-prior", "CPuctUtilityStdevPrior",
+    "Bayesian prior utility standard deviation for dynamic CPuct."};
+const OptionId kCpuctUtilityStdevPriorWeight{
+    "cpuct-utility-stdev-prior-weight", "CPuctUtilityStdevPriorWeight",
+    "Prior pseudo-visit weight for Bayesian shrinkage of utility stdev."};
 const OptionId kFpuStrategy{"fpu-strategy", "FpuStrategy",
                             "Lc5 first-play urgency strategy."};
 const OptionId kFpuValue{"fpu-value", "FpuValue",
@@ -86,6 +95,12 @@ void PuctParams::Populate(OptionsParser* options) {
   options->Add<FloatOption>(kCpuctBase, 1.0f, 1.0e9f) = defaults.cpuct_base;
   options->Add<FloatOption>(kCpuctFactor, 0.0f, 1000.0f) =
       defaults.cpuct_factor;
+  options->Add<FloatOption>(kCpuctUtilityStdevScale, 0.0f, 2.0f) =
+      defaults.cpuct_utility_stdev_scale;
+  options->Add<FloatOption>(kCpuctUtilityStdevPrior, 0.01f, 1.0f) =
+      defaults.cpuct_utility_stdev_prior;
+  options->Add<FloatOption>(kCpuctUtilityStdevPriorWeight, 0.1f, 100.0f) =
+      defaults.cpuct_utility_stdev_prior_weight;
   options->Add<ChoiceOption>(
       kFpuStrategy, std::vector<std::string>{"absolute", "reduction"}) =
       defaults.fpu_strategy == FpuStrategy::kAbsolute ? "absolute"
@@ -111,6 +126,10 @@ PuctParams PuctParams::FromOptions(const OptionsDict& options,
       .cpuct = options.Get<float>(kCpuct),
       .cpuct_base = options.Get<float>(kCpuctBase),
       .cpuct_factor = options.Get<float>(kCpuctFactor),
+      .cpuct_utility_stdev_scale = options.Get<float>(kCpuctUtilityStdevScale),
+      .cpuct_utility_stdev_prior = options.Get<float>(kCpuctUtilityStdevPrior),
+      .cpuct_utility_stdev_prior_weight =
+          options.Get<float>(kCpuctUtilityStdevPriorWeight),
       .fpu_strategy = options.Get<std::string>(kFpuStrategy) == "absolute"
                           ? FpuStrategy::kAbsolute
                           : FpuStrategy::kReduction,

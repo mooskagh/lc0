@@ -60,6 +60,13 @@ struct PuctParams {
   float cpuct = 1.745f;
   float cpuct_base = 38739.0f;
   float cpuct_factor = 3.894f;
+  // KataGo-style variance-scaled dynamic cpuct: multiplies cpuct by
+  // clamp(1 + scale * (stdev / prior - 1), 0.25, 4.0), where `stdev` shrinks
+  // the node's empirical utility stdev toward `prior` with weight
+  // `prior_weight`. Scale 0 disables dynamic scaling (bit-identical baseline).
+  float cpuct_utility_stdev_scale = 0.25f;
+  float cpuct_utility_stdev_prior = 0.14f;
+  float cpuct_utility_stdev_prior_weight = 10.0f;
   FpuStrategy fpu_strategy = FpuStrategy::kReduction;
   float fpu_value = 0.33f;
   // Moves-left utility: in clearly decided nodes, prefer edges that shorten
@@ -108,12 +115,13 @@ struct PuctPolicy {
 
   // Node stats are from the node's side to move, edge stats from the edge's
   // parent's.
-  using NodeStats = ValueStats;
+  using NodeStats = NodeValueStats;
   using EdgeStats = ValueStats;
   struct BackupValue {
     VisitValue value{};
     GameResultBounds bounds = {};
     uint32_t child_visits = 0;
+    uint8_t q_stdev = 0;
     bool is_repetition = false;
   };
 
@@ -237,7 +245,8 @@ struct PuctPolicy {
   }
   // Clamps `stats.Q()` to `[bounds.lower, bounds.upper]` when StickyEndgames is
   // enabled (for proven nodes `lower == upper`, returning the exact outcome).
-  static float StickyQ(const ValueStats& stats, const Params& params) {
+  template <typename Stats>
+  static float StickyQ(const Stats& stats, const Params& params) {
     return params.sticky_endgames
                ? std::clamp<float>(stats.Q(), stats.bounds.lower,
                                    stats.bounds.upper)
@@ -283,10 +292,23 @@ void PuctPolicy<Self>::PickEdgesForBatch(
     }
   }
 
-  const float cpuct =
+  float cpuct =
       params.cpuct +
       params.cpuct_factor *
           std::log((stats.visits + params.cpuct_base) / params.cpuct_base);
+  if (params.cpuct_utility_stdev_scale > 0.0f && stats.visits > 1) {
+    const double prior = static_cast<double>(params.cpuct_utility_stdev_prior);
+    const double prior_weight =
+        static_cast<double>(params.cpuct_utility_stdev_prior_weight);
+    const double sum_sq = static_cast<double>(stats.visits) * stats.QVariance();
+    const double dof = static_cast<double>(stats.visits - 1);
+    const double stdev = std::sqrt(
+        (sum_sq + prior * prior * prior_weight) / (dof + prior_weight));
+    const double scale = static_cast<double>(params.cpuct_utility_stdev_scale);
+    const double multiplier =
+        std::clamp(1.0 + scale * (stdev / prior - 1.0), 0.25, 4.0);
+    cpuct *= static_cast<float>(multiplier);
+  }
   const float puct_mult =
       cpuct * std::sqrt(static_cast<float>(
                   std::max<uint64_t>(1, completed_children_visits)));

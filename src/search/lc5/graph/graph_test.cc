@@ -115,6 +115,7 @@ TestPolicy::Params TestParams() {
   return {.cpuct = 1.0f,
           .cpuct_base = 100.0f,
           .cpuct_factor = 0.0f,
+          .cpuct_utility_stdev_scale = 0.0f,
           .fpu_strategy = FpuStrategy::kAbsolute,
           .fpu_value = 0.0f};
 }
@@ -172,6 +173,69 @@ TEST(Lc5ValueTest, RunningMeansStayAccurate) {
   }
   EXPECT_NEAR(sequence.Q(), 0.25f, 1e-5f);
   EXPECT_NEAR(sequence.M(), 3999.0f / 4000.0f, 1e-5f);
+}
+
+TEST(Lc5ValueTest, NodeValueStatsSecondMomentAndQuantizedStdevAreSafe) {
+  NodeValueStats empty;
+  EXPECT_DOUBLE_EQ(empty.QVariance(), 0.0);
+  EXPECT_DOUBLE_EQ(empty.QStdev(), 0.0);
+
+  NodeValueStats single;
+  single.Add({.q = 0.6f, .d = 0.2f, .m = 10.0f});
+  EXPECT_FLOAT_EQ(single.QSecondMoment(), 0.36f);
+  EXPECT_DOUBLE_EQ(single.QVariance(), 0.0);
+  EXPECT_DOUBLE_EQ(single.QStdev(), 0.0);
+
+  // Constant samples stay zero-variance without negative drift or NaN.
+  NodeValueStats constant;
+  for (int i = 0; i < 1000; ++i) {
+    constant.Add({.q = 0.3f});
+  }
+  EXPECT_GE(constant.QVariance(), 0.0);
+  EXPECT_NEAR(constant.QVariance(), 0.0, 1e-6);
+  EXPECT_FALSE(std::isnan(constant.QStdev()));
+
+  // Equal +0.8 / -0.8 samples have mean 0 and variance 0.64 (stdev 0.8).
+  NodeValueStats bimodal;
+  for (int i = 0; i < 100; ++i) {
+    bimodal.Add({.q = (i % 2 == 0) ? 0.8f : -0.8f});
+  }
+  EXPECT_NEAR(bimodal.Q(), 0.0f, 1e-6f);
+  EXPECT_NEAR(bimodal.QSecondMoment(), 0.64f, 1e-5f);
+  EXPECT_NEAR(bimodal.QVariance(), 0.64, 1e-5);
+  EXPECT_NEAR(bimodal.QStdev(), 0.8, 1e-5);
+
+  // Stale or inconsistent q_sq < q^2 clamps cleanly to 0 variance (never NaN).
+  NodeValueStats underflow{.visits = 10, .q = 0.7f, .q_sq = 0.1f};
+  EXPECT_DOUBLE_EQ(underflow.QVariance(), 0.0);
+  EXPECT_DOUBLE_EQ(underflow.QStdev(), 0.0);
+
+  // Out-of-range Q input still clamps q_sq <= 1.0 without UB.
+  NodeValueStats extreme;
+  extreme.Add({.q = 1.5f});
+  extreme.Add({.q = -1.5f});
+  EXPECT_LE(extreme.QSecondMoment(), 1.0f);
+  EXPECT_GE(extreme.QVariance(), 0.0);
+  EXPECT_FALSE(std::isnan(extreme.QStdev()));
+
+  // Quantized edge stdev clamps to [0, 1] and SecondMoment stays in [q^2, 1].
+  EXPECT_EQ(ValueStats::QuantizeQStdev(-0.5), 0u);
+  EXPECT_EQ(ValueStats::QuantizeQStdev(0.0), 0u);
+  EXPECT_EQ(ValueStats::QuantizeQStdev(1.0), 255u);
+  EXPECT_EQ(ValueStats::QuantizeQStdev(2.0), 255u);
+  EXPECT_NEAR(ValueStats::DequantizeQStdev(ValueStats::QuantizeQStdev(0.14)),
+              0.14, 1.0 / 510.0 + 1e-9);
+  EXPECT_LE(ValueStats::SecondMomentFromQAndStdev(0.8f, 255u), 1.0);
+  EXPECT_GE(ValueStats::SecondMomentFromQAndStdev(0.8f, 0u), 0.64 - 1e-6);
+
+  // AddWithSecondMoment blends edge second moments accurately.
+  ValueStats edge;
+  edge.AddWithSecondMoment({.q = 1.0f}, 1.0);
+  EXPECT_EQ(edge.q_stdev, 0u);
+  edge.AddWithSecondMoment({.q = 0.0f}, 0.0);
+  // Two samples {1.0, 0.0} -> mean 0.5, stdev 0.5.
+  EXPECT_NEAR(edge.Q(), 0.5f, 1e-6f);
+  EXPECT_NEAR(edge.QStdev(), 0.5f, 1.0f / 255.0f);
 }
 
 TEST(Lc5ValueTest, GameResultBoundsExactParentAndTighten) {

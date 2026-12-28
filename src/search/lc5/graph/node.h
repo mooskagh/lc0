@@ -93,8 +93,8 @@ struct Node {
   explicit Node(const NodeEval& eval,
                 uint64_t reachability_fp = kWildcardReachabilityFp)
       : stats(P::MakeNodeStats(eval)),
-        reachability_fp_(reachability_fp),
-        terminal_(eval.terminal) {
+        terminal_(eval.terminal),
+        reachability_fp_(reachability_fp) {
     assert(eval.moves.size() == eval.priors.size());
     assert((eval.terminal == TerminalKind::kNonTerminal) ==
            !eval.moves.empty());
@@ -191,11 +191,11 @@ struct Node {
 
  private:
   uint32_t in_flight_ = 0;  // Total active reservations across `tried_`.
-  uint64_t reachability_fp_ = kWildcardReachabilityFp;
   TerminalKind terminal_ = TerminalKind::kNonTerminal;
   uint8_t edges_count_ = 0;
   uint8_t tried_count_ = 0;
   uint8_t tried_capacity_ = 0;
+  uint64_t reachability_fp_ = kWildcardReachabilityFp;
   std::unique_ptr<LegalEdge[]> edges_data_;     // Sorted by PreferOnTie.
   std::unique_ptr<TriedEdge<P>[]> tried_data_;  // Prefix tried at least once.
 };
