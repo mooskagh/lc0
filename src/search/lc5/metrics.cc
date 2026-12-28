@@ -55,6 +55,12 @@ std::string Metrics::Format(size_t graph_nodes_count,
       << " col_visits=" << collision_visits.load(std::memory_order_relaxed)
       << " sel_steps=" << selection_node_steps.load(std::memory_order_relaxed)
       << " bak_steps=" << backup_node_steps.load(std::memory_order_relaxed);
+  if (const uint64_t drift_active_count =
+          root_drift_active_selections.load(std::memory_order_relaxed);
+      drift_active_count > 0) {
+    out << " drift_active=" << drift_active_count << "/"
+        << root_selections.load(std::memory_order_relaxed);
+  }
   return out.str();
 }
 

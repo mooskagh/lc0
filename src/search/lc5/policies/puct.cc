@@ -82,6 +82,18 @@ const OptionId kStickyEndgames{
     "Prove wins, draws and losses from terminal positions up the tree and use "
     "them in selection, the move choice, early stopping and mate scores. "
     "Repetition draws are not proven."};
+const OptionId kDriftParityBeta{
+    "drift-parity-beta", "DriftParityBeta",
+    "Root-only equal-depth horizon-parity drift credit multiplier for "
+    "shallower rivals when the root leader's Q drifts upward. 0 disables it."};
+const OptionId kDriftParityMaxBonus{
+    "drift-parity-max-bonus", "DriftParityMaxBonus",
+    "Maximum root horizon-parity drift credit added to a rival's selection "
+    "utility, in Q units."};
+const OptionId kDriftParityQGapMargin{
+    "drift-parity-q-gap-margin", "DriftParityQGapMargin",
+    "Leader-minus-rival Q gap at which root horizon-parity drift credit tapers "
+    "smoothly to zero."};
 
 }  // namespace
 
@@ -109,6 +121,11 @@ void PuctParams::Populate(OptionsParser* options) {
   options->Add<FloatOption>(kMovesLeftQuadraticFactor, -1.0f, 1.0f) =
       ml.quadratic_factor;
   options->Add<BoolOption>(kStickyEndgames) = defaults.sticky_endgames;
+  const auto& dp = defaults.drift_parity;
+  options->Add<FloatOption>(kDriftParityBeta, 0.0f, 2.0f) = dp.beta;
+  options->Add<FloatOption>(kDriftParityMaxBonus, 0.0f, 0.5f) = dp.max_bonus;
+  options->Add<FloatOption>(kDriftParityQGapMargin, 0.0f, 1.0f) =
+      dp.q_gap_margin;
 }
 
 PuctParams PuctParams::FromOptions(const OptionsDict& options,
@@ -132,7 +149,11 @@ PuctParams PuctParams::FromOptions(const OptionsDict& options,
            .constant_factor = options.Get<float>(kMovesLeftConstantFactor),
            .scaled_factor = options.Get<float>(kMovesLeftScaledFactor),
            .quadratic_factor = options.Get<float>(kMovesLeftQuadraticFactor)},
-      .sticky_endgames = options.Get<bool>(kStickyEndgames)};
+      .sticky_endgames = options.Get<bool>(kStickyEndgames),
+      .drift_parity = {.beta = options.Get<float>(kDriftParityBeta),
+                       .max_bonus = options.Get<float>(kDriftParityMaxBonus),
+                       .q_gap_margin =
+                           options.Get<float>(kDriftParityQGapMargin)}};
 }
 
 float PuctParams::MovesLeft::Utility(float child_m, float node_m,
