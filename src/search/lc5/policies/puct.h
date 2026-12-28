@@ -57,11 +57,11 @@ enum class FpuStrategy { kAbsolute, kReduction };
 // The parameters of PUCT selection, shared by all PUCT policies (which
 // therefore share their options).
 struct PuctParams {
-  float cpuct = 1.745f;
-  float cpuct_base = 38739.0f;
-  float cpuct_factor = 3.894f;
+  float cpuct = 1.442f;
+  float cpuct_base = 609376.0f;
+  float cpuct_factor = 0.0f;
   FpuStrategy fpu_strategy = FpuStrategy::kReduction;
-  float fpu_value = 0.33f;
+  float fpu_value = 0.284f;
   // Blend proportion toward a loss (-1.0) applied to reduction FPU (KataGo
   // fpuLossProp): `fpu = (1 - p) * base_fpu + p * (-1.0)`. Penalizes untried
   // moves more strongly in winning positions than in equal or losing ones.

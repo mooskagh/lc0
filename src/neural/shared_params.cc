@@ -66,7 +66,7 @@ const OptionId SharedBackendParams::kNNCacheSizeId{
     "up searching, but takes memory."};
 
 void SharedBackendParams::Populate(OptionsParser* options) {
-  options->Add<FloatOption>(kPolicySoftmaxTemp, 0.1f, 10.0f) = 1.359f;
+  options->Add<FloatOption>(kPolicySoftmaxTemp, 0.1f, 10.0f) = 1.132f;
   std::vector<std::string> history_fill_opt{"no", "fen_only", "always"};
   options->Add<ChoiceOption>(kHistoryFill, history_fill_opt) = "fen_only";
 
