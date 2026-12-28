@@ -579,7 +579,6 @@ void SearchSession::FinishCompletedBatch(GatheredBatch& batch) {
 }
 
 void SearchSession::CancelBatchLeaves(GatheredBatch& batch) {
-  batch.computation.reset();
   for (const auto& leaf : batch.leaves) {
     in_flight_keys_.erase(leaf.key);
     algorithm_->CancelPath(batch.PathFor(leaf));

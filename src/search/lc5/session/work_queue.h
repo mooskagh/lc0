@@ -44,7 +44,7 @@ class WorkQueue {
   // Must not be called after Close().
   void Push(T value) {
     absl::MutexLock lock(mutex_);
-    assert(!closed_);
+    assert(!is_closed_);
     queue_.push_back(std::move(value));
     size_.store(queue_.size(), std::memory_order_relaxed);
   }
@@ -56,13 +56,13 @@ class WorkQueue {
   }
   void Close() {
     absl::MutexLock lock(mutex_);
-    closed_ = true;
+    is_closed_ = true;
   }
   size_t Size() const { return size_.load(std::memory_order_relaxed); }
 
  private:
   bool ReadyLocked() const ABSL_SHARED_LOCKS_REQUIRED(mutex_) {
-    return closed_ || !queue_.empty();
+    return is_closed_ || !queue_.empty();
   }
   bool TakeFrontLocked(T* value) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
     if (queue_.empty()) return false;
@@ -76,7 +76,7 @@ class WorkQueue {
   std::deque<T> queue_ ABSL_GUARDED_BY(mutex_);
   // Lock-free copy of queue_.size(), for metrics.
   std::atomic<size_t> size_{0};
-  bool closed_ ABSL_GUARDED_BY(mutex_) = false;
+  bool is_closed_ ABSL_GUARDED_BY(mutex_) = false;
 };
 
 }  // namespace lczero::lc5

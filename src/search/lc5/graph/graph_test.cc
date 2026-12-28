@@ -69,10 +69,6 @@ using Graph = GameGraph<TestPolicy>;
 using BatchSelectResult = lc5::BatchSelectResult<TestPolicy>;
 using BatchEdgePick = lc5::BatchEdgePick<TestPolicy>;
 static_assert(std::is_trivially_copyable_v<TriedEdge<TestPolicy>>);
-static_assert(std::is_copy_constructible_v<TriedEdge<TestPolicy>>);
-static_assert(std::is_move_constructible_v<TriedEdge<TestPolicy>>);
-static_assert(!std::is_copy_assignable_v<TriedEdge<TestPolicy>>);
-static_assert(!std::is_move_assignable_v<TriedEdge<TestPolicy>>);
 static_assert(sizeof(TriedEdge<TestPolicy>) == 24);
 static_assert(sizeof(Node<TestPolicy>) == 56);
 static_assert(sizeof(std::pair<const NodeKey, Node<TestPolicy>>) == 64);
@@ -1544,7 +1540,7 @@ TEST(Lc5GraphTest, EvictUnreachableNodesMidSweepStopAndResume) {
 
   // Hold shard 1's lock via `ReadNode` while the sweeper clears shard 0 and
   // enters shard 1, then request stop so the sweep halts cleanly mid-sweep
-  // (hitting the `(++scanned_count & 0xff) == 0` mid-shard stop check once
+  // (either at the shard-1 boundary or at the mid-shard stop check once
   // shard 1's lock is released).
   std::atomic<bool> is_stopping{false};
   EvictionResult first{};

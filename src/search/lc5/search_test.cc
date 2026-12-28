@@ -2340,7 +2340,7 @@ TEST(Lc5SearchTest, Lc5EngineAdaptiveTimeManagementMultiMoveAndSmartPruning) {
   engine.SetBackend(&backend);
 
   // Move 1: timed game first move capped by nodes so TimeManager::Finish()
-  // commits cross-move state (clearing first-move flag and seeding EMA NPS).
+  // commits cross-move state (clearing the first-move flag).
   GameState state{.startpos = Position::FromFen(ChessBoard::kStartposFen),
                   .moves = {}};
   engine.SetPosition(state);
@@ -2349,8 +2349,9 @@ TEST(Lc5SearchTest, Lc5EngineAdaptiveTimeManagementMultiMoveAndSmartPruning) {
   engine.WaitSearch();
   ASSERT_EQ(responder.bestmoves.size(), 1u);
 
-  // Move 2: adaptive TimeManager mode with no node cap; dominant prior triggers
-  // smart pruning early stop well below the 1750 ms hard cap.
+  // Move 2: adaptive TimeManager mode with no node cap; verify the search
+  // stops well below the 1750 ms hard cap (via smart pruning / adaptive
+  // target).
   const Move move1 = responder.bestmoves[0].bestmove;
   Move reply = Move::White({kFileE, kRank7}, {kFileE, kRank5});
   reply.Flip();
