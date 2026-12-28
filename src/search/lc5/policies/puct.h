@@ -47,6 +47,7 @@
 #include "search/lc5/graph/node.h"
 #include "search/lc5/graph/value.h"
 #include "search/lc5/search_algorithm.h"
+#include "utils/fastmath.h"
 #include "utils/optionsdict.h"
 #include "utils/optionsparser.h"
 
@@ -85,6 +86,16 @@ struct PuctParams {
   // Use proven bounds in selection, the move choice, early stopping and
   // mate scores. Bounds are tracked either way.
   bool sticky_endgames = false;
+  // Exponential prior damping for confirmed suboptimal edges whose Q trails
+  // the most-visited sibling by more than `margin`.
+  struct PriorDamping {
+    float beta = 8.0f;
+    float margin = 0.08f;
+    int min_visits = 8;
+    float ramp_k = 24.0f;
+    float floor = 0.05f;
+  };
+  PriorDamping prior_damping = {};
 
   static void Populate(OptionsParser* options);
   // Moves-left stays off if the backend has no moves-left head.
@@ -275,11 +286,58 @@ void PuctPolicy<Self>::PickEdgesForBatch(
   // `visited_policy`. Safe because unvisited edges cap `in_flight` at 1.
   uint64_t completed_children_visits = 0;
   float visited_policy = 0.0f;
+  uint32_t leader_visits_count = 0;
+  float leader_q = -2.0f;
   for (size_t i = 0; i < tried_count; ++i) {
     const uint32_t visits = tried[i].stats.visits;
     if (visits > 0) {
       completed_children_visits += visits;
       visited_policy += static_cast<float>(edges[i].prior);
+      if (visits > leader_visits_count) {
+        leader_visits_count = visits;
+        leader_q = StickyQ(tried[i].stats, params);
+      }
+    }
+  }
+
+  std::array<float, kMaxEdges> edge_prior_scale;
+  bool is_prior_damped = false;
+  const auto& damp = params.prior_damping;
+  const uint32_t damp_min_visits = static_cast<uint32_t>(damp.min_visits);
+  if (damp.beta > 0.0f && stats.visits >= 2 * damp_min_visits &&
+      leader_visits_count > damp_min_visits) {
+    float damped_mass = 0.0f;
+    for (size_t i = 0; i < tried_count; ++i) {
+      const uint32_t child_visits = tried[i].stats.visits;
+      if (child_visits <= damp_min_visits) continue;
+      const float dq_eff =
+          (leader_q - StickyQ(tried[i].stats, params)) - damp.margin;
+      if (dq_eff > 0.0f) {
+        const float excess_visits =
+            static_cast<float>(child_visits - damp_min_visits);
+        const float ramp = damp.ramp_k > 0.0f
+                               ? excess_visits / (excess_visits + damp.ramp_k)
+                               : 1.0f;
+        const float mult =
+            damp.floor +
+            (1.0f - damp.floor) *
+                FastExp(std::max(-20.0f, -damp.beta * ramp * dq_eff));
+        damped_mass += static_cast<float>(edges[i].prior) * (1.0f - mult);
+        if (!is_prior_damped) {
+          std::fill_n(edge_prior_scale.begin(), tried_count, 1.0f);
+          is_prior_damped = true;
+        }
+        edge_prior_scale[i] *= mult;
+      }
+    }
+    if (is_prior_damped && damped_mass > 1e-4f) {
+      const float renorm =
+          std::min(2.5f, 1.0f / std::max(1e-6f, 1.0f - damped_mass));
+      for (size_t i = 0; i < tried_count; ++i) {
+        if (tried[i].stats.visits >= damp_min_visits) {
+          edge_prior_scale[i] *= renorm;
+        }
+      }
     }
   }
 
@@ -328,9 +386,15 @@ void PuctPolicy<Self>::PickEdgesForBatch(
   std::array<uint32_t, kMaxEdges> edge_started_count;
   std::array<uint8_t, kMaxEdges> edge_pick_index;
 
+  const auto effective_prior = [&](size_t index) -> float {
+    const float prior = static_cast<float>(edges[index].prior);
+    return (is_prior_damped && index < tried_count)
+               ? prior * edge_prior_scale[index]
+               : prior;
+  };
   const auto compute_score = [&](size_t index) -> float {
     return edge_util[index] +
-           puct_mult * static_cast<float>(edges[index].prior) /
+           puct_mult * effective_prior(index) /
                (1.0f + static_cast<float>(edge_started_count[index]));
   };
 
@@ -407,7 +471,7 @@ void PuctPolicy<Self>::PickEdgesForBatch(
       if (best_without_u < second_best_score) {
         const float n1 =
             static_cast<float>(edge_started_count[best_index]) + 1.0f;
-        const float prior = static_cast<float>(edges[best_index].prior);
+        const float prior = effective_prior(best_index);
         const float raw =
             prior * puct_mult / (second_best_score - best_without_u) - n1 +
             1.0f;

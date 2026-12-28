@@ -77,6 +77,27 @@ const OptionId kStickyEndgames{
     "Prove wins, draws and losses from terminal positions up the tree and use "
     "them in selection, the move choice, early stopping and mate scores. "
     "Repetition draws are not proven."};
+const OptionId kPriorDampBeta{
+    "prior-damp-beta", "PriorDampBeta",
+    "Exponential prior damping strength for confirmed suboptimal edges whose "
+    "Q trails the most-visited sibling by more than PriorDampMargin. Set to 0 "
+    "to disable."};
+const OptionId kPriorDampMargin{
+    "prior-damp-margin", "PriorDampMargin",
+    "Dead-zone Q gap below the most-visited sibling within which child priors "
+    "are left completely untouched."};
+const OptionId kPriorDampMinVisits{
+    "prior-damp-min-visits", "PriorDampMinVisits",
+    "Minimum visit count required on the most-visited sibling (and exceeded "
+    "by a suboptimal child) before prior damping activates."};
+const OptionId kPriorDampRampK{
+    "prior-damp-ramp-k", "PriorDampRampK",
+    "Half-saturation visit scale for the bounded maturity ramp "
+    "(n - min_visits) / ((n - min_visits) + ramp_k)."};
+const OptionId kPriorDampFloor{
+    "prior-damp-floor", "PriorDampFloor",
+    "Minimum multiplier applied to a damped child prior so exploration is "
+    "never hard-zeroed."};
 
 }  // namespace
 
@@ -103,6 +124,12 @@ void PuctParams::Populate(OptionsParser* options) {
   options->Add<FloatOption>(kMovesLeftQuadraticFactor, -1.0f, 1.0f) =
       ml.quadratic_factor;
   options->Add<BoolOption>(kStickyEndgames) = defaults.sticky_endgames;
+  const auto& pd = defaults.prior_damping;
+  options->Add<FloatOption>(kPriorDampBeta, 0.0f, 50.0f) = pd.beta;
+  options->Add<FloatOption>(kPriorDampMargin, 0.0f, 2.0f) = pd.margin;
+  options->Add<IntOption>(kPriorDampMinVisits, 1, 10000) = pd.min_visits;
+  options->Add<FloatOption>(kPriorDampRampK, 0.0f, 10000.0f) = pd.ramp_k;
+  options->Add<FloatOption>(kPriorDampFloor, 0.0f, 1.0f) = pd.floor;
 }
 
 PuctParams PuctParams::FromOptions(const OptionsDict& options,
@@ -125,7 +152,13 @@ PuctParams PuctParams::FromOptions(const OptionsDict& options,
            .constant_factor = options.Get<float>(kMovesLeftConstantFactor),
            .scaled_factor = options.Get<float>(kMovesLeftScaledFactor),
            .quadratic_factor = options.Get<float>(kMovesLeftQuadraticFactor)},
-      .sticky_endgames = options.Get<bool>(kStickyEndgames)};
+      .sticky_endgames = options.Get<bool>(kStickyEndgames),
+      .prior_damping = {
+          .beta = options.Get<float>(kPriorDampBeta),
+          .margin = options.Get<float>(kPriorDampMargin),
+          .min_visits = options.Get<int>(kPriorDampMinVisits),
+          .ramp_k = options.Get<float>(kPriorDampRampK),
+          .floor = options.Get<float>(kPriorDampFloor)}};
 }
 
 float PuctParams::MovesLeft::Utility(float child_m, float node_m,
