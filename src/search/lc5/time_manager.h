@@ -46,6 +46,7 @@ struct RootEdgeSummary {
   uint32_t visits = 0;
   float wl = 0.0f;  // Expected win-loss in [-1, 1] (higher is better for root).
   float d = 0.0f;   // Draw probability in [0, 1].
+  bool is_proven_loss = false;
 };
 
 // Game-scoped adaptive pacing time manager: owns cross-move pacing and NPS

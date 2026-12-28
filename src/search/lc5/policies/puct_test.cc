@@ -102,7 +102,8 @@ PuctParams TestParams() {
           .cpuct_base = 100.0f,
           .cpuct_factor = 0.0f,
           .fpu_strategy = FpuStrategy::kAbsolute,
-          .fpu_value = 0.0f};
+          .fpu_value = 0.0f,
+          .sticky_endgames = false};
 }
 
 OptionsParser MakeOptionsParser(
@@ -241,7 +242,8 @@ TEST(Lc5PuctTest, OptionDefaultsMatchParams) {
   EXPECT_EQ(params.moves_left.scaled_factor, defaults.moves_left.scaled_factor);
   EXPECT_EQ(params.moves_left.quadratic_factor,
             defaults.moves_left.quadratic_factor);
-  EXPECT_FALSE(params.sticky_endgames);
+  EXPECT_TRUE(defaults.sticky_endgames);
+  EXPECT_TRUE(params.sticky_endgames);
 }
 
 TEST(Lc5PuctTest, OptionsReachParams) {
@@ -474,12 +476,22 @@ TEST(Lc5PuctTest, StickySelectionUsesBounds) {
   params.sticky_endgames = true;
   EXPECT_EQ(PickOneEdge(node, params), 1u);
 
-  // Edge B's Q -0.5 is clamped to its lower bound 0, which beats A's -0.1
-  // (equal priors and visits, so U ties).
+  // Partial bounds {0, 1} / {-1, 0} do NOT clamp Q (matching classic and
+  // dag_classic): edge A (-0.1) still beats partially bounded edge B (-0.5).
   node = MakeBoundedNode(
       2, {GameResultBounds{}, GameResultBounds{.lower = 0, .upper = 1}});
   node.tried()[0].stats.q = -0.1f;
   node.tried()[1].stats.q = -0.5f;
+  EXPECT_EQ(PickOneEdge(node, params), 0u);
+  params.sticky_endgames = false;
+  EXPECT_EQ(PickOneEdge(node, params), 0u);
+
+  // Proven draw {0, 0} DOES override stale negative Q (-0.5 -> 0.0), beating
+  // unproven edge A (-0.1) under StickyEndgames.
+  node = MakeBoundedNode(2, {GameResultBounds{}, kDraw});
+  node.tried()[0].stats.q = -0.1f;
+  node.tried()[1].stats.q = -0.5f;
+  params.sticky_endgames = true;
   EXPECT_EQ(PickOneEdge(node, params), 1u);
   params.sticky_endgames = false;
   EXPECT_EQ(PickOneEdge(node, params), 0u);
@@ -508,8 +520,8 @@ TEST(Lc5PuctTest, StickyGetBestMovePrefersShortWinsAndLongLosses) {
   node.tried()[0].stats.visits = 10;
   EXPECT_EQ(TestPolicy::GetBestMove(node, params), node.edges()[1].move);
 
-  // Equal visits: proven draw clamps noisy positive Q to 0 so an unproven
-  // positive edge wins; partially bounded {0, 1} beats {-1, 0} after clamping.
+  // Equal visits: proven draw overrides noisy positive Q to 0 so an unproven
+  // positive edge wins; partially bounded {-1, 0} and {0, 1} do NOT clamp Q.
   node = MakeBoundedNode(2, {kDraw, GameResultBounds{}});
   node.tried()[0].stats.q = 0.5f;
   node.tried()[1].stats.q = 0.2f;
@@ -518,13 +530,13 @@ TEST(Lc5PuctTest, StickyGetBestMovePrefersShortWinsAndLongLosses) {
 
   node = MakeBoundedNode(2, {GameResultBounds{.lower = -1, .upper = 0},
                              GameResultBounds{.lower = 0, .upper = 1}});
-  node.tried()[0].stats.q = 0.5f;   // Clamps to 0.0.
-  node.tried()[1].stats.q = 0.1f;   // Stays 0.1.
-  EXPECT_EQ(TestPolicy::GetBestMove(node, params), node.edges()[1].move);
+  node.tried()[0].stats.q = 0.5f;  // Stays 0.5 (not clamped).
+  node.tried()[1].stats.q = 0.1f;  // Stays 0.1.
+  EXPECT_EQ(TestPolicy::GetBestMove(node, params), node.edges()[0].move);
   EXPECT_EQ(TestPolicy::GetBestMove(node, TestParams()), node.edges()[0].move);
 }
 
-TEST(Lc5PuctTest, StickyFillThinkingInfoClampsPartiallyBoundedQ) {
+TEST(Lc5PuctTest, StickyFillThinkingInfoDoesNotClampPartiallyBoundedQ) {
   const auto expect_wdl = [](const std::optional<ThinkingInfo::WDL>& actual,
                              float q, float d) {
     ASSERT_TRUE(actual.has_value());
@@ -537,7 +549,8 @@ TEST(Lc5PuctTest, StickyFillThinkingInfoClampsPartiallyBoundedQ) {
   auto params = TestParams();
   params.sticky_endgames = true;
 
-  // At least a draw {0, 1} with negative raw Q clamps Q to 0 while keeping D.
+  // Partial bounds {0, 1} and {-1, 0} preserve raw (Q, D) without clamping so
+  // WDL stays coherent (matching classic and dag_classic).
   Node node = MakeBoundedNode(2, {kDraw, GameResultBounds{}});
   node.stats.bounds = {.lower = 0, .upper = 1};
   node.stats.q = -0.3f;
@@ -545,27 +558,21 @@ TEST(Lc5PuctTest, StickyFillThinkingInfoClampsPartiallyBoundedQ) {
   ThinkingInfo info;
   TestPolicy::FillThinkingInfo(node, params, info);
   EXPECT_EQ(info.mate, std::nullopt);
-  EXPECT_EQ(info.score, CentipawnsFromQ(0.0f));
-  expect_wdl(info.wdl, 0.0f, 0.2f);
+  EXPECT_EQ(info.score, CentipawnsFromQ(-0.3f));
+  expect_wdl(info.wdl, -0.3f, 0.2f);
 
-  // Unclamped when StickyEndgames is off.
+  // Unclamped when StickyEndgames is off as well.
   TestPolicy::FillThinkingInfo(node, TestParams(), info);
   EXPECT_EQ(info.score, CentipawnsFromQ(-0.3f));
   expect_wdl(info.wdl, -0.3f, 0.2f);
 
-  // Positive Q inside {0, 1} is preserved.
-  node.stats.q = 0.4f;
-  TestPolicy::FillThinkingInfo(node, params, info);
-  EXPECT_EQ(info.score, CentipawnsFromQ(0.4f));
-  expect_wdl(info.wdl, 0.4f, 0.2f);
-
-  // At most a draw {-1, 0} with positive raw Q clamps Q to 0.
+  // At most a draw {-1, 0} with positive raw Q also preserves raw Q.
   node.stats.bounds = {.lower = -1, .upper = 0};
   node.stats.q = 0.3f;
   TestPolicy::FillThinkingInfo(node, params, info);
   EXPECT_EQ(info.mate, std::nullopt);
-  EXPECT_EQ(info.score, CentipawnsFromQ(0.0f));
-  expect_wdl(info.wdl, 0.0f, 0.2f);
+  EXPECT_EQ(info.score, CentipawnsFromQ(0.3f));
+  expect_wdl(info.wdl, 0.3f, 0.2f);
 }
 
 TEST(Lc5PuctTest, StickySelectionSkipsProvenLostEdgesWhileNonLostExists) {
@@ -1254,24 +1261,24 @@ TEST(Lc5PuctTest, PuctDagEvictedChildWithLooserBoundsDoesNotSpinOrClearProof) {
   EXPECT_TRUE(engine->GetNodeSummary(root.key).decided);
 
   // Push `child.visits` above `edge.visits` via another path with shifted Q:
-  // `root` refreshes Q once without losing its proven bound, and on the next
-  // visit (where Q/D/M match and `child.visits == 6 > edge.visits == 4`, with
-  // looser `child` bounds than `edge`) descends without spinning.
+  // because `edge` is already proven under StickyEndgames, looser unproven
+  // child stats do NOT trigger a divergence short-circuit (which would spin
+  // against the proven-edge lock); descent proceeds cleanly while preserving
+  // the proven bound and exact proven value.
   for (int i = 0; i < 4; ++i) {
     const auto other = GatherOne(*engine, child, metrics);
     ASSERT_EQ(other.leaves.size(), 1u);
     BackupLeaf(*engine, other.leaves[0], {.q = 0.5f}, metrics);
   }
-  const auto q_sync = GatherOne(*engine, root, metrics);
-  ASSERT_TRUE(q_sync.leaves.empty());
-  EXPECT_EQ(q_sync.out_of_order_completed_count, 1u);
-  EXPECT_TRUE(engine->GetNodeSummary(root.key).decided);
-
   const auto descend = GatherOne(*engine, root, metrics);
   ASSERT_EQ(descend.leaves.size(), 1u);
   EXPECT_EQ(descend.leaves[0].path.size(), 2u);
   BackupLeaf(*engine, descend.leaves[0], {.q = 0.5f}, metrics);
-  EXPECT_TRUE(engine->GetNodeSummary(root.key).decided);
+  const NodeSummary after_descend = engine->GetNodeSummary(root.key);
+  EXPECT_TRUE(after_descend.decided);
+  ASSERT_EQ(after_descend.tried_edges.size(), 1u);
+  EXPECT_FLOAT_EQ(after_descend.tried_edges[0].wl, -1.0f);
+  EXPECT_TRUE(after_descend.tried_edges[0].is_proven_loss);
 }
 
 TEST(Lc5PuctTest, PuctDagBackupThroughEdgePreservesMeanWithoutDrift) {
@@ -2037,10 +2044,13 @@ TEST(Lc5PuctTest, GetNodeSummaryIgnoresProvenLostEdgeUnderStickyEndgames) {
   EXPECT_EQ(sticky_summary.tried_edges[0].visits, 5u);
   EXPECT_FLOAT_EQ(sticky_summary.tried_edges[0].wl, -1.0f);
   EXPECT_FLOAT_EQ(sticky_summary.tried_edges[0].d, 0.0f);
+  EXPECT_TRUE(sticky_summary.tried_edges[0].is_proven_loss);
   EXPECT_EQ(sticky_summary.tried_edges[1].visits, 2u);
   EXPECT_FLOAT_EQ(sticky_summary.tried_edges[1].wl, 0.0f);
   EXPECT_FLOAT_EQ(sticky_summary.tried_edges[1].d, 0.4f);
+  EXPECT_FALSE(sticky_summary.tried_edges[1].is_proven_loss);
   EXPECT_EQ(sticky_summary.tried_edges[2].visits, 1u);
+  EXPECT_FALSE(sticky_summary.tried_edges[2].is_proven_loss);
 
   // With StickyEndgames disabled, m0's 5 visits dominate raw top-2 counts and
   // tried_edges reports running averages rather than proven bounds.
@@ -2053,6 +2063,7 @@ TEST(Lc5PuctTest, GetNodeSummaryIgnoresProvenLostEdgeUnderStickyEndgames) {
   ASSERT_EQ(non_sticky_summary.tried_edges.size(), 3u);
   EXPECT_EQ(non_sticky_summary.tried_edges[0].visits, 5u);
   EXPECT_GT(non_sticky_summary.tried_edges[0].wl, 0.0f);
+  EXPECT_FALSE(non_sticky_summary.tried_edges[0].is_proven_loss);
 }
 
 TEST(Lc5PuctTest, GatherBatchAccountsAllCollisionsWhenRoundExhaustsBudget) {
@@ -2512,6 +2523,443 @@ TEST(Lc5PuctTest, GatherBatchHandlesConcurrentRootBecomingInFlightCleanly) {
   EXPECT_EQ(stats.out_of_order_completed_count, 0u);
   EXPECT_EQ(metrics.collision_events.load(), 0u);
   EXPECT_EQ(metrics.collision_visits.load(), 0u);
+}
+
+TEST(Lc5PuctTest, PuctDagProvenLossSwapDropsNodeQMonotonicallyAndSnapsOnProof) {
+  // Post-mortem regression test: defender node `defender` has own NN eval +0.30
+  // and 100 visits down main defense `def_0` averaging q = -0.50 (so defender
+  // mean is ~-0.492 and attacker's edge `attack` is ~+0.492). When `def_0` is
+  // proven mated while alternative defense `def_1` remains unproven, PuctDag's
+  // O(1) swap must rewrite all prior visits of `def_0` to -1.0, dropping
+  // defender Q monotonically to (0.30 + 101 * -1.0) / 102 (~-0.987) and raising
+  // attacker Q monotonically to ~+0.987 (NOT inverting sign upward). Once
+  // `def_1` is also proven lost, `defender` snaps to exact {-1, 0, plies} and
+  // immediately proves `attacker` won.
+  const VisitOrigin attacker = StartOrigin();
+  const auto attacker_legal =
+      attacker.history.Last().GetBoard().GenerateLegalMoves();
+  const Move attack_move = attacker_legal[0];
+  const Move alt_attack = attacker_legal[1];
+
+  VisitOrigin defender = attacker;
+  defender.history.Append(attack_move);
+  defender.key = MakeNodeKey(defender.history, 0);
+  auto def_legal = defender.history.Last().GetBoard().GenerateLegalMoves();
+  absl::c_sort(def_legal,
+               [](Move a, Move b) { return a.raw_data() < b.raw_data(); });
+  const Move def_0 = def_legal[0];
+  const Move def_1 = def_legal[1];
+
+  VisitOrigin def_0_child = defender;
+  def_0_child.history.Append(def_0);
+  def_0_child.key = MakeNodeKey(def_0_child.history, 0);
+  const Move mate_reply_0 =
+      def_0_child.history.Last().GetBoard().GenerateLegalMoves()[0];
+  VisitOrigin mate_leaf_0 = def_0_child;
+  mate_leaf_0.history.Append(mate_reply_0);
+  mate_leaf_0.key = MakeNodeKey(mate_leaf_0.history, 0);
+
+  VisitOrigin def_1_child = defender;
+  def_1_child.history.Append(def_1);
+  def_1_child.key = MakeNodeKey(def_1_child.history, 0);
+  const Move mate_reply_1 =
+      def_1_child.history.Last().GetBoard().GenerateLegalMoves()[0];
+  VisitOrigin mate_leaf_1 = def_1_child;
+  mate_leaf_1.history.Append(mate_reply_1);
+  mate_leaf_1.key = MakeNodeKey(mate_leaf_1.history, 0);
+
+  OptionsParser parser = MakeOptionsParser({{"CPuct", "1"},
+                                            {"CPuctBase", "100"},
+                                            {"CPuctFactor", "0"},
+                                            {"FpuStrategy", "absolute"},
+                                            {"FpuValue", "-0.9"},
+                                            {"MovesLeft", "false"},
+                                            {"StickyEndgames", "true"},
+                                            {"HistoryKeyLength", "0"}});
+  auto engine = MakeSearchAlgorithm("puct-dag");
+  engine->Configure(parser.GetOptionsDict(), kMlh);
+  Metrics metrics;
+  ASSERT_TRUE(engine->InsertNode(attacker.key,
+                                 {.leaf = {.q = 0.0f, .d = 0.5f, .m = 20.0f},
+                                  .moves = {attack_move, alt_attack},
+                                  .priors = {0.9f, 0.1f}}));
+  ASSERT_TRUE(engine->InsertNode(defender.key,
+                                 {.leaf = {.q = 0.30f, .d = 0.40f, .m = 19.0f},
+                                  .moves = {def_0, def_1},
+                                  .priors = {0.99f, 0.01f}}));
+  ASSERT_TRUE(engine->InsertNode(def_0_child.key,
+                                 {.leaf = {.q = 0.50f, .d = 0.20f, .m = 18.0f},
+                                  .moves = {mate_reply_0},
+                                  .priors = {1.0f}}));
+
+  // Sync attacker -> defender and defender -> def_0_child, then accumulate 99
+  // more visits at grandchild q = -0.50 (+0.50 at def_0_child, -0.50 at
+  // defender) for 100 visits on `def_0`.
+  const auto sync_def = GatherOne(*engine, attacker, metrics);
+  ASSERT_TRUE(sync_def.leaves.empty());
+  const auto sync_d0 = GatherOne(*engine, attacker, metrics);
+  ASSERT_TRUE(sync_d0.leaves.empty());
+  for (int i = 0; i < 99; ++i) {
+    const auto b = GatherOne(*engine, attacker, metrics);
+    ASSERT_EQ(b.leaves.size(), 1u);
+    ASSERT_EQ(b.leaves[0].path.size(), 3u);
+    ASSERT_EQ(b.leaves[0].path[1].move, def_0);
+    BackupLeaf(*engine, b.leaves[0], {.q = -0.50f, .d = 0.20f, .m = 17.0f},
+               metrics);
+  }
+  const NodeSummary before_proof = engine->GetNodeSummary(attacker.key);
+  ASSERT_EQ(before_proof.tried_edges.size(), 1u);
+  const float attacker_q_before = before_proof.tried_edges[0].wl;
+  EXPECT_NEAR(attacker_q_before, (100.0f * 0.50f - 0.30f) / 101.0f, 1e-4f);
+
+  // Now prove `def_0` is mated in 2 plies via `mate_leaf_0`.
+  const auto prove_d0 = GatherOne(*engine, attacker, metrics);
+  ASSERT_EQ(prove_d0.leaves.size(), 1u);
+  ASSERT_EQ(prove_d0.leaves[0].path[1].move, def_0);
+  ASSERT_TRUE(engine->InsertNode(
+      mate_leaf_0.key, {.terminal = TerminalKind::kCheckmate,
+                        .leaf = TerminalValue(TerminalKind::kCheckmate),
+                        .moves = {},
+                        .priors = {}}));
+  BackupLeaf(*engine, prove_d0.leaves[0],
+             TerminalValue(TerminalKind::kCheckmate), metrics,
+             TerminalKind::kCheckmate);
+
+  // Defender's edge `def_0` is now proven loss (-1.0) and all 101 visits
+  // swapped monotonically from -0.50 to -1.0, so attacker's Q jumps UP from
+  // ~+0.492 to ~(101 * 1.0 - 0.30) / 102 (~+0.987)!
+  const NodeSummary defender_after = engine->GetNodeSummary(defender.key);
+  ASSERT_EQ(defender_after.tried_edges.size(), 1u);
+  EXPECT_TRUE(defender_after.tried_edges[0].is_proven_loss);
+  EXPECT_FLOAT_EQ(defender_after.tried_edges[0].wl, -1.0f);
+  EXPECT_FALSE(defender_after.decided);
+
+  const NodeSummary attacker_after = engine->GetNodeSummary(attacker.key);
+  EXPECT_FALSE(attacker_after.decided);
+  ASSERT_EQ(attacker_after.tried_edges.size(), 1u);
+  EXPECT_GT(attacker_after.tried_edges[0].wl, attacker_q_before);
+  EXPECT_NEAR(attacker_after.tried_edges[0].wl,
+              (101.0f * 1.0f - 0.30f) / 102.0f, 1e-4f);
+
+  // Next visit at attacker MUST continue pressing `attack_move` and refute
+  // `def_1`; proving `def_1` lost snaps `defender` to exact {-1, 0, 2} and
+  // immediately proves `attacker` won (mate in 2 moves / 3 plies).
+  ASSERT_TRUE(engine->InsertNode(def_1_child.key,
+                                 {.leaf = {.q = 0.0f, .d = 0.5f, .m = 18.0f},
+                                  .moves = {mate_reply_1},
+                                  .priors = {1.0f}}));
+  const auto sync_d1 = GatherOne(*engine, attacker, metrics);
+  ASSERT_TRUE(sync_d1.leaves.empty());
+  const auto prove_d1 = GatherOne(*engine, attacker, metrics);
+  ASSERT_EQ(prove_d1.leaves.size(), 1u);
+  ASSERT_EQ(prove_d1.leaves[0].path[0].move, attack_move);
+  ASSERT_EQ(prove_d1.leaves[0].path[1].move, def_1);
+  ASSERT_TRUE(engine->InsertNode(
+      mate_leaf_1.key, {.terminal = TerminalKind::kCheckmate,
+                        .leaf = TerminalValue(TerminalKind::kCheckmate),
+                        .moves = {},
+                        .priors = {}}));
+  BackupLeaf(*engine, prove_d1.leaves[0],
+             TerminalValue(TerminalKind::kCheckmate), metrics,
+             TerminalKind::kCheckmate);
+
+  const NodeSummary attacker_won = engine->GetNodeSummary(attacker.key);
+  EXPECT_TRUE(attacker_won.decided);
+  EXPECT_EQ(attacker_won.best_move, attack_move);
+  EXPECT_FLOAT_EQ(attacker_won.tried_edges[0].wl, 1.0f);
+  ThinkingInfo attacker_info;
+  engine->FillThinkingInfo(attacker, attacker_info);
+  EXPECT_EQ(attacker_info.mate, 2);
+  ThinkingInfo defender_info;
+  engine->FillThinkingInfo(defender, defender_info);
+  EXPECT_EQ(defender_info.mate, -1);
+}
+
+TEST(Lc5PuctTest, StickyLateNonProvenBackupCannotPoisonProvenDrawOrLossEdge) {
+  const VisitOrigin root = StartOrigin();
+  const auto legal = root.history.Last().GetBoard().GenerateLegalMoves();
+  const Move draw_move = legal[0];
+  const Move loss_move = legal[1];
+  const Move alt_move = legal[2];
+
+  VisitOrigin draw_child = root;
+  draw_child.history.Append(draw_move);
+  draw_child.key = MakeNodeKey(draw_child.history, 0);
+  const Move draw_reply =
+      draw_child.history.Last().GetBoard().GenerateLegalMoves()[0];
+
+  VisitOrigin loss_child = root;
+  loss_child.history.Append(loss_move);
+  loss_child.key = MakeNodeKey(loss_child.history, 0);
+  const Move loss_reply =
+      loss_child.history.Last().GetBoard().GenerateLegalMoves()[0];
+  VisitOrigin loss_mate = loss_child;
+  loss_mate.history.Append(loss_reply);
+  loss_mate.key = MakeNodeKey(loss_mate.history, 0);
+
+  for (const std::string_view policy_name : {"puct-dag", "puct"}) {
+    SCOPED_TRACE(policy_name);
+    OptionsParser parser = MakeOptionsParser({{"CPuct", "1"},
+                                              {"CPuctBase", "100"},
+                                              {"CPuctFactor", "0"},
+                                              {"FpuStrategy", "absolute"},
+                                              {"FpuValue", "-0.9"},
+                                              {"MovesLeft", "false"},
+                                              {"StickyEndgames", "true"},
+                                              {"HistoryKeyLength", "0"}});
+    auto engine = MakeSearchAlgorithm(policy_name);
+    engine->Configure(parser.GetOptionsDict(), kMlh);
+    Metrics metrics;
+    ASSERT_TRUE(engine->InsertNode(root.key,
+                                   {.leaf = {.q = 0.0f, .d = 0.5f, .m = 20.0f},
+                                    .moves = {draw_move, loss_move, alt_move},
+                                    .priors = {0.5f, 0.3f, 0.2f}}));
+    ASSERT_TRUE(engine->InsertNode(draw_child.key,
+                                   {.leaf = {.q = -0.6f, .d = 0.2f, .m = 19.0f},
+                                    .moves = {draw_reply},
+                                    .priors = {1.0f}}));
+    ASSERT_TRUE(engine->InsertNode(loss_child.key,
+                                   {.leaf = {.q = -0.8f, .d = 0.1f, .m = 19.0f},
+                                    .moves = {loss_reply},
+                                    .priors = {1.0f}}));
+    // Give draw_move and draw_reply 1 completed visit at strong positive Q for
+    // root (+0.6) so two concurrent visits both descend down draw_move ->
+    // draw_reply before proof.
+    for (int i = 0; i < (policy_name == "puct-dag" ? 2 : 1); ++i) {
+      const auto b = GatherOne(*engine, root, metrics);
+      if (!b.leaves.empty()) {
+        BackupLeaf(*engine, b.leaves[0], {.q = 0.6f, .d = 0.2f}, metrics);
+      }
+    }
+
+    // Gather two concurrent in-flight paths down draw_move before proof.
+    const auto draw_inflight_a = GatherOne(*engine, root, metrics);
+    ASSERT_EQ(draw_inflight_a.leaves.size(), 1u);
+    ASSERT_EQ(draw_inflight_a.leaves[0].path[0].move, draw_move);
+    const auto draw_inflight_b = GatherOne(*engine, root, metrics);
+    ASSERT_EQ(draw_inflight_b.leaves.size(), 1u);
+    ASSERT_EQ(draw_inflight_b.leaves[0].path[0].move, draw_move);
+
+    // Complete A as stalemate (proving draw_move = {0, 0, 2}), then complete B
+    // late as non-proven Q = +0.95 (must NOT poison draw_move!).
+    BackupLeaf(*engine, draw_inflight_a.leaves[0],
+               TerminalValue(TerminalKind::kStalemate), metrics,
+               TerminalKind::kStalemate);
+    BackupLeaf(*engine, draw_inflight_b.leaves[0],
+               {.q = 0.95f, .d = 0.0f, .m = 25.0f}, metrics,
+               TerminalKind::kNonTerminal);
+
+    const NodeSummary draw_summary = engine->GetNodeSummary(root.key);
+    ASSERT_GE(draw_summary.tried_edges.size(), 1u);
+    EXPECT_FLOAT_EQ(draw_summary.tried_edges[0].wl, 0.0f);
+    EXPECT_FLOAT_EQ(draw_summary.tried_edges[0].d, 1.0f);
+    EXPECT_FALSE(draw_summary.tried_edges[0].is_proven_loss);
+
+    // Now test proven loss edge on a fresh engine where loss_move has top prior
+    // so two concurrent paths descend down loss_move -> loss_reply, A proves
+    // checkmate loss, and B returns late with non-proven Q = +0.95 -> must stay
+    // -1.0 and is_proven_loss == true!
+    auto loss_engine = MakeSearchAlgorithm(policy_name);
+    loss_engine->Configure(parser.GetOptionsDict(), kMlh);
+    ASSERT_TRUE(
+        loss_engine->InsertNode(root.key,
+                                {.leaf = {.q = 0.0f, .d = 0.5f, .m = 20.0f},
+                                 .moves = {loss_move, draw_move, alt_move},
+                                 .priors = {0.5f, 0.3f, 0.2f}}));
+    ASSERT_TRUE(
+        loss_engine->InsertNode(loss_child.key,
+                                {.leaf = {.q = -0.8f, .d = 0.1f, .m = 19.0f},
+                                 .moves = {loss_reply},
+                                 .priors = {1.0f}}));
+    for (int i = 0; i < (policy_name == "puct-dag" ? 2 : 1); ++i) {
+      const auto b = GatherOne(*loss_engine, root, metrics);
+      if (!b.leaves.empty()) {
+        BackupLeaf(*loss_engine, b.leaves[0], {.q = 0.8f, .d = 0.1f}, metrics);
+      }
+    }
+    const auto loss_a = GatherOne(*loss_engine, root, metrics);
+    ASSERT_EQ(loss_a.leaves.size(), 1u);
+    ASSERT_EQ(loss_a.leaves[0].path[0].move, loss_move);
+    const auto loss_b = GatherOne(*loss_engine, root, metrics);
+    ASSERT_EQ(loss_b.leaves.size(), 1u);
+    ASSERT_EQ(loss_b.leaves[0].path[0].move, loss_move);
+
+    BackupLeaf(*loss_engine, loss_a.leaves[0],
+               TerminalValue(TerminalKind::kCheckmate), metrics,
+               TerminalKind::kCheckmate);
+    BackupLeaf(*loss_engine, loss_b.leaves[0],
+               {.q = 0.95f, .d = 0.0f, .m = 25.0f}, metrics,
+               TerminalKind::kNonTerminal);
+
+    const NodeSummary loss_summary = loss_engine->GetNodeSummary(root.key);
+    ASSERT_GE(loss_summary.tried_edges.size(), 1u);
+    EXPECT_FLOAT_EQ(loss_summary.tried_edges[0].wl, -1.0f);
+    EXPECT_FLOAT_EQ(loss_summary.tried_edges[0].d, 0.0f);
+    EXPECT_TRUE(loss_summary.tried_edges[0].is_proven_loss);
+  }
+}
+
+TEST(Lc5PuctTest, StickyPartialBoundsDoNotClampDagBackupOrFpu) {
+  // 1. Partial bound {0, 1} on `node` does NOT clamp node_q in reduction FPU.
+  auto params = TestParams();
+  params.cpuct = 1.0f;
+  params.fpu_strategy = FpuStrategy::kReduction;
+  params.fpu_value = 0.1f;
+  params.sticky_endgames = true;
+
+  // Node has raw q = -0.60 and partial bound {0, 1}. Edge 0 is visited with
+  // q = -0.30, prior = 0.04; Edge 1 is untried with prior = 0.20.
+  // If partial bound clamped node_q to 0.0, fpu = 0 - 0.1*0.2 = -0.02 and
+  // untried Edge 1 (-0.02 + 0.20 = +0.18) would beat Edge 0 (-0.30 + 0.02 =
+  // -0.28). Without clamping, fpu = -0.60 - 0.02 = -0.62, so Edge 1 (-0.42)
+  // loses to Edge 0 (-0.28).
+  Node fpu_node = MakeBoundedNode(2, {GameResultBounds{}}, {0.04f, 0.20f});
+  fpu_node.stats.q = -0.60f;
+  fpu_node.stats.bounds = {.lower = 0, .upper = 1};
+  fpu_node.tried()[0].stats.q = -0.30f;
+  EXPECT_EQ(PickOneEdge(fpu_node, params), 0u);
+
+  // 2. PuctDag backup through a partially-bounded {0, 1} child sends its raw
+  // mean (NOT clamped to 0.0) to the parent.
+  const VisitOrigin root = StartOrigin();
+  const auto legal = root.history.Last().GetBoard().GenerateLegalMoves();
+  const Move m0 = legal[0];
+  VisitOrigin child = root;
+  child.history.Append(m0);
+  child.key = MakeNodeKey(child.history, 0);
+  auto child_legal = child.history.Last().GetBoard().GenerateLegalMoves();
+  absl::c_sort(child_legal,
+               [](Move a, Move b) { return a.raw_data() < b.raw_data(); });
+  const Move c0 = child_legal[0];
+  const Move c1 = child_legal[1];
+
+  auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/true,
+                                     /*history_key_length=*/0);
+  Metrics metrics;
+  ASSERT_TRUE(engine->InsertNode(root.key,
+                                 {.leaf = {.q = 0.0f, .d = 0.2f, .m = 20.0f},
+                                  .moves = {m0},
+                                  .priors = {1.0f}}));
+  // Child starts with negative q = -0.60, two replies c0 and c1.
+  ASSERT_TRUE(engine->InsertNode(child.key,
+                                 {.leaf = {.q = -0.60f, .d = 0.2f, .m = 19.0f},
+                                  .moves = {c0, c1},
+                                  .priors = {0.6f, 0.4f}}));
+  // Sync root -> child, then prove c0 is stalemate (gives child partial bound
+  // {0, 1} since c1 is untried!). Child's mean is (-0.60 + 0.0) / 2 = -0.30,
+  // NOT clamped to 0.0, so root receives +0.30!
+  ASSERT_TRUE(GatherOne(*engine, root, metrics).leaves.empty());
+  const auto b = GatherOne(*engine, root, metrics);
+  ASSERT_EQ(b.leaves.size(), 1u);
+  BackupLeaf(*engine, b.leaves[0], TerminalValue(TerminalKind::kStalemate),
+             metrics, TerminalKind::kStalemate);
+  const NodeSummary root_summary = engine->GetNodeSummary(root.key);
+  ASSERT_EQ(root_summary.tried_edges.size(), 1u);
+  EXPECT_NEAR(root_summary.tried_edges[0].wl, 0.30f, 1e-4f);
+}
+
+TEST(Lc5PuctTest, StickySelectionExcludesProvenLossFromVisitedPolicy) {
+  auto params = TestParams();
+  params.cpuct = 0.2f;
+  params.fpu_strategy = FpuStrategy::kReduction;
+  params.fpu_value = 0.5f;
+
+  // Node Q = 0.0; priors in descending order (Node sorts edges by PreferOnTie):
+  // Edge 0 is a high-prior (0.81) proven loss with 10 visits;
+  // Edge 1 is a visited non-loss (prior 0.10, 1 visit, q = -0.20); Edge 2 is
+  // untried (prior 0.09).
+  // - If Edge 0's prior 0.81 were included in `visited_policy` (= 0.91):
+  //   fpu = -0.5 * sqrt(0.91) ~= -0.477 -> Edge 2 score ~= -0.477 + 0.060 =
+  //   -0.417 < Edge 1 score ~= -0.20 + 0.033 = -0.167 -> picks Edge 1.
+  // - Excluding proven loss from `visited_policy` (= 0.10):
+  //   fpu = -0.5 * sqrt(0.10) ~= -0.158 -> Edge 2 score ~= -0.158 + 0.060 =
+  //   -0.098 > Edge 1 score ~= -0.167 -> picks Edge 2!
+  Node node = MakeBoundedNode(3, {kLoss, GameResultBounds{}},
+                              {0.81f, 0.10f, 0.09f});
+  node.stats.visits = 12;
+  node.stats.q = 0.0f;
+  node.tried()[0].stats.visits = 10;
+  node.tried()[0].stats.q = -1.0f;
+  node.tried()[1].stats.visits = 1;
+  node.tried()[1].stats.q = -0.20f;
+
+  params.sticky_endgames = true;
+  EXPECT_EQ(PickOneEdge(node, params), 2u);
+
+  // When Edge 0 is NOT proven lost (same Q = -1.0, unproven bounds), its prior
+  // 0.81 stays in `visited_policy`, so Edge 1 beats untried Edge 2.
+  node.tried()[0].stats.bounds = {};
+  EXPECT_EQ(PickOneEdge(node, params), 1u);
+}
+
+TEST(Lc5PuctTest, StickyMakeNodeSummaryDecidedMatchesClassicRules) {
+  auto params = TestParams();
+  params.sticky_endgames = true;
+
+  // 1. Proven win -> decided = true.
+  {
+    Node win_node = MakeBoundedNode(3, {WithPlies(kWin, 3), GameResultBounds{}});
+    win_node.stats.bounds = WithPlies(kWin, 3);
+    EXPECT_TRUE(TestPolicy::MakeNodeSummary(win_node, params).decided);
+    EXPECT_FALSE(TestPolicy::MakeNodeSummary(win_node, TestParams()).decided);
+  }
+
+  // 2. All moves proven losses -> decided = true.
+  {
+    Node lost_node =
+        MakeBoundedNode(2, {WithPlies(kLoss, 2), WithPlies(kLoss, 4)});
+    lost_node.stats.bounds = WithPlies(kLoss, 4);
+    EXPECT_TRUE(TestPolicy::MakeNodeSummary(lost_node, params).decided);
+    EXPECT_FALSE(TestPolicy::MakeNodeSummary(lost_node, TestParams()).decided);
+  }
+
+  // 3. Proven draw {0, 0} with 2+ non-losing moves -> decided = false!
+  {
+    Node two_draws = MakeBoundedNode(2, {kDraw, kDraw});
+    two_draws.stats.bounds = kDraw;
+    EXPECT_FALSE(TestPolicy::MakeNodeSummary(two_draws, params).decided);
+
+    Node draw_and_nonwin =
+        MakeBoundedNode(2, {kDraw, GameResultBounds{.lower = -1, .upper = 0}});
+    draw_and_nonwin.stats.bounds = kDraw;
+    EXPECT_FALSE(TestPolicy::MakeNodeSummary(draw_and_nonwin, params).decided);
+  }
+
+  // 4. Single surviving non-losing move among 3 edges:
+  //    - untried survivor (visits == 0): decided = false
+  //    - visited resignable survivor (q <= -0.98f): decided = false
+  //    - visited viable survivor (q > -0.98f): decided = true
+  //    - visited proven draw survivor (q == 0 > -0.98f): decided = true
+  {
+    Node untried_survivor =
+        MakeBoundedNode(3, {WithPlies(kLoss, 2), WithPlies(kLoss, 2)});
+    EXPECT_FALSE(TestPolicy::MakeNodeSummary(untried_survivor, params).decided);
+
+    Node resignable_at_bound = MakeBoundedNode(
+        3, {WithPlies(kLoss, 2), WithPlies(kLoss, 2), GameResultBounds{}});
+    resignable_at_bound.tried()[2].stats.q = -0.98f;
+    EXPECT_FALSE(
+        TestPolicy::MakeNodeSummary(resignable_at_bound, params).decided);
+
+    Node resignable_below = MakeBoundedNode(
+        3, {WithPlies(kLoss, 2), WithPlies(kLoss, 2), GameResultBounds{}});
+    resignable_below.tried()[2].stats.q = -0.99f;
+    EXPECT_FALSE(TestPolicy::MakeNodeSummary(resignable_below, params).decided);
+
+    Node viable_survivor = MakeBoundedNode(
+        3, {WithPlies(kLoss, 2), WithPlies(kLoss, 2), GameResultBounds{}});
+    viable_survivor.tried()[2].stats.q = -0.97f;
+    EXPECT_TRUE(TestPolicy::MakeNodeSummary(viable_survivor, params).decided);
+    EXPECT_FALSE(
+        TestPolicy::MakeNodeSummary(viable_survivor, TestParams()).decided);
+
+    Node draw_survivor =
+        MakeBoundedNode(3, {WithPlies(kLoss, 2), WithPlies(kLoss, 2), kDraw});
+    draw_survivor.stats.bounds = kDraw;
+    EXPECT_TRUE(TestPolicy::MakeNodeSummary(draw_survivor, params).decided);
+    EXPECT_FALSE(
+        TestPolicy::MakeNodeSummary(draw_survivor, TestParams()).decided);
+  }
 }
 
 }  // namespace

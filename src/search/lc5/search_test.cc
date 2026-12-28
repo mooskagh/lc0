@@ -2242,6 +2242,114 @@ TEST(Lc5SearchTest, DeepPathLeavesUseFlatPathStorageCleanly) {
   ExpectNoLeakedReservations(*engine);
 }
 
+TEST(Lc5SearchTest, StickyEndgamesRootEarlyStopMatchesClassicRules) {
+  // 1. Proven draw root with 2+ legal moves (bare kings: every reply is
+  // insufficient material {0, 0}) must NOT stop early under StickyEndgames.
+  {
+    const auto bare_kings = Origin("4k3/8/8/8/8/8/8/4K3 w - - 0 1");
+    auto engine = MakeTestEngine("puct-dag", /*sticky_endgames=*/true);
+    ControlledBackend backend;
+    RecordingResponder responder;
+    constexpr int64_t kNodes = 64;
+    SearchSession session(
+        engine.get(), &backend, &responder, TestSettings(),
+        TimeManager::MoveBudget{}, bare_kings, GoParams{.nodes = kNodes},
+        std::chrono::steady_clock::now());
+    session.Start();
+    session.Wait();
+    ExpectIdleFinalOutput(responder, kNodes);
+    ExpectLegalBestmove(responder, bare_kings);
+    EXPECT_FALSE(engine->GetNodeSummary(bare_kings.key).decided);
+    ExpectNoLeakedReservations(*engine);
+  }
+
+  // 2. Only-safe-move root (`8/8/8/8/8/1rp2pk1/2P5/6K1 w - - 0 1`):
+  // White has exactly 3 legal moves: Kf1 (Rb1#), Kh1 (Rb1#), and cxb3 (safe).
+  const auto only_safe = Origin("8/8/8/8/8/1rp2pk1/2P5/6K1 w - - 0 1");
+  const Move safe_move =
+      Move::White(Square(kFileC, kRank2), Square(kFileB, kRank3));
+
+  // Normal search with StickyEndgames=true stops early once both losing moves
+  // are refuted and the safe move is visited with q > -0.98.
+  {
+    auto engine = MakeTestEngine("puct-dag", /*sticky_endgames=*/true);
+    ControlledBackend backend;
+    backend.q = 0.0f;
+    RecordingResponder responder;
+    constexpr int64_t kNodes = 1'000'000;
+    SearchSession session(
+        engine.get(), &backend, &responder, TestSettings(),
+        TimeManager::MoveBudget{}, only_safe, GoParams{.nodes = kNodes},
+        std::chrono::steady_clock::now());
+    session.Start();
+    session.Wait();
+    ExpectFinalOutput(responder, kNodes);
+    EXPECT_EQ(responder.bestmoves[0].bestmove, safe_move);
+    EXPECT_LT(responder.thinking.back().nodes, static_cast<uint64_t>(kNodes));
+    EXPECT_TRUE(engine->GetNodeSummary(only_safe.key).decided);
+    ExpectNoLeakedReservations(*engine);
+  }
+
+  // `go infinite` must NOT stop early on single-non-losing `decided`.
+  {
+    auto engine = MakeTestEngine("puct-dag", /*sticky_endgames=*/true);
+    ControlledBackend backend;
+    backend.q = 0.0f;
+    RecordingResponder responder;
+    constexpr int64_t kNodes = 120;
+    SearchSession session(engine.get(), &backend, &responder, TestSettings(),
+                          TimeManager::MoveBudget{}, only_safe,
+                          GoParams{.nodes = kNodes, .infinite = true},
+                          std::chrono::steady_clock::now());
+    session.Start();
+    session.Wait();
+    ExpectIdleFinalOutput(responder, kNodes);
+    EXPECT_EQ(responder.bestmoves[0].bestmove, safe_move);
+    EXPECT_TRUE(engine->GetNodeSummary(only_safe.key).decided);
+    ExpectNoLeakedReservations(*engine);
+  }
+
+  // `go ponder` must NOT stop early on `decided` (continues until Stop()).
+  {
+    auto engine = MakeTestEngine("puct-dag", /*sticky_endgames=*/true);
+    ControlledBackend backend;
+    backend.q = 0.0f;
+    RecordingResponder responder;
+    SearchSession session(engine.get(), &backend, &responder, TestSettings(),
+                          TimeManager::MoveBudget{}, only_safe,
+                          GoParams{.ponder = true},
+                          std::chrono::steady_clock::now());
+    session.Start();
+    ASSERT_TRUE(backend.WaitForInputs(80));
+    EXPECT_EQ(responder.bestmove_count.load(), 0u);
+    session.Stop();
+    session.Wait();
+    ExpectLegalBestmove(responder, only_safe);
+    EXPECT_EQ(responder.bestmoves[0].bestmove, safe_move);
+    EXPECT_GE(backend.inputs.load(), 80u);
+    EXPECT_TRUE(engine->GetNodeSummary(only_safe.key).decided);
+    ExpectNoLeakedReservations(*engine);
+  }
+
+  // StickyEndgames=false must NOT stop early.
+  {
+    auto engine = MakeTestEngine("puct-dag", /*sticky_endgames=*/false);
+    ControlledBackend backend;
+    backend.q = 0.0f;
+    RecordingResponder responder;
+    constexpr int64_t kNodes = 120;
+    SearchSession session(
+        engine.get(), &backend, &responder, TestSettings(),
+        TimeManager::MoveBudget{}, only_safe, GoParams{.nodes = kNodes},
+        std::chrono::steady_clock::now());
+    session.Start();
+    session.Wait();
+    ExpectIdleFinalOutput(responder, kNodes);
+    EXPECT_FALSE(engine->GetNodeSummary(only_safe.key).decided);
+    ExpectNoLeakedReservations(*engine);
+  }
+}
+
 }  // namespace
 }  // namespace lczero::lc5
 

@@ -54,16 +54,25 @@ namespace {
 struct PuctDag : PuctPolicy<PuctDag> {
   static constexpr std::string_view kName = "puct-dag";
 
-  // Sent to the parent during backprop: the node's current mean and bounds.
+  // Current node value: exact proven value when proven under StickyEndgames,
+  // otherwise the raw running mean (never clamping unproven partial bounds).
+  static VisitValue CurrentNodeValue(const ValueStats& stats,
+                                     const Params& params) {
+    if (params.sticky_endgames && stats.bounds.Proven()) {
+      return ProvenVisitValue(stats.bounds);
+    }
+    return {.q = stats.Q(), .d = stats.D(), .m = stats.M()};
+  }
+
+  // Sent to the parent during backprop: the node's current value and bounds.
   static BackupValue MakeCurrentBackup(const Node<PuctDag>& node,
+                                       const Params& params,
                                        bool is_repetition = false) {
     const ValueStats& stats = node.stats;
-    return {
-        .value =
-            VisitValue{.q = stats.Q(), .d = stats.D(), .m = stats.M()}.Parent(),
-        .bounds = stats.bounds.Parent(),
-        .child_visits = stats.visits,
-        .is_repetition = is_repetition};
+    return {.value = CurrentNodeValue(stats, params).Parent(),
+            .bounds = stats.bounds.Parent(),
+            .child_visits = stats.visits,
+            .is_repetition = is_repetition};
   }
 
   // Short-circuits descent at a transposed child whose stats or bounds have
@@ -72,23 +81,26 @@ struct PuctDag : PuctPolicy<PuctDag> {
   // descending to a leaf or paying an NN evaluation. Bounds divergence triggers
   // only when the child carries strictly tighter bounds than the edge (so an
   // evicted and re-materialized child with looser bounds never short-circuits
-  // or spins).
+  // or spins). Already-proven edges under StickyEndgames only refresh on
+  // strictly tighter bounds (e.g. shorter mate) and ignore looser Q/D/M drift.
   static std::optional<BackupValue> GetDivergentChildBackup(
       const Node<PuctDag>& node, const EdgeStats& incoming_edge_stats,
-      const Params& /*params*/) {
+      const Params& params) {
     constexpr float kQDiffLimit = 0.01f;
     constexpr float kDDiffLimit = 0.01f;
     constexpr float kMDiffLimit = 2.0f;
 
     if (node.stats.visits == 0) return std::nullopt;
-    const BackupValue current = MakeCurrentBackup(node);
+    const BackupValue current = MakeCurrentBackup(node, params);
     const bool more_visits = node.stats.visits > incoming_edge_stats.visits;
     const bool tighter_bounds =
         (node.stats.bounds.Proven() || more_visits) &&
         incoming_edge_stats.bounds.Tighten(current.bounds) !=
             incoming_edge_stats.bounds;
+    const bool is_edge_already_proven =
+        params.sticky_endgames && incoming_edge_stats.bounds.Proven();
     const bool diverged_value =
-        more_visits &&
+        !is_edge_already_proven && more_visits &&
         (std::abs(current.value.q - incoming_edge_stats.Q()) >= kQDiffLimit ||
          std::abs(current.value.d - incoming_edge_stats.D()) >= kDDiffLimit ||
          std::abs(current.value.m - incoming_edge_stats.M()) >= kMDiffLimit);
@@ -100,30 +112,42 @@ struct PuctDag : PuctPolicy<PuctDag> {
 
   static BackupValue MakeLeafParentBackup(const Node<PuctDag>& node,
                                           const VisitValue& /*value*/,
-                                          bool is_repetition) {
-    return MakeCurrentBackup(node, is_repetition);
+                                          bool is_repetition,
+                                          const Params& params) {
+    return MakeCurrentBackup(node, params, is_repetition);
   }
 
   // Folds `backup` into the node and the edge the visit took, and returns the
   // node's current value and bounds. The node's mean swaps the edge's old
   // contribution (n visits at its cached value) for the new one (n + 1 visits
-  // at the child's value). Repetition draws and freshly re-materialized evicted
+  // at the child's value). Under StickyEndgames, proven edges always swap to
+  // their exact proven value (matching classic/dag_classic AdjustForTerminal in
+  // O(1) and protecting already-proven edges from late non-proven in-flight
+  // backups), and newly proven nodes snap their stats to the exact proven
+  // value. Unproven repetition draws and freshly re-materialized evicted
   // children (child_visits <= max(1, edge visits / 2)) blend incrementally
-  // instead of overwriting prior edge visits, while still allowing DAG swaps to
-  // resume cleanly after repetition splits or once a re-materialized child is
-  // re-searched.
+  // instead of overwriting prior edge visits.
   static BackupValue BackupThroughEdge(Node<PuctDag>& node,
                                        TriedEdge<PuctDag>& edge,
-                                       const BackupValue& backup) {
-    if (backup.is_repetition ||
-        (edge.stats.visits > 0 &&
-         backup.child_visits <= std::max<uint32_t>(1, edge.stats.visits / 2))) {
-      node.stats.Add(backup.value);
-      edge.stats.Add(backup.value);
+                                       const BackupValue& backup,
+                                       const Params& params) {
+    const GameResultBounds new_edge_bounds =
+        edge.stats.bounds.Tighten(backup.bounds);
+    const bool is_proven_edge =
+        params.sticky_endgames && new_edge_bounds.Proven();
+    const VisitValue effective_value =
+        is_proven_edge ? ProvenVisitValue(new_edge_bounds) : backup.value;
+
+    if (!is_proven_edge &&
+        (backup.is_repetition ||
+         (edge.stats.visits > 0 &&
+          backup.child_visits <=
+              std::max<uint32_t>(1, edge.stats.visits / 2)))) {
+      node.stats.Add(effective_value);
+      edge.stats.Add(effective_value);
     } else {
       ValueStats& stats = node.stats;
       ValueStats& edge_stats = edge.stats;
-      const VisitValue& value = backup.value;
       const double n = static_cast<double>(edge_stats.visits++);
       const double total = static_cast<double>(++stats.visits);
       const auto update_mean = [n, total](float current, float old_edge,
@@ -134,17 +158,23 @@ struct PuctDag : PuctPolicy<PuctDag> {
         return static_cast<float>(static_cast<double>(current) + delta);
       };
       // Against float drift.
-      stats.q = std::clamp(update_mean(stats.q, edge_stats.q, value.q), -1.0f,
-                           1.0f);
-      stats.d = std::clamp(update_mean(stats.d, edge_stats.d, value.d), 0.0f,
-                           1.0f);
-      stats.m = std::max(0.0f, update_mean(stats.m, edge_stats.m, value.m));
-      edge_stats.q = value.q;
-      edge_stats.d = value.d;
-      edge_stats.m = value.m;
+      stats.q =
+          std::clamp(update_mean(stats.q, edge_stats.q, effective_value.q),
+                     -1.0f, 1.0f);
+      stats.d =
+          std::clamp(update_mean(stats.d, edge_stats.d, effective_value.d),
+                     0.0f, 1.0f);
+      stats.m = std::max(
+          0.0f, update_mean(stats.m, edge_stats.m, effective_value.m));
+      edge_stats.q = effective_value.q;
+      edge_stats.d = effective_value.d;
+      edge_stats.m = effective_value.m;
     }
     TightenEdgeBounds(node, edge, backup.bounds);
-    return MakeCurrentBackup(node);
+    if (params.sticky_endgames && node.stats.bounds.Proven()) {
+      SnapProvenStats(node.stats);
+    }
+    return MakeCurrentBackup(node, params);
   }
 };
 static_assert(sizeof(TriedEdge<PuctDag>) <= 24);

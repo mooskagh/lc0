@@ -121,7 +121,7 @@ concept GraphPolicy =
         const NodeEval& eval, int visits_to_distribute, int& max_limit_io,
         uint64_t remaining_playouts, std::vector<BatchEdgePick<P>>& picks_out) {
       { P::MakeNodeStats(eval) } -> std::same_as<typename P::NodeStats>;
-      { P::BackupTerminal(node) } -> std::same_as<typename P::BackupValue>;
+      { P::BackupTerminal(node, params) } -> std::same_as<typename P::BackupValue>;
       {
         P::TryBackupProven(node, params)
       } -> std::same_as<std::optional<typename P::BackupValue>>;
@@ -133,7 +133,7 @@ concept GraphPolicy =
                              max_limit_io, remaining_playouts, picks_out)
       } -> std::same_as<void>;
       {
-        P::BackupThroughEdge(node, edge, backup)
+        P::BackupThroughEdge(node, edge, backup, params)
       } -> std::same_as<typename P::BackupValue>;
     };
 
@@ -209,7 +209,8 @@ class GameGraph {
   void AddEdgeInFlight(NodeKey key, uint16_t edge_index, uint32_t delta);
   void ReleaseEdgeInFlight(NodeKey key, uint16_t edge_index, uint32_t delta);
   BackupValue BackupThroughEdgeByIndex(NodeKey key, uint16_t edge_index,
-                                       BackupValue backup);
+                                       BackupValue backup,
+                                       const typename P::Params& params);
 
   // Sweeps shards globally and erases unreserved non-`keep` nodes provably
   // unreachable from `root_fp`, shrinking sparse shards. Stops promptly if
@@ -309,7 +310,7 @@ BatchSelectResult<P> GameGraph<P>::SelectEdgesForBatch(
   if (!node) return {.status = BatchSelectResult<P>::kNodeMissing};
   if (node->terminal() != TerminalKind::kNonTerminal) {
     return {.status = BatchSelectResult<P>::kNodeTerminal,
-            .backup = P::BackupTerminal(*node)};
+            .backup = P::BackupTerminal(*node, params)};
   }
   if (is_stop_at_proven) {
     if (auto backup = P::TryBackupProven(*node, params)) {
@@ -350,12 +351,13 @@ void GameGraph<P>::ReleaseEdgeInFlight(NodeKey key, uint16_t edge_index,
 
 template <GraphPolicy P>
 typename P::BackupValue GameGraph<P>::BackupThroughEdgeByIndex(
-    NodeKey key, uint16_t edge_index, BackupValue backup) {
+    NodeKey key, uint16_t edge_index, BackupValue backup,
+    const typename P::Params& params) {
   auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
   Node& node = FindOrAssert(shard.nodes, key);
   node.ReleaseEdge(edge_index, /*delta=*/1);
-  return P::BackupThroughEdge(node, node.tried()[edge_index], backup);
+  return P::BackupThroughEdge(node, node.tried()[edge_index], backup, params);
 }
 
 template <GraphPolicy P>

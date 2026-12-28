@@ -942,6 +942,98 @@ TEST(Lc5TimeManagerTest, Survives200MoveStcAndLtcGamesWithoutFlagging) {
   }
 }
 
+TEST(Lc5TimeManagerTest, ProvenLostRootEdgesAreIgnoredInDifficultyAndOverturn) {
+  const GoParams params{.wtime = 60'200, .winc = 600};
+  const auto run_adaptive_update =
+      [&](std::span<const RootEdgeSummary> edges, uint64_t visits_completed) {
+        TimeManager manager;
+        CompleteFirstMove(manager, /*elapsed_ms=*/200,
+                          /*visits_completed_count=*/2000);
+        auto budget = manager.StartMove(kConfig, params, false, 30, kStart);
+        // Prime first_visit_time_ so smart pruning estimate is also populated.
+        budget.Update({.visits_completed_count = 100,
+                       .batches_completed_count = 1,
+                       .root_edges_count = 20,
+                       .tried_edges = edges},
+                      kStart + milliseconds(10));
+        return budget.Update({.visits_completed_count = visits_completed,
+                              .batches_completed_count = 4,
+                              .root_edges_count = 20,
+                              .tried_edges = edges},
+                             kStart + milliseconds(250));
+      };
+
+  // Case 1: Refuted former leader (500 visits, wl = -1.0, is_proven_loss =
+  // true) still has more visits than viable best move (100 visits, wl = +0.20)
+  // and weak rival (10 visits, wl = -0.05). Must match a clean root without the
+  // dead edge (NO false Q-overturn 3.20x panic and NO spf drop to 1.0!).
+  const std::array<RootEdgeSummary, 3> with_proven_loss_ex_leader = {{
+      {.visits = 500, .wl = -1.0f, .d = 0.0f, .is_proven_loss = true},
+      {.visits = 100, .wl = 0.20f, .d = 0.45f, .is_proven_loss = false},
+      {.visits = 10, .wl = -0.05f, .d = 0.45f, .is_proven_loss = false},
+  }};
+  const std::array<RootEdgeSummary, 2> clean_without_ex_leader = {{
+      {.visits = 100, .wl = 0.20f, .d = 0.45f, .is_proven_loss = false},
+      {.visits = 10, .wl = -0.05f, .d = 0.45f, .is_proven_loss = false},
+  }};
+  const std::array<RootEdgeSummary, 3> without_loss_flag_panic = {{
+      {.visits = 500, .wl = -1.0f, .d = 0.0f, .is_proven_loss = false},
+      {.visits = 100, .wl = 0.20f, .d = 0.45f, .is_proven_loss = false},
+      {.visits = 10, .wl = -0.05f, .d = 0.45f, .is_proven_loss = false},
+  }};
+  const auto u_filtered = run_adaptive_update(with_proven_loss_ex_leader, 610);
+  const auto u_clean = run_adaptive_update(clean_without_ex_leader, 610);
+  const auto u_panic = run_adaptive_update(without_loss_flag_panic, 610);
+
+  EXPECT_EQ(DeadlineMs(u_filtered.next_deadline),
+            DeadlineMs(u_clean.next_deadline));
+  EXPECT_EQ(u_filtered.remaining_visits_estimate,
+            u_clean.remaining_visits_estimate);
+  EXPECT_GT(DeadlineMs(u_panic.next_deadline),
+            DeadlineMs(u_filtered.next_deadline) * 2);
+
+  // Case 2: Refuted move is #2 in visits (500 vs 600). Excluding it drops
+  // visit_ratio from 0.83 to 0.0, matching an uncontested single-leader root.
+  const std::array<RootEdgeSummary, 2> proven_loss_second = {{
+      {.visits = 500, .wl = -1.0f, .d = 0.0f, .is_proven_loss = true},
+      {.visits = 600, .wl = 0.20f, .d = 0.45f, .is_proven_loss = false},
+  }};
+  const std::array<RootEdgeSummary, 1> uncontested_leader = {{
+      {.visits = 600, .wl = 0.20f, .d = 0.45f, .is_proven_loss = false},
+  }};
+  const std::array<RootEdgeSummary, 2> unflagged_second = {{
+      {.visits = 500, .wl = -1.0f, .d = 0.0f, .is_proven_loss = false},
+      {.visits = 600, .wl = 0.20f, .d = 0.45f, .is_proven_loss = false},
+  }};
+  const auto u_second_filtered = run_adaptive_update(proven_loss_second, 1100);
+  const auto u_uncontested = run_adaptive_update(uncontested_leader, 1100);
+  const auto u_second_unflagged = run_adaptive_update(unflagged_second, 1100);
+
+  EXPECT_EQ(DeadlineMs(u_second_filtered.next_deadline),
+            DeadlineMs(u_uncontested.next_deadline));
+  EXPECT_GT(DeadlineMs(u_second_unflagged.next_deadline),
+            DeadlineMs(u_second_filtered.next_deadline));
+
+  // Case 3: Edge cases — all tried edges proven lost, or only non-lost edge
+  // has 0 visits — both remain safe without panicking.
+  const std::array<RootEdgeSummary, 2> all_lost = {{
+      {.visits = 500, .wl = -1.0f, .d = 0.0f, .is_proven_loss = true},
+      {.visits = 100, .wl = -1.0f, .d = 0.0f, .is_proven_loss = true},
+  }};
+  const auto u_all_lost = run_adaptive_update(all_lost, 600);
+  EXPECT_FALSE(u_all_lost.is_time_up);
+  ASSERT_TRUE(u_all_lost.next_deadline.has_value());
+
+  const std::array<RootEdgeSummary, 2> zero_visit_survivor = {{
+      {.visits = 500, .wl = -1.0f, .d = 0.0f, .is_proven_loss = true},
+      {.visits = 0, .wl = 0.0f, .d = 0.0f, .is_proven_loss = false},
+  }};
+  const auto u_zero_survivor = run_adaptive_update(zero_visit_survivor, 500);
+  EXPECT_FALSE(u_zero_survivor.is_time_up);
+  EXPECT_LT(DeadlineMs(u_zero_survivor.next_deadline),
+            DeadlineMs(u_panic.next_deadline));
+}
+
 }  // namespace
 }  // namespace lczero::lc5
 
