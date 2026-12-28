@@ -83,14 +83,13 @@ constexpr float kOverturnEmaMargin = 0.012f;
 constexpr float kOverturnMinVisitRatio = 0.15f;
 constexpr float kStarvedOverturnMinVisitRatio = 0.02f;
 constexpr float kStarvedOverturnEmaMargin = 0.025f;
-constexpr float kStarvedPanicEmaMargin = 0.05f;
-constexpr float kStarvedPanicLcbZ = 1.5f;
-constexpr uint32_t kCollapsePeakMinVisits = 64;
+constexpr float kOverturnPanicEmaMargin = 0.05f;
+constexpr float kOverturnPanicLcbZ = 1.5f;
 constexpr uint32_t kCollapseMinLeaderVisits = 256;
-constexpr float kCollapseBaseDropMargin = 0.12f;
-constexpr float kCollapseUncertaintyScale = 0.06f;
+constexpr float kCollapseBaseDropMargin = 0.09f;
+constexpr float kCollapseUncertaintyScale = 0.04f;
 constexpr float kCollapseActiveMaxEma = 0.65f;
-constexpr float kCollapseActiveMinPeakEma = -0.65f;
+constexpr float kCollapseActiveMinWl = -0.65f;
 constexpr float kCollapsePanicWeight = 0.45f;
 constexpr float kLeaderFlipMinVisitRatio = 0.20f;
 
@@ -363,22 +362,9 @@ TimeManager::MoveBudget::ComputeDifficultyMultiplier(
     is_leader_flipped_ = true;
   }
 
-  // Track the current leader's peak EMA so a sharp late refutation/collapse is
-  // detected regardless of how starved rivals are; resets cleanly on lead swap.
-  if (!tracked_leader_index_ || *tracked_leader_index_ != best_index) {
-    tracked_leader_index_ = best_index;
-    has_leader_peak_ema_ = false;
-    leader_peak_ema_h3_ = 0.0f;
-  }
   const bool is_best_ema_ready = edge_states_[best_index].is_initialized;
   const float best_ema =
       is_best_ema_ready ? edge_states_[best_index].ema_h3 : 0.0f;
-  if (is_best_ema_ready && best_visits >= kCollapsePeakMinVisits) {
-    if (!has_leader_peak_ema_ || best_ema > leader_peak_ema_h3_) {
-      leader_peak_ema_h3_ = best_ema;
-      has_leader_peak_ema_ = true;
-    }
-  }
 
   const float best_wl = tried_edges[best_index].wl;
   const float best_d = tried_edges[best_index].d;
@@ -386,7 +372,7 @@ TimeManager::MoveBudget::ComputeDifficultyMultiplier(
 
   std::optional<float> best_other_wl;
   bool is_ema_overturn = false;
-  bool is_starved_rival_panic = false;
+  bool is_strong_rival_panic = false;
   for (size_t i = 0; i < tried_edges.size(); ++i) {
     if (i == best_index) continue;
     const uint32_t rival_visits = tried_edges[i].visits;
@@ -404,37 +390,39 @@ TimeManager::MoveBudget::ComputeDifficultyMultiplier(
       continue;
     }
     const float rival_ema = edge_states_[i].ema_h3;
-    const bool is_starved_rival = rival_visit_ratio <= kOverturnMinVisitRatio;
     const float required_ema_margin =
-        is_starved_rival ? kStarvedOverturnEmaMargin : kOverturnEmaMargin;
+        rival_visit_ratio > kOverturnMinVisitRatio
+            ? kOverturnEmaMargin
+            : kStarvedOverturnEmaMargin;
     if (rival_ema > best_ema + required_ema_margin) {
       is_ema_overturn = true;
     }
-    if (is_starved_rival) {
+    if (best_visits >= kCollapseMinLeaderVisits) {
       const float rival_wl = tried_edges[i].wl;
       const float rival_var =
           std::max(0.0f, 1.0f - tried_edges[i].d - rival_wl * rival_wl);
       const float rival_lcb =
           rival_wl -
-          kStarvedPanicLcbZ *
+          kOverturnPanicLcbZ *
               std::sqrt(rival_var / static_cast<float>(rival_visits));
-      if (rival_ema > best_ema + kStarvedPanicEmaMargin ||
+      if (rival_ema > best_ema + kOverturnPanicEmaMargin ||
           rival_lcb > best_wl) {
-        is_starved_rival_panic = true;
+        is_strong_rival_panic = true;
       }
     }
   }
 
+  // Active leader collapse: cumulative mean WL still lags a sharply plunging
+  // recent EMA. Naturally self-clears once the leader stabilizes or is
+  // overtaken, avoiding permanent panic from early batch-1 optimism.
   bool is_leader_collapse = false;
-  if (is_best_ema_ready && has_leader_peak_ema_ &&
-      best_visits >= kCollapseMinLeaderVisits &&
-      best_ema < kCollapseActiveMaxEma &&
-      leader_peak_ema_h3_ > kCollapseActiveMinPeakEma) {
+  if (is_best_ema_ready && best_visits >= kCollapseMinLeaderVisits &&
+      best_ema < kCollapseActiveMaxEma && best_wl > kCollapseActiveMinWl) {
     const float leader_sigma =
         std::sqrt(std::max(0.0f, 1.0f - best_d - best_wl * best_wl));
     const float collapse_margin =
         kCollapseBaseDropMargin + kCollapseUncertaintyScale * leader_sigma;
-    if (leader_peak_ema_h3_ - best_ema >= collapse_margin) {
+    if (best_wl - best_ema >= collapse_margin) {
       is_leader_collapse = true;
     }
   }
@@ -443,7 +431,7 @@ TimeManager::MoveBudget::ComputeDifficultyMultiplier(
   const bool is_q_gap_overturn =
       best_other_wl && (best_wl - *best_other_wl) < kOverturnQGap;
   const bool is_q_overturn = is_q_gap_overturn || is_ema_overturn;
-  const bool is_collapse_panic = is_leader_collapse || is_starved_rival_panic;
+  const bool is_collapse_panic = is_leader_collapse || is_strong_rival_panic;
 
   float log_m = 0.0f;
   // 1. Root visit competition, WL gap, leader flip, and overturn/panic signal.
