@@ -27,10 +27,12 @@
 
 #include "search/lc5/policies/puct.h"
 
+#include <absl/algorithm/container.h>
 #include <absl/container/flat_hash_set.h>
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -363,7 +365,9 @@ TEST(Lc5PuctTest, MovesLeftPrefersShorterWinsAndLongerLosses) {
 }
 
 // A node with `edges` edges, of which the first ones are tried with one visit
-// each and `bounds`, in the node's frame.
+// each and `bounds`, in the node's frame. `priors`, if given, must be in
+// non-increasing order so `Node(eval)` does not reorder edges relative to
+// `bounds`.
 Node MakeBoundedNode(size_t edges, std::vector<GameResultBounds> bounds,
                      std::initializer_list<float> priors = {}) {
   NodeEval eval;
@@ -373,6 +377,7 @@ Node MakeBoundedNode(size_t edges, std::vector<GameResultBounds> bounds,
     eval.moves.push_back(M(File::FromIdx(i), File::FromIdx(i)));
     eval.priors.push_back(priors.size() > i ? priors.begin()[i] : 1.0f / edges);
   }
+  EXPECT_TRUE(absl::c_is_sorted(eval.priors, std::greater<>{}));
   Node node(eval);
   node.stats.visits = 1 + static_cast<uint32_t>(bounds.size());
   node.GrowTried(bounds.size());
@@ -626,6 +631,9 @@ TEST(Lc5PuctTest, StickySelectionSkipsProvenLostEdgesWhileNonLostExists) {
   params.cpuct = 2.0f;
   params.sticky_endgames = true;
 
+  auto no_sticky = params;
+  no_sticky.sticky_endgames = false;
+
   // High-prior proven-lost edge A would outscore unproven edge B under raw
   // PUCT (-1.0 + U_A > -0.95 + U_B), yet must be skipped when a non-lost edge
   // exists (both for unlimited playouts and under root smart pruning).
@@ -636,25 +644,22 @@ TEST(Lc5PuctTest, StickySelectionSkipsProvenLostEdgesWhileNonLostExists) {
   node.tried_stats(1).visits = 5;
   node.tried_stats(1).q = -0.95f;
   EXPECT_EQ(PickOneEdge(node, params), 1u);
-  {
-    auto no_sticky = params;
-    no_sticky.sticky_endgames = false;
-    EXPECT_EQ(PickOneEdge(node, no_sticky), 0u);
-  }
+  EXPECT_EQ(PickOneEdge(node, no_sticky), 0u);
 
-  // Root smart pruning: heavily visited proven-lost edge B meets
-  // min_visits_required (15) and has higher prior, yet is skipped in favor of
-  // non-lost best edge A.
+  // Root smart pruning: heavily visited proven-lost edge 0 meets
+  // min_visits_required (15) and has higher prior (0.8 vs 0.1), yet is skipped
+  // in favor of non-lost best edge 1 while edge 2 (visits 2 < 15) is pruned.
   Node root = MakeBoundedNode(
-      3, {GameResultBounds{}, kLoss, GameResultBounds{}}, {0.1f, 0.8f, 0.1f});
+      3, {kLoss, GameResultBounds{}, GameResultBounds{}}, {0.8f, 0.1f, 0.1f});
   root.stats.visits = 41;
-  root.tried_stats(0).visits = 20;
-  root.tried_stats(0).q = -0.95f;
-  root.tried_stats(1).visits = 18;
-  root.tried_stats(1).q = -1.0f;
+  root.tried_stats(0).visits = 18;
+  root.tried_stats(0).q = -1.0f;
+  root.tried_stats(1).visits = 20;
+  root.tried_stats(1).q = -0.95f;
   root.tried_stats(2).visits = 2;
   root.tried_stats(2).q = -0.95f;
-  EXPECT_EQ(PickOneEdge(root, params, /*remaining_playouts=*/5), 0u);
+  EXPECT_EQ(PickOneEdge(root, params, /*remaining_playouts=*/5), 1u);
+  EXPECT_EQ(PickOneEdge(root, no_sticky, /*remaining_playouts=*/5), 0u);
 
   // Fallback when all edges are proven lost: still selects an edge.
   Node all_lost = MakeBoundedNode(2, {kLoss, kLoss}, {0.7f, 0.3f});
