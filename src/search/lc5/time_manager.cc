@@ -27,6 +27,8 @@
 
 #include "search/lc5/time_manager.h"
 
+#include <absl/algorithm/container.h>
+
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -326,18 +328,32 @@ double TimeManager::MoveBudget::ComputeDifficultyMultiplier(
 
   UpdateBatchEma(tried_edges);
 
-  // Find top-2 root edges by visit count (earlier index wins ties).
-  size_t best_index = 0;
+  // Exclude proven-lost root edges from leader/rival competition whenever at
+  // least one non-lost tried edge exists, preventing false Q-overturn panic
+  // and visit-ratio inflation from refuted former leaders.
+  const bool exclude_proven_losses = absl::c_any_of(
+      tried_edges,
+      [](const RootEdgeSummary& edge) { return !edge.is_proven_loss; });
+  const auto is_eligible = [&](size_t index) {
+    return !exclude_proven_losses || !tried_edges[index].is_proven_loss;
+  };
+
+  // Find top-2 eligible root edges by visit count (earlier index wins ties).
+  std::optional<size_t> best_index_opt;
   std::optional<size_t> second_index;
-  for (size_t i = 1; i < tried_edges.size(); ++i) {
-    if (tried_edges[i].visits > tried_edges[best_index].visits) {
-      second_index = best_index;
-      best_index = i;
+  for (size_t i = 0; i < tried_edges.size(); ++i) {
+    if (!is_eligible(i)) continue;
+    if (!best_index_opt ||
+        tried_edges[i].visits > tried_edges[*best_index_opt].visits) {
+      second_index = best_index_opt;
+      best_index_opt = i;
     } else if (!second_index ||
                tried_edges[i].visits > tried_edges[*second_index].visits) {
       second_index = i;
     }
   }
+  if (!best_index_opt) return 1.0;
+  const size_t best_index = *best_index_opt;
   const uint32_t best_visits = tried_edges[best_index].visits;
   const uint32_t second_visits =
       second_index ? tried_edges[*second_index].visits : 0;
@@ -355,7 +371,8 @@ double TimeManager::MoveBudget::ComputeDifficultyMultiplier(
   const float best_d = tried_edges[best_index].d;
   std::optional<float> best_other_wl;
   for (size_t i = 0; i < tried_edges.size(); ++i) {
-    if (i != best_index && tried_edges[i].visits >= kRivalMinVisits &&
+    if (i != best_index && is_eligible(i) &&
+        tried_edges[i].visits >= kRivalMinVisits &&
         (!best_other_wl || tried_edges[i].wl > *best_other_wl)) {
       best_other_wl = tried_edges[i].wl;
     }

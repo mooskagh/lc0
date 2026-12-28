@@ -84,7 +84,7 @@ struct PuctParams {
   MovesLeft moves_left = {};
   // Use proven bounds in selection, the move choice, early stopping and
   // mate scores. Bounds are tracked either way.
-  bool sticky_endgames = false;
+  bool sticky_endgames = true;
 
   static void Populate(OptionsParser* options);
   // Moves-left stays off if the backend has no moves-left head.
@@ -143,12 +143,13 @@ struct PuctPolicy {
   }
   // Updates a materialized terminal node with one visit and returns the
   // parent-frame backup.
-  static BackupValue BackupTerminal(Node<Self>& node) {
+  static BackupValue BackupTerminal(Node<Self>& node, const Params& params) {
     const TerminalKind terminal = node.terminal();
     const VisitValue value = TerminalValue(terminal);
     assert(!IsExact(terminal) ||
            node.stats.bounds == GameResultBounds::Exact(value.q, value.m));
-    return BackupLeaf(node, value, terminal == TerminalKind::kRepetition);
+    return BackupLeaf(node, value, terminal == TerminalKind::kRepetition,
+                      params);
   }
   // If `node` is proven under StickyEndgames, updates it with one visit of its
   // proven value and returns the parent-frame backup.
@@ -156,7 +157,7 @@ struct PuctPolicy {
                                                     const Params& params) {
     const auto value = GetProvenNodeValue(node, params);
     if (!value) return std::nullopt;
-    return BackupLeaf(node, *value, /*is_repetition=*/false);
+    return BackupLeaf(node, *value, /*is_repetition=*/false, params);
   }
   // Substitutes a parent-frame repetition draw when stepping past an in-search
   // two-fold repetition, unless `backup` is already proven under
@@ -224,6 +225,18 @@ struct PuctPolicy {
                                      const Params& params);
 
  protected:
+  static VisitValue ProvenVisitValue(const GameResultBounds& bounds) {
+    assert(bounds.Proven());
+    return {.q = static_cast<float>(bounds.lower),
+            .d = bounds.lower == 0 ? 1.0f : 0.0f,
+            .m = static_cast<float>(bounds.plies)};
+  }
+  static void SnapProvenStats(ValueStats& stats) {
+    const VisitValue proven = ProvenVisitValue(stats.bounds);
+    stats.q = proven.q;
+    stats.d = proven.d;
+    stats.m = proven.m;
+  }
   // Tightens `edge`'s bounds with `bounds` and, if they changed, recomputes
   // `node`'s bounds from its edges.
   static void TightenEdgeBounds(Node<Self>& node, TriedEdge<Self>& edge,
@@ -242,17 +255,22 @@ struct PuctPolicy {
   // MakeNodeStats at insertion, and non-terminal nodes keep the bounds from
   // their edges.
   static BackupValue BackupLeaf(Node<Self>& node, const VisitValue& value,
-                                bool is_repetition) {
-    node.stats.Add(value);
+                                bool is_repetition, const Params& params) {
+    if (params.sticky_endgames && node.stats.bounds.Proven()) {
+      ++node.stats.visits;
+      SnapProvenStats(node.stats);
+    } else {
+      node.stats.Add(value);
+    }
     return Self::MakeLeafParentBackup(std::as_const(node), value,
-                                      is_repetition);
+                                      is_repetition, params);
   }
-  // Clamps `stats.Q()` to `[bounds.lower, bounds.upper]` when StickyEndgames is
-  // enabled (for proven nodes `lower == upper`, returning the exact outcome).
+  // Returns the exact proven outcome when `stats` is proven and StickyEndgames
+  // is enabled; never clamps unproven partial bounds (matching classic and
+  // dag_classic).
   static float StickyQ(const ValueStats& stats, const Params& params) {
-    return params.sticky_endgames
-               ? std::clamp<float>(stats.Q(), stats.bounds.lower,
-                                   stats.bounds.upper)
+    return params.sticky_endgames && stats.bounds.Proven()
+               ? static_cast<float>(stats.bounds.lower)
                : stats.Q();
   }
   static bool IsProvenLoss(const ValueStats& stats, const Params& params) {
@@ -284,14 +302,17 @@ void PuctPolicy<Self>::PickEdgesForBatch(
   const size_t tried_count = tried.size();
 
   // Match dag_classic: use completed visits only for `puct_mult` and
-  // `visited_policy`. Safe because unvisited edges cap `in_flight` at 1.
+  // `visited_policy`, and exclude proven-lost edges from `visited_policy`
+  // (equivalent to classic/dag_classic's SetP(0.0f) on terminal losses).
   uint64_t completed_children_visits = 0;
   float visited_policy = 0.0f;
   for (size_t i = 0; i < tried_count; ++i) {
     const uint32_t visits = tried[i].stats.visits;
     if (visits > 0) {
       completed_children_visits += visits;
-      visited_policy += static_cast<float>(edges[i].prior);
+      if (!IsProvenLoss(tried[i].stats, params)) {
+        visited_policy += static_cast<float>(edges[i].prior);
+      }
     }
   }
 
@@ -302,11 +323,12 @@ void PuctPolicy<Self>::PickEdgesForBatch(
   const float puct_mult =
       cpuct * std::sqrt(static_cast<float>(
                   std::max<uint64_t>(1, completed_children_visits)));
+  const float node_q = StickyQ(stats, params);
   const float fpu =
       params.fpu_strategy == FpuStrategy::kAbsolute
           ? params.fpu_value
-          : stats.Q() - params.fpu_value * std::sqrt(visited_policy);
-  const bool is_moves_left_active = params.moves_left.ActiveAt(stats.Q());
+          : node_q - params.fpu_value * std::sqrt(visited_policy);
+  const bool is_moves_left_active = params.moves_left.ActiveAt(node_q);
 
   const auto edge_utility = [&](const TriedEdge<Self>& edge) -> float {
     if (edge.stats.visits == 0) return fpu;
@@ -497,9 +519,7 @@ std::optional<VisitValue> PuctPolicy<Self>::GetProvenNodeValue(
     const Node<Self>& node, const Params& params) {
   const GameResultBounds& bounds = node.stats.bounds;
   if (!params.sticky_endgames || !bounds.Proven()) return std::nullopt;
-  return VisitValue{.q = static_cast<float>(bounds.lower),
-                    .d = bounds.lower == 0 ? 1.0f : 0.0f,
-                    .m = static_cast<float>(bounds.plies)};
+  return ProvenVisitValue(bounds);
 }
 
 template <typename Self>
@@ -577,21 +597,47 @@ NodeSummary PuctPolicy<Self>::MakeNodeSummary(const Node<Self>& node,
     return index < tried.size() && IsProvenLoss(tried[index].stats, params);
   };
   const bool exclude_proven_losses = !is_proven_loss(best_index);
+  constexpr float kResignThresholdQ = -0.98f;
+  size_t proven_losses_count = 0;
+  bool has_non_resignable_move = false;
   for (size_t i = 0; i < tried.size(); ++i) {
-    if (i == best_index || (exclude_proven_losses && is_proven_loss(i))) {
+    const bool is_loss = is_proven_loss(i);
+    if (is_loss) {
+      ++proven_losses_count;
+    } else if (tried[i].stats.visits > 0 &&
+               StickyQ(tried[i].stats, params) > kResignThresholdQ) {
+      has_non_resignable_move = true;
+    }
+    if (i == best_index || (exclude_proven_losses && is_loss)) {
       continue;
     }
     summary.second_edge_visits =
         std::max<uint64_t>(summary.second_edge_visits, tried[i].stats.visits);
   }
+  // Match classic/dag_classic (stoppers.cc): stop immediately on a proven win,
+  // all moves proven losses, or a single surviving non-losing move that has
+  // been visited and is above the resign threshold. Do not stop early on a
+  // proven draw when 2+ non-losing moves remain.
+  const bool is_win_found = node.stats.bounds.lower == 1;
+  const bool is_all_lost =
+      node.stats.bounds.upper == -1 || proven_losses_count == edges.size();
+  const bool is_single_viable_non_loss =
+      edges.size() == proven_losses_count + 1 && has_non_resignable_move;
+  summary.decided = params.sticky_endgames &&
+                    (is_win_found || is_all_lost || is_single_viable_non_loss);
+
   summary.tried_edges.reserve(tried.size());
   for (const auto& edge : tried) {
-    const float wl = StickyQ(edge.stats, params);
-    const float d = params.sticky_endgames && edge.stats.bounds.Proven()
-                        ? (edge.stats.bounds.lower == 0 ? 1.0f : 0.0f)
-                        : edge.stats.D();
+    const bool is_proven = params.sticky_endgames && edge.stats.bounds.Proven();
+    const float wl = is_proven ? static_cast<float>(edge.stats.bounds.lower)
+                               : edge.stats.Q();
+    const float d = is_proven ? (edge.stats.bounds.lower == 0 ? 1.0f : 0.0f)
+                              : edge.stats.D();
     summary.tried_edges.push_back(
-        {.visits = edge.stats.visits, .wl = wl, .d = d});
+        {.visits = edge.stats.visits,
+         .wl = wl,
+         .d = d,
+         .is_proven_loss = IsProvenLoss(edge.stats, params)});
   }
   return summary;
 }

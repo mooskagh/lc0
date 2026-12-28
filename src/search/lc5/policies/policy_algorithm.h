@@ -209,8 +209,8 @@ class PolicyAlgorithm final : public SearchAlgorithm {
               params_)) {
         ++metrics.two_fold_visits_count;
       }
-      backup =
-          graph_.BackupThroughEdgeByIndex(step.key, step.edge_index, backup);
+      backup = graph_.BackupThroughEdgeByIndex(step.key, step.edge_index,
+                                               backup, params_);
     }
   }
 
