@@ -942,6 +942,369 @@ TEST(Lc5TimeManagerTest, Survives200MoveStcAndLtcGamesWithoutFlagging) {
   }
 }
 
+TEST(Lc5TimeManagerTest, StarvedRivalAndThirdMoveOverturnExtendAndSuspendSp) {
+  const GoParams params{.wtime = 120'200, .winc = 1000};
+
+  // 1. Starved #2 rival (visit_ratio = 0.06 <= 0.15) surging in EMA while
+  //    leader's raw mean WL is still ahead (old is_ema_overturn blindspot).
+  {
+    TimeManager starved_mgr;
+    TimeManager steady_mgr;
+    CompleteFirstMove(starved_mgr, 200, 2000);
+    CompleteFirstMove(steady_mgr, 200, 2000);
+    auto starved = starved_mgr.StartMove(kConfig, params, false, 30, kStart);
+    auto steady = steady_mgr.StartMove(kConfig, params, false, 30, kStart);
+
+    // Leader starts at 4,000v (+0.24), rival at 150v (+0.05).
+    const std::array<RootEdgeSummary, 2> step1 = {{
+        {.visits = 4000, .wl = 0.24f, .d = 0.45f},
+        {.visits = 150, .wl = 0.05f, .d = 0.45f},
+    }};
+    // Step 2: leader gains 1,000v averaging +0.08 (mean +0.208, ema ~ +0.163),
+    // rival gains 150v averaging +0.35 (mean +0.200 < +0.208, ema ~ +0.350).
+    // visit_ratio = 300 / 5000 = 0.06.
+    const std::array<RootEdgeSummary, 2> step2 = {{
+        {.visits = 5000, .wl = 0.208f, .d = 0.45f},
+        {.visits = 300, .wl = 0.200f, .d = 0.45f},
+    }};
+    starved.Update({.visits_completed_count = 200,
+                    .batches_completed_count = 2,
+                    .root_edges_count = 20,
+                    .tried_edges = step1},
+                   kStart + milliseconds(10));
+    steady.Update({.visits_completed_count = 200,
+                   .batches_completed_count = 2,
+                   .root_edges_count = 20,
+                   .tried_edges = step2},
+                  kStart + milliseconds(10));
+
+    const TimeManager::SearchProgress final_progress{
+        .visits_completed_count = 1350,
+        .batches_completed_count = 10,
+        .root_edges_count = 20,
+        .tried_edges = step2,
+    };
+    const auto u_starved =
+        starved.Update(final_progress, kStart + milliseconds(300));
+    const auto u_steady =
+        steady.Update(final_progress, kStart + milliseconds(300));
+
+    EXPECT_FALSE(u_starved.is_time_up);
+    EXPECT_GT(DeadlineMs(u_starved.next_deadline),
+              DeadlineMs(u_steady.next_deadline) * 2);
+    // Starved-rival surge suspends smart pruning so the 4,700 visit gap cannot
+    // abort the search or prune the rival; steady control keeps SP active.
+    EXPECT_EQ(u_starved.remaining_visits_estimate, std::nullopt);
+    EXPECT_TRUE(u_steady.remaining_visits_estimate.has_value());
+  }
+
+  // 2. Starved #3 move (not second_index!) surging by LCB > leader WL triggers
+  //    overturn extension and suspends smart pruning.
+  {
+    TimeManager third_mgr;
+    TimeManager control_mgr;
+    CompleteFirstMove(third_mgr, 200, 2000);
+    CompleteFirstMove(control_mgr, 200, 2000);
+    auto third_budget = third_mgr.StartMove(kConfig, params, false, 30, kStart);
+    auto control_budget =
+        control_mgr.StartMove(kConfig, params, false, 30, kStart);
+
+    // Edge 0 leads (5,000v, +0.10), edge 1 is #2 by visits (1,200v, +0.02),
+    // edge 2 is #3 starved rival (300v, visit_ratio = 0.06, wl = +0.32 -> LCB
+    // ~= 0.32 - 1.5 * sqrt(0.45/300) ~= +0.26 > +0.10).
+    const std::array<RootEdgeSummary, 3> surging_third = {{
+        {.visits = 5000, .wl = 0.10f, .d = 0.45f},
+        {.visits = 1200, .wl = 0.02f, .d = 0.45f},
+        {.visits = 300, .wl = 0.32f, .d = 0.45f},
+    }};
+    const std::array<RootEdgeSummary, 3> quiet_third = {{
+        {.visits = 5000, .wl = 0.10f, .d = 0.45f},
+        {.visits = 1200, .wl = 0.02f, .d = 0.45f},
+        {.visits = 300, .wl = 0.01f, .d = 0.45f},
+    }};
+    third_budget.Update({.visits_completed_count = 300,
+                         .batches_completed_count = 2,
+                         .root_edges_count = 20,
+                         .tried_edges = surging_third},
+                        kStart + milliseconds(10));
+    control_budget.Update({.visits_completed_count = 300,
+                           .batches_completed_count = 2,
+                           .root_edges_count = 20,
+                           .tried_edges = quiet_third},
+                          kStart + milliseconds(10));
+
+    const auto u_third = third_budget.Update({.visits_completed_count = 6500,
+                                              .batches_completed_count = 20,
+                                              .root_edges_count = 20,
+                                              .tried_edges = surging_third},
+                                             kStart + milliseconds(300));
+    const auto u_ctrl = control_budget.Update({.visits_completed_count = 6500,
+                                               .batches_completed_count = 20,
+                                               .root_edges_count = 20,
+                                               .tried_edges = quiet_third},
+                                              kStart + milliseconds(300));
+
+    EXPECT_GT(DeadlineMs(u_third.next_deadline),
+              DeadlineMs(u_ctrl.next_deadline) * 2);
+    EXPECT_EQ(u_third.remaining_visits_estimate, std::nullopt);
+    EXPECT_TRUE(u_ctrl.remaining_visits_estimate.has_value());
+  }
+}
+
+TEST(Lc5TimeManagerTest, NoiseFloorPreventsFalseStarvedOverturnPanic) {
+  const GoParams params{.wtime = 120'200, .winc = 1000};
+
+  // 1. A 1-5 visit noisy move with high WL or EMA surge must NOT trigger
+  //    overturn panic or suspend smart pruning.
+  for (uint32_t noisy_visits : {1u, 3u, 5u}) {
+    SCOPED_TRACE(noisy_visits);
+    TimeManager manager;
+    CompleteFirstMove(manager, 200, 2000);
+    auto budget = manager.StartMove(kConfig, params, false, 30, kStart);
+    const std::array<RootEdgeSummary, 2> edges = {{
+        {.visits = 500, .wl = 0.20f, .d = 0.45f},
+        {.visits = noisy_visits, .wl = 0.90f, .d = 0.10f},
+    }};
+    budget.Update({.visits_completed_count = 200,
+                   .batches_completed_count = 2,
+                   .root_edges_count = 20,
+                   .tried_edges = edges},
+                  kStart + milliseconds(10));
+    const auto update = budget.Update({.visits_completed_count = 505,
+                                       .batches_completed_count = 6,
+                                       .root_edges_count = 20,
+                                       .tried_edges = edges},
+                                      kStart + milliseconds(300));
+    EXPECT_FALSE(update.is_time_up);
+    EXPECT_TRUE(update.remaining_visits_estimate.has_value());
+  }
+
+  // 2. A sub-2% dust rival on a large tree (50 / 5000 = 1%) must NOT falsely
+  //    trigger starved-rival panic.
+  {
+    TimeManager manager;
+    CompleteFirstMove(manager, 200, 2000);
+    auto budget = manager.StartMove(kConfig, params, false, 30, kStart);
+    const std::array<RootEdgeSummary, 2> edges = {{
+        {.visits = 5000, .wl = 0.20f, .d = 0.45f},
+        {.visits = 50, .wl = 0.50f, .d = 0.45f},
+    }};
+    budget.Update({.visits_completed_count = 200,
+                   .batches_completed_count = 2,
+                   .root_edges_count = 20,
+                   .tried_edges = edges},
+                  kStart + milliseconds(10));
+    const auto update = budget.Update({.visits_completed_count = 5050,
+                                       .batches_completed_count = 20,
+                                       .root_edges_count = 20,
+                                       .tried_edges = edges},
+                                      kStart + milliseconds(300));
+    EXPECT_FALSE(update.is_time_up);
+    EXPECT_TRUE(update.remaining_visits_estimate.has_value());
+  }
+
+  // 3. Equal-move micro-difference (+0.080 vs +0.085 at visit_ratio = 0.05)
+  //    whose LCB is below best_wl must NOT suspend smart pruning.
+  {
+    TimeManager manager;
+    CompleteFirstMove(manager, 200, 2000);
+    auto budget = manager.StartMove(kConfig, params, false, 30, kStart);
+    const std::array<RootEdgeSummary, 2> equal_edges = {{
+        {.visits = 4000, .wl = 0.080f, .d = 0.70f},
+        {.visits = 200, .wl = 0.085f, .d = 0.70f},
+    }};
+    budget.Update({.visits_completed_count = 200,
+                   .batches_completed_count = 2,
+                   .root_edges_count = 20,
+                   .tried_edges = equal_edges},
+                  kStart + milliseconds(10));
+    const auto update = budget.Update({.visits_completed_count = 4200,
+                                       .batches_completed_count = 20,
+                                       .root_edges_count = 20,
+                                       .tried_edges = equal_edges},
+                                      kStart + milliseconds(300));
+    EXPECT_FALSE(update.is_time_up);
+    EXPECT_TRUE(update.remaining_visits_estimate.has_value());
+  }
+}
+
+TEST(Lc5TimeManagerTest, LeaderCollapseTriggersPanicAndSelfClearsOnRecoveryOrSwap) {
+  const GoParams params{.wtime = 120'200, .winc = 1000};
+
+  // 1. High-visit leader collapses sharply while rival is starved: extends
+  //    target time, suspends smart pruning, and clears cleanly once the rival
+  //    takes over as the new leader.
+  {
+    TimeManager collapse_mgr;
+    TimeManager steady_mgr;
+    CompleteFirstMove(collapse_mgr, 200, 2000);
+    CompleteFirstMove(steady_mgr, 200, 2000);
+    auto collapse = collapse_mgr.StartMove(kConfig, params, false, 30, kStart);
+    auto steady = steady_mgr.StartMove(kConfig, params, false, 30, kStart);
+
+    // Establish peak EMA at +0.25 with 50,000 visits (reused tree).
+    const std::array<RootEdgeSummary, 2> initial = {{
+        {.visits = 50'000, .wl = 0.25f, .d = 0.45f},
+        {.visits = 1'500, .wl = 0.05f, .d = 0.45f},
+    }};
+    collapse.Update({.reused_root_visits_count = 51'500,
+                     .visits_completed_count = 100,
+                     .batches_completed_count = 1,
+                     .root_edges_count = 20,
+                     .tried_edges = initial},
+                    kStart + milliseconds(10));
+    steady.Update({.reused_root_visits_count = 51'500,
+                   .visits_completed_count = 100,
+                   .batches_completed_count = 1,
+                   .root_edges_count = 20,
+                   .tried_edges = initial},
+                  kStart + milliseconds(10));
+
+    // Leader suffers deep refutation across 5,000 new visits averaging -0.80:
+    // new mean = (50000*0.25 + 5000*(-0.80)) / 55000 = +0.1545 (still above
+    // rival's +0.05!), yet ema_h3 drops sharply below peak by > 0.25.
+    const std::array<RootEdgeSummary, 2> collapsed = {{
+        {.visits = 55'000, .wl = 0.1545f, .d = 0.45f},
+        {.visits = 1'500, .wl = 0.05f, .d = 0.45f},
+    }};
+    const auto u_collapse =
+        collapse.Update({.reused_root_visits_count = 51'500,
+                         .visits_completed_count = 5100,
+                         .batches_completed_count = 20,
+                         .root_edges_count = 20,
+                         .tried_edges = collapsed},
+                        kStart + milliseconds(300));
+    const auto u_steady =
+        steady.Update({.reused_root_visits_count = 51'500,
+                       .visits_completed_count = 5100,
+                       .batches_completed_count = 20,
+                       .root_edges_count = 20,
+                       .tried_edges = initial},
+                      kStart + milliseconds(300));
+
+    EXPECT_FALSE(u_collapse.is_time_up);
+    EXPECT_GT(DeadlineMs(u_collapse.next_deadline),
+              DeadlineMs(u_steady.next_deadline) * 2);
+    EXPECT_EQ(u_collapse.remaining_visits_estimate, std::nullopt);
+    EXPECT_TRUE(u_steady.remaining_visits_estimate.has_value());
+
+    // Once edge 1 overtakes edge 0 as the new leader and holds steady, panic
+    // resets cleanly and smart pruning resumes.
+    const std::array<RootEdgeSummary, 2> overtaken = {{
+        {.visits = 55'000, .wl = 0.00f, .d = 0.45f},
+        {.visits = 56'000, .wl = 0.10f, .d = 0.45f},
+    }};
+    const auto u_after_swap =
+        collapse.Update({.reused_root_visits_count = 51'500,
+                         .visits_completed_count = 60'000,
+                         .batches_completed_count = 200,
+                         .root_edges_count = 20,
+                         .tried_edges = overtaken},
+                        kStart + milliseconds(400));
+    EXPECT_FALSE(u_after_swap.is_time_up);
+    EXPECT_TRUE(u_after_swap.remaining_visits_estimate.has_value());
+  }
+
+  // 2. Crushing leader dipping from +0.96 to +0.76 (still decisively winning)
+  //    does NOT falsely trigger collapse panic.
+  {
+    TimeManager manager;
+    CompleteFirstMove(manager, 200, 2000);
+    auto budget = manager.StartMove(kConfig, params, false, 30, kStart);
+    const std::array<RootEdgeSummary, 2> init_crushing = {{
+        {.visits = 500, .wl = 0.96f, .d = 0.02f},
+        {.visits = 50, .wl = 0.10f, .d = 0.45f},
+    }};
+    const std::array<RootEdgeSummary, 2> still_crushing = {{
+        {.visits = 800, .wl = 0.885f, .d = 0.05f},  // v_batch = 0.76
+        {.visits = 50, .wl = 0.10f, .d = 0.45f},
+    }};
+    budget.Update({.visits_completed_count = 200,
+                   .batches_completed_count = 2,
+                   .root_edges_count = 20,
+                   .tried_edges = init_crushing},
+                  kStart + milliseconds(10));
+    const auto update = budget.Update({.visits_completed_count = 850,
+                                       .batches_completed_count = 8,
+                                       .root_edges_count = 20,
+                                       .tried_edges = still_crushing},
+                                      kStart + milliseconds(300));
+    EXPECT_FALSE(update.is_time_up);
+    EXPECT_TRUE(update.remaining_visits_estimate.has_value());
+  }
+
+  // 3. Even under active collapse panic near flag, hard safety caps
+  //    (max_safe_budget_ms) are strictly honored.
+  {
+    TimeManager manager;
+    CompleteFirstMove(manager, 200, 2000);
+    auto budget = manager.StartMove(kConfig, GoParams{.wtime = 500, .winc = 0},
+                                    false, 60, kStart);
+    const std::array<RootEdgeSummary, 2> init = {{
+        {.visits = 500, .wl = 0.30f, .d = 0.45f},
+        {.visits = 30, .wl = 0.05f, .d = 0.45f},
+    }};
+    const std::array<RootEdgeSummary, 2> dropped = {{
+        {.visits = 700, .wl = 0.15f, .d = 0.45f},  // v_batch = -0.225
+        {.visits = 30, .wl = 0.05f, .d = 0.45f},
+    }};
+    budget.Update({.visits_completed_count = 200,
+                   .batches_completed_count = 2,
+                   .root_edges_count = 20,
+                   .tried_edges = init},
+                  kStart + milliseconds(5));
+    const auto update = budget.Update({.visits_completed_count = 730,
+                                       .batches_completed_count = 6,
+                                       .root_edges_count = 20,
+                                       .tried_edges = dropped},
+                                      kStart + milliseconds(20));
+    EXPECT_LE(DeadlineMs(update.next_deadline), 300);  // 500 - 200 overhead.
+  }
+}
+
+TEST(Lc5TimeManagerTest, QuietStableMoveRemainsBudgetNeutralWithNormalSp) {
+  TimeManager manager;
+  CompleteFirstMove(manager, /*elapsed_ms=*/200, /*visits_completed_count=*/2000);
+  const GoParams params{.wtime = 60'200, .winc = 600};
+  auto budget = manager.StartMove(kConfig, params, false, 30, kStart);
+
+  const std::array<RootEdgeSummary, 3> quiet_step1 = {{
+      {.visits = 400, .wl = 0.25f, .d = 0.45f},
+      {.visits = 30, .wl = 0.05f, .d = 0.45f},
+      {.visits = 10, .wl = -0.10f, .d = 0.45f},
+  }};
+  const std::array<RootEdgeSummary, 3> quiet_step2 = {{
+      {.visits = 800, .wl = 0.245f, .d = 0.45f},
+      {.visits = 50, .wl = 0.05f, .d = 0.45f},
+      {.visits = 15, .wl = -0.10f, .d = 0.45f},
+  }};
+  budget.Update({.visits_completed_count = 440,
+                 .batches_completed_count = 4,
+                 .root_edges_count = 20,
+                 .tried_edges = quiet_step1},
+                kStart + milliseconds(10));
+  const auto now = kStart + milliseconds(300);
+  const auto update = budget.Update({.visits_completed_count = 865,
+                                     .batches_completed_count = 8,
+                                     .root_edges_count = 20,
+                                     .tried_edges = quiet_step2},
+                                    now);
+  ASSERT_FALSE(update.is_time_up);
+  ASSERT_TRUE(update.next_deadline.has_value());
+  ASSERT_TRUE(update.remaining_visits_estimate.has_value());
+
+  // Quiet move must keep normal smart_pruning_factor (1.33), not overturned
+  // (1.0) or suspended (nullopt).
+  const double remaining_s =
+      std::chrono::duration<double>(*update.next_deadline - now).count();
+  const double expected_nps = 1000.0 * (865.0 + 300.0) / 300.0;
+  const uint64_t expected_visits = static_cast<uint64_t>(
+      remaining_s * expected_nps /
+      static_cast<double>(kConfig.smart_pruning_factor));
+  EXPECT_NEAR(static_cast<double>(*update.remaining_visits_estimate),
+              static_cast<double>(expected_visits), 1.0);
+}
+
 }  // namespace
 }  // namespace lczero::lc5
 

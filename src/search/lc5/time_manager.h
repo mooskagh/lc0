@@ -136,6 +136,12 @@ class TimeManager {
       bool is_initialized = false;
     };
 
+    struct DifficultyResult {
+      double multiplier = 1.0;
+      bool is_q_overturn = false;
+      bool is_collapse_panic = false;
+    };
+
     MoveBudget(Mode mode, TimeManager* manager, Clock::time_point start_time,
                Clock::time_point hard_deadline, int64_t hard_cap_ms,
                double fair_move_ms, double nom_target_base_ms,
@@ -151,13 +157,12 @@ class TimeManager {
           smart_pruning_factor_(smart_pruning_factor) {}
 
     void UpdateBatchEma(std::span<const RootEdgeSummary> tried_edges);
-    double ComputeDifficultyMultiplier(const SearchProgress& progress,
-                                       int64_t elapsed_ms,
-                                       bool& is_q_overturn_out);
+    DifficultyResult ComputeDifficultyMultiplier(const SearchProgress& progress,
+                                                 int64_t elapsed_ms);
     std::optional<uint64_t> ComputeRemainingVisitsEstimate(
         const SearchProgress& progress, Clock::time_point now,
         Clock::time_point target_deadline, int64_t elapsed_ms,
-        bool is_q_overturn);
+        bool is_q_overturn, bool is_collapse_panic);
 
     Mode mode_ = Mode::kUnbounded;
     // Non-null only for an unfinished timed-game budget (kFirstMove or
@@ -175,6 +180,9 @@ class TimeManager {
     std::optional<Clock::time_point> first_visit_time_;
     std::vector<EdgeEmaState> edge_states_;
     std::optional<size_t> initial_best_edge_index_;
+    std::optional<size_t> tracked_leader_index_;
+    float leader_peak_ema_h3_ = 0.0f;
+    bool has_leader_peak_ema_ = false;
     bool is_leader_flipped_ = false;
   };
 
