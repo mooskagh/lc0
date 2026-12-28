@@ -45,6 +45,11 @@ const OptionId kFpuStrategy{"fpu-strategy", "FpuStrategy",
                             "Lc5 first-play urgency strategy."};
 const OptionId kFpuValue{"fpu-value", "FpuValue",
                          "Lc5 absolute FPU value or FPU reduction."};
+const OptionId kFpuLossProp{
+    "fpu-loss-prop", "FpuLossProp",
+    "Lc5 reduction FPU blend toward a loss (-1.0), reducing untried urgency "
+    "more strongly when winning than when losing. Ignored in absolute FPU "
+    "mode."};
 const OptionId kMovesLeft{
     "moves-left", "MovesLeft",
     "Use the network's moves-left estimate to prefer shorter wins and longer "
@@ -91,6 +96,7 @@ void PuctParams::Populate(OptionsParser* options) {
       defaults.fpu_strategy == FpuStrategy::kAbsolute ? "absolute"
                                                       : "reduction";
   options->Add<FloatOption>(kFpuValue, -100.0f, 100.0f) = defaults.fpu_value;
+  options->Add<FloatOption>(kFpuLossProp, 0.0f, 1.0f) = defaults.fpu_loss_prop;
   const auto& ml = defaults.moves_left;
   options->Add<BoolOption>(kMovesLeft) = ml.enabled;
   options->Add<FloatOption>(kMovesLeftMaxEffect, 0.0f, 1.0f) = ml.max_effect;
@@ -115,6 +121,7 @@ PuctParams PuctParams::FromOptions(const OptionsDict& options,
                           ? FpuStrategy::kAbsolute
                           : FpuStrategy::kReduction,
       .fpu_value = options.Get<float>(kFpuValue),
+      .fpu_loss_prop = options.Get<float>(kFpuLossProp),
       // Without a moves-left head, M is only the mean depth of the leaves
       // below.
       .moves_left =

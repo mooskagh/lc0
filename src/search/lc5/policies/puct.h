@@ -62,6 +62,11 @@ struct PuctParams {
   float cpuct_factor = 3.894f;
   FpuStrategy fpu_strategy = FpuStrategy::kReduction;
   float fpu_value = 0.33f;
+  // Blend proportion toward a loss (-1.0) applied to reduction FPU (KataGo
+  // fpuLossProp): `fpu = (1 - p) * base_fpu + p * (-1.0)`. Penalizes untried
+  // moves more strongly in winning positions than in equal or losing ones.
+  // 0.0 is bit-identical to baseline reduction FPU. Unused in kAbsolute mode.
+  float fpu_loss_prop = 0.05f;
   // Moves-left utility: in clearly decided nodes, prefer edges that shorten
   // a win or lengthen a loss. Needs a network with a moves-left head.
   struct MovesLeft {
@@ -290,10 +295,14 @@ void PuctPolicy<Self>::PickEdgesForBatch(
   const float puct_mult =
       cpuct * std::sqrt(static_cast<float>(
                   std::max<uint64_t>(1, completed_children_visits)));
-  const float fpu =
-      params.fpu_strategy == FpuStrategy::kAbsolute
-          ? params.fpu_value
-          : stats.Q() - params.fpu_value * std::sqrt(visited_policy);
+  const float fpu = [&]() {
+    if (params.fpu_strategy == FpuStrategy::kAbsolute) return params.fpu_value;
+    const float base_fpu =
+        stats.Q() - params.fpu_value * std::sqrt(visited_policy);
+    if (params.fpu_loss_prop == 0.0f) return base_fpu;
+    return (1.0f - params.fpu_loss_prop) * base_fpu +
+           params.fpu_loss_prop * (-1.0f);
+  }();
   const bool is_moves_left_active = params.moves_left.ActiveAt(stats.Q());
 
   const auto edge_utility = [&](const TriedEdge<Self>& edge) -> float {

@@ -31,6 +31,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <cmath>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -45,6 +46,7 @@
 #include "search/lc5/policies/registry.h"
 #include "search/lc5/search_algorithm.h"
 #include "search/lc5/settings.h"
+#include "utils/exception.h"
 
 namespace lczero::lc5 {
 namespace {
@@ -102,7 +104,8 @@ PuctParams TestParams() {
           .cpuct_base = 100.0f,
           .cpuct_factor = 0.0f,
           .fpu_strategy = FpuStrategy::kAbsolute,
-          .fpu_value = 0.0f};
+          .fpu_value = 0.0f,
+          .fpu_loss_prop = 0.0f};
 }
 
 OptionsParser MakeOptionsParser(
@@ -232,6 +235,7 @@ TEST(Lc5PuctTest, OptionDefaultsMatchParams) {
   EXPECT_EQ(params.cpuct_factor, defaults.cpuct_factor);
   EXPECT_EQ(params.fpu_strategy, FpuStrategy::kReduction);
   EXPECT_EQ(params.fpu_value, defaults.fpu_value);
+  EXPECT_EQ(params.fpu_loss_prop, defaults.fpu_loss_prop);
   EXPECT_TRUE(params.moves_left.enabled);
   EXPECT_EQ(params.moves_left.max_effect, defaults.moves_left.max_effect);
   EXPECT_EQ(params.moves_left.threshold, defaults.moves_left.threshold);
@@ -249,12 +253,14 @@ TEST(Lc5PuctTest, OptionsReachParams) {
   PopulatePolicyOptions(&parser);
   parser.SetUciOption("CPuct", "3");
   parser.SetUciOption("FpuStrategy", "absolute");
+  parser.SetUciOption("FpuLossProp", "0.25");
   parser.SetUciOption("MovesLeft", "true");
   parser.SetUciOption("MovesLeftSlope", "0.01");
   parser.SetUciOption("StickyEndgames", "true");
   const auto params = PuctParams::FromOptions(parser.GetOptionsDict(), kMlh);
   EXPECT_EQ(params.cpuct, 3.0f);
   EXPECT_EQ(params.fpu_strategy, FpuStrategy::kAbsolute);
+  EXPECT_FLOAT_EQ(params.fpu_loss_prop, 0.25f);
   EXPECT_TRUE(params.moves_left.enabled);
   EXPECT_EQ(params.moves_left.slope, 0.01f);
   EXPECT_TRUE(params.sticky_endgames);
@@ -265,6 +271,168 @@ TEST(Lc5PuctTest, OptionsReachParams) {
   parser.SetUciOption("MovesLeft", "false");
   EXPECT_FALSE(PuctParams::FromOptions(parser.GetOptionsDict(), kMlh)
                    .moves_left.enabled);
+}
+
+TEST(Lc5PuctTest, FpuLossPropOptionBounds) {
+  OptionsParser parser;
+  PopulatePolicyOptions(&parser);
+  EXPECT_NO_THROW(parser.SetUciOption("FpuLossProp", "0.0"));
+  EXPECT_FLOAT_EQ(
+      PuctParams::FromOptions(parser.GetOptionsDict(), kMlh).fpu_loss_prop,
+      0.0f);
+  EXPECT_NO_THROW(parser.SetUciOption("FpuLossProp", "1.0"));
+  EXPECT_FLOAT_EQ(
+      PuctParams::FromOptions(parser.GetOptionsDict(), kMlh).fpu_loss_prop,
+      1.0f);
+  EXPECT_THROW(parser.SetUciOption("FpuLossProp", "-0.01"), Exception);
+  EXPECT_THROW(parser.SetUciOption("FpuLossProp", "1.01"), Exception);
+}
+
+TEST(Lc5PuctTest, FpuLossPropZeroMatchesBaselineBitIdentically) {
+  auto params = TestParams();
+  params.cpuct = 0.0f;
+  params.fpu_strategy = FpuStrategy::kReduction;
+  params.fpu_value = 0.5f;
+  params.fpu_loss_prop = 0.0f;
+  params.moves_left.enabled = false;
+
+  // With cpuct=0 and moves_left disabled, U=0 for all edges, so PickOneEdge
+  // compares edge 0's Q directly against FPU with zero addition rounding.
+  // visited_policy = 0.25 -> sqrt(visited_policy) = 0.5 -> reduction = 0.25.
+  for (const float node_q : {-0.875f, -0.5f, 0.0f, 0.5f, 0.875f}) {
+    SCOPED_TRACE(node_q);
+    const float expected_base_fpu = node_q - 0.25f;
+    const Node above = MakeNode(
+        {.visits = 2, .q = node_q},
+        {MakeEdge(kFileA, 0.25f), MakeEdge(kFileB, 0.125f)},
+        {{.visits = 1, .q = std::nextafter(expected_base_fpu, 2.0f)}});
+    const Node below = MakeNode(
+        {.visits = 2, .q = node_q},
+        {MakeEdge(kFileA, 0.25f), MakeEdge(kFileB, 0.125f)},
+        {{.visits = 1, .q = std::nextafter(expected_base_fpu, -2.0f)}});
+    EXPECT_EQ(PickOneEdge(above, params), 0u);
+    EXPECT_EQ(PickOneEdge(below, params), 1u);
+  }
+}
+
+TEST(Lc5PuctTest, FpuLossPropAsymmetryAndMonotonicity) {
+  // Measure effective FPU via public PickEdgesForBatch by binary-searching the
+  // tried edge Q that ties an untried edge with identical U term (0.125).
+  const auto probe_fpu = [](float node_q, float fpu_value,
+                            float fpu_loss_prop) {
+    auto params = TestParams();
+    params.fpu_strategy = FpuStrategy::kReduction;
+    params.fpu_value = fpu_value;
+    params.fpu_loss_prop = fpu_loss_prop;
+    params.moves_left.enabled = false;
+    float low = -2.0f;
+    float high = 2.0f;
+    for (int iter_index = 0; iter_index < 30; ++iter_index) {
+      const float mid = 0.5f * (low + high);
+      const Node node =
+          MakeNode({.visits = 2, .q = node_q},
+                   {MakeEdge(kFileA, 0.25f), MakeEdge(kFileB, 0.125f)},
+                   {{.visits = 1, .q = mid}});
+      if (PickOneEdge(node, params) == 0u) {
+        high = mid;
+      } else {
+        low = mid;
+      }
+    }
+    return 0.5f * (low + high);
+  };
+
+  constexpr float kFpuValue = 0.33f;
+  constexpr float kLossProp = 0.10f;
+  const float win_base = probe_fpu(0.8f, kFpuValue, 0.0f);
+  const float win_asym = probe_fpu(0.8f, kFpuValue, kLossProp);
+  const float eq_base = probe_fpu(0.0f, kFpuValue, 0.0f);
+  const float eq_asym = probe_fpu(0.0f, kFpuValue, kLossProp);
+  const float lose_base = probe_fpu(-0.8f, kFpuValue, 0.0f);
+  const float lose_asym = probe_fpu(-0.8f, kFpuValue, kLossProp);
+
+  // Matches KataGo blend: (1 - p) * base_fpu + p * (-1.0).
+  EXPECT_NEAR(win_asym, (1.0f - kLossProp) * win_base - kLossProp, 1e-5f);
+  EXPECT_NEAR(eq_asym, (1.0f - kLossProp) * eq_base - kLossProp, 1e-5f);
+  EXPECT_NEAR(lose_asym, (1.0f - kLossProp) * lose_base - kLossProp, 1e-5f);
+
+  // Positive FpuLossProp lowers FPU much more strongly when winning than when
+  // equal or losing (here ~0.1635 vs ~0.0835 vs ~0.0035).
+  const float win_drop = win_base - win_asym;
+  const float eq_drop = eq_base - eq_asym;
+  const float lose_drop = lose_base - lose_asym;
+  EXPECT_GT(win_drop, 1.9f * eq_drop);
+  EXPECT_GT(eq_drop, 10.0f * lose_drop);
+  EXPECT_GT(win_drop, 40.0f * lose_drop);
+
+  // Concrete selection effect: in a winning node (Q=+0.8), a positive
+  // FpuLossProp keeps search focused on the winning tried move instead of
+  // exploring an untried move, while in a losing node (Q=-0.8) exploration of
+  // the untried defensive move is preserved.
+  auto baseline_params = TestParams();
+  baseline_params.fpu_strategy = FpuStrategy::kReduction;
+  baseline_params.fpu_value = kFpuValue;
+  baseline_params.fpu_loss_prop = 0.0f;
+  baseline_params.moves_left.enabled = false;
+  auto asym_params = baseline_params;
+  asym_params.fpu_loss_prop = kLossProp;
+
+  // At Q=+0.8, visited_policy=0.25: base_fpu=0.635, asym_fpu=0.4715.
+  // Tried edge Q=0.55 loses to untried under baseline, wins under FpuLossProp.
+  const Node winning_node =
+      MakeNode({.visits = 2, .q = 0.8f},
+               {MakeEdge(kFileA, 0.25f), MakeEdge(kFileB, 0.125f)},
+               {{.visits = 1, .q = 0.55f}});
+  EXPECT_EQ(PickOneEdge(winning_node, baseline_params), 1u);
+  EXPECT_EQ(PickOneEdge(winning_node, asym_params), 0u);
+
+  // At Q=-0.8, visited_policy=0.25: base_fpu=-0.965, asym_fpu=-0.9685.
+  // Tried edge Q=-0.98 still yields to the untried defensive move under both.
+  const Node losing_node =
+      MakeNode({.visits = 2, .q = -0.8f},
+               {MakeEdge(kFileA, 0.25f), MakeEdge(kFileB, 0.125f)},
+               {{.visits = 1, .q = -0.98f}});
+  EXPECT_EQ(PickOneEdge(losing_node, baseline_params), 1u);
+  EXPECT_EQ(PickOneEdge(losing_node, asym_params), 1u);
+
+  // Monotonicity across Q in {-0.9, -0.5, 0.0, +0.5, +0.9} for p in [0, 1).
+  float prev_fpu = -std::numeric_limits<float>::infinity();
+  for (const float node_q : {-0.9f, -0.5f, 0.0f, 0.5f, 0.9f}) {
+    const float cur_fpu = probe_fpu(node_q, kFpuValue, kLossProp);
+    EXPECT_GT(cur_fpu, prev_fpu);
+    prev_fpu = cur_fpu;
+  }
+
+  // Deeply losing node where base_fpu < -1.0 is lifted toward -1.0.
+  const float deep_base = probe_fpu(-0.9f, 0.5f, 0.0f);
+  const float deep_asym = probe_fpu(-0.9f, 0.5f, 0.2f);
+  EXPECT_LT(deep_base, -1.0f);
+  EXPECT_GT(deep_asym, deep_base);
+  EXPECT_LT(deep_asym, -1.0f);
+
+  // FpuLossProp == 1.0 blends completely to -1.0 regardless of node Q.
+  EXPECT_NEAR(probe_fpu(0.9f, kFpuValue, 1.0f), -1.0f, 1e-5f);
+  EXPECT_NEAR(probe_fpu(-0.9f, kFpuValue, 1.0f), -1.0f, 1e-5f);
+}
+
+TEST(Lc5PuctTest, FpuLossPropIgnoredInAbsoluteMode) {
+  auto params = TestParams();
+  params.fpu_strategy = FpuStrategy::kAbsolute;
+  params.fpu_value = 0.25f;
+  params.fpu_loss_prop = 0.5f;
+  params.moves_left.enabled = false;
+
+  // With identical U terms (0.125), edge 0 beats untried edge 1 iff Q > 0.25.
+  const Node above =
+      MakeNode({.visits = 2, .q = 0.9f},
+               {MakeEdge(kFileA, 0.25f), MakeEdge(kFileB, 0.125f)},
+               {{.visits = 1, .q = 0.26f}});
+  const Node below =
+      MakeNode({.visits = 2, .q = 0.9f},
+               {MakeEdge(kFileA, 0.25f), MakeEdge(kFileB, 0.125f)},
+               {{.visits = 1, .q = 0.24f}});
+  EXPECT_EQ(PickOneEdge(above, params), 0u);
+  EXPECT_EQ(PickOneEdge(below, params), 1u);
 }
 
 TEST(Lc5PuctTest, UnstartedNodePicksTopPrior) {
