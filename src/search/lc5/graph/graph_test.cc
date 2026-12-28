@@ -1547,7 +1547,7 @@ TEST(Lc5GraphTest, EvictUnreachableNodesMidSweepStopAndResume) {
   // (hitting the `(++scanned_count & 0xff) == 0` mid-shard stop check once
   // shard 1's lock is released).
   std::atomic<bool> is_stopping{false};
-  Graph::EvictionResult first{};
+  EvictionResult first{};
   std::thread sweeper;
   ASSERT_TRUE(graph.ReadNode(shard1_first_key, [&](const Graph::Node&) {
     sweeper = std::thread(
@@ -1568,7 +1568,7 @@ TEST(Lc5GraphTest, EvictUnreachableNodesMidSweepStopAndResume) {
 
   // Resuming with `is_stopping = false` cleans up every remaining dead node.
   is_stopping.store(false, std::memory_order_release);
-  const Graph::EvictionResult second =
+  const EvictionResult second =
       graph.EvictUnreachableNodes(keep, fp_e4, is_stopping);
   EXPECT_TRUE(second.is_completed);
   EXPECT_EQ(first.evicted_count + second.evicted_count, kDeadCount);

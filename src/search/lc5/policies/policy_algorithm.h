@@ -170,10 +170,7 @@ class PolicyAlgorithm final : public SearchAlgorithm {
       NodeKey keep, uint64_t root_fp,
       const std::atomic<bool>& is_stopping) override {
     if (graph_.Size() == 0) return {.evicted_count = 0, .is_completed = true};
-    const auto result =
-        graph_.EvictUnreachableNodes(keep, root_fp, is_stopping);
-    return {.evicted_count = result.evicted_count,
-            .is_completed = result.is_completed};
+    return graph_.EvictUnreachableNodes(keep, root_fp, is_stopping);
   }
 
  private:

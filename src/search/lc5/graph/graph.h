@@ -153,11 +153,6 @@ class GameGraph {
   using Node = lc5::Node<P>;
   using BackupValue = typename P::BackupValue;
 
-  struct EvictionResult {
-    size_t evicted_count = 0;
-    bool is_completed = false;
-  };
-
   // Sum of shard node counts using relaxed loads: exact when idle,
   // approximate under concurrent mutations.
   size_t Size() const {
@@ -368,7 +363,7 @@ typename P::BackupValue GameGraph<P>::BackupThroughEdgeByIndex(
 }
 
 template <GraphPolicy P>
-typename GameGraph<P>::EvictionResult GameGraph<P>::EvictUnreachableNodes(
+EvictionResult GameGraph<P>::EvictUnreachableNodes(
     NodeKey keep, uint64_t root_fp, const std::atomic<bool>& is_stopping) {
   if (root_fp == kWildcardReachabilityFp) {
     return {.evicted_count = 0, .is_completed = true};

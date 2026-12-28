@@ -29,6 +29,7 @@
 
 #include <bit>
 #include <compare>
+#include <cstddef>
 #include <cstdint>
 #include <utility>
 
@@ -186,5 +187,11 @@ inline bool MayReach(uint64_t root_fp, uint64_t node_fp) {
 
   return (scalar_fail | subset_fail | hw_fail | hb_fail) == 0;
 }
+
+// Outcome of a single unreachable-node eviction sweep.
+struct EvictionResult {
+  size_t evicted_count = 0;
+  bool is_completed = false;
+};
 
 }  // namespace lczero::lc5

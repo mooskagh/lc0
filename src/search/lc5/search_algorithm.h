@@ -125,12 +125,6 @@ struct PendingLeaf {
   TwoFoldContext two_fold{};
 };
 
-// Outcome of a single SearchAlgorithm::EvictUnreachable sweep.
-struct EvictionResult {
-  size_t evicted_count = 0;
-  bool is_completed = false;
-};
-
 // Evaluated leaf metadata handed to SearchAlgorithm::PublishEvaluatedLeaf.
 // `path` is empty when publishing an unparented root node.
 struct EvaluatedLeaf {
