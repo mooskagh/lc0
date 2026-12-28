@@ -68,6 +68,10 @@ const OptionId kSmartPruningFactor{
     "smart-pruning-factor", "SmartPruningFactor",
     "Stop early once the best root move cannot be overtaken by the remaining "
     "visits divided by this factor. 0 disables it."};
+const OptionId kBypassForcedMoves{
+    "bypass-forced-moves", "BypassForcedMoves",
+    "Bypass neural evaluation for non-root single-legal-move nodes by "
+    "expanding their sole legal move directly."};
 
 }  // namespace
 
@@ -102,6 +106,7 @@ void Settings::Populate(OptionsParser* options) {
   options->Add<FloatOption>(kMaxOutOfOrderEvalsFactor, 0.0f, 100.0f) = 2.4f;
   options->Add<IntOption>(kMoveOverhead, 0, 100000000) = 200;
   options->Add<FloatOption>(kSmartPruningFactor, 0.0f, 10.0f) = 1.33f;
+  options->Add<BoolOption>(kBypassForcedMoves) = true;
 }
 
 Settings::Settings(const OptionsDict& options)
@@ -118,6 +123,7 @@ Settings::Settings(const OptionsDict& options)
           .max_out_of_order_evals_factor =
               options.Get<float>(kMaxOutOfOrderEvalsFactor)},
       history_key_length_(options.Get<int>(kHistoryKeyLength)),
+      is_bypass_forced_moves_(options.Get<bool>(kBypassForcedMoves)),
       time_management_{
           .move_overhead_ms = options.Get<int>(kMoveOverhead),
           .smart_pruning_factor = options.Get<float>(kSmartPruningFactor)} {}

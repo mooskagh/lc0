@@ -64,6 +64,8 @@ class Settings {
 
   // Earlier positions hashed into a NodeKey.
   int history_key_length() const { return history_key_length_; }
+  // Whether interior single-legal-move nodes bypass NN evaluation.
+  bool is_bypass_forced_moves() const { return is_bypass_forced_moves_; }
   const TimeManager::Config& time_management() const {
     return time_management_;
   }
@@ -71,6 +73,7 @@ class Settings {
  private:
   Resolved configured_;  // As set by the user; zero sizes are automatic.
   int history_key_length_;
+  bool is_bypass_forced_moves_;
   TimeManager::Config time_management_;
 };
 

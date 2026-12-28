@@ -44,6 +44,8 @@ struct Metrics {
   std::atomic<uint64_t> proven_visits{0};
   // Visits that ended at a two-fold repetition inside the search.
   std::atomic<uint64_t> two_fold_visits{0};
+  // Interior single-legal-move nodes expanded without an NN evaluation.
+  std::atomic<uint64_t> forced_moves_bypassed{0};
   std::atomic<uint64_t> selection_node_steps{0};
   std::atomic<uint64_t> backup_node_steps{0};
   std::atomic<uint64_t> graph_nodes_created{0};
@@ -122,6 +124,7 @@ class LocalMetrics {
     flush(target_.terminal_visits, terminal_visits_count);
     flush(target_.proven_visits, proven_visits_count);
     flush(target_.two_fold_visits, two_fold_visits_count);
+    flush(target_.forced_moves_bypassed, forced_moves_bypassed_count);
     flush(target_.selection_node_steps, selection_node_steps_count);
     flush(target_.backup_node_steps, backup_node_steps_count);
     flush(target_.graph_nodes_created, graph_nodes_created_count);
@@ -134,6 +137,7 @@ class LocalMetrics {
   uint64_t terminal_visits_count = 0;
   uint64_t proven_visits_count = 0;
   uint64_t two_fold_visits_count = 0;
+  uint64_t forced_moves_bypassed_count = 0;
   uint64_t selection_node_steps_count = 0;
   uint64_t backup_node_steps_count = 0;
   uint64_t graph_nodes_created_count = 0;

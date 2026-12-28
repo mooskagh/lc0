@@ -194,6 +194,14 @@ class GameGraph {
   bool InsertNode(NodeKey key, const NodeEval& eval,
                   uint64_t reachability_fp = kWildcardReachabilityFp);
 
+  // Inserts a single-legal-move forced node with empty stats (0 own visits,
+  // prior 1.0) and atomically reserves `reserve_visits_count` in-flight visits
+  // on edge 0 if absent; returns true if inserted, false if already present.
+  bool InsertForcedNodeAndReserve(
+      NodeKey key, Move only_move,
+      uint64_t reachability_fp = kWildcardReachabilityFp,
+      uint32_t reserve_visits_count = 1);
+
   // Multivisit batch selection under a single shard lock: resolves
   // missing/terminal/proven/diverged nodes (updating leaf stats in place for
   // terminal and proven nodes), or delegates read-only selection to
@@ -290,6 +298,22 @@ template <GraphPolicy P>
 bool GameGraph<P>::InsertNode(NodeKey key, const NodeEval& eval,
                               uint64_t reachability_fp) {
   Node node(eval, reachability_fp);
+  auto& shard = ShardFor(key);
+  absl::MutexLock lock(shard.mutex);
+  if (!shard.nodes.try_emplace(key, std::move(node)).second) return false;
+  shard.nodes_count.store(shard.nodes.size(), std::memory_order_relaxed);
+  return true;
+}
+
+template <GraphPolicy P>
+bool GameGraph<P>::InsertForcedNodeAndReserve(NodeKey key, Move only_move,
+                                              uint64_t reachability_fp,
+                                              uint32_t reserve_visits_count) {
+  Node node = Node::MakeForced(only_move, reachability_fp);
+  if (reserve_visits_count > 0) {
+    node.GrowTried(1);
+    node.ReserveEdge(0, reserve_visits_count);
+  }
   auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
   if (!shard.nodes.try_emplace(key, std::move(node)).second) return false;

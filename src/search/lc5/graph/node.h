@@ -109,6 +109,18 @@ struct Node {
       absl::c_sort(edges, PreferOnTie);
     }
   }
+  // Creates a non-terminal single-legal-move node with empty stats (0 own
+  // visits, prior 1.0) so its value comes solely from its sole child.
+  static Node MakeForced(Move only_move,
+                         uint64_t reachability_fp = kWildcardReachabilityFp) {
+    Node node;
+    node.reachability_fp_ = reachability_fp;
+    node.terminal_ = TerminalKind::kNonTerminal;
+    node.edges_count_ = 1;
+    node.edges_data_ = std::make_unique_for_overwrite<LegalEdge[]>(1);
+    node.edges_data_[0] = {.move = only_move, .prior = PackedPrior(1.0f)};
+    return node;
+  }
   ~Node() = default;
   Node(const Node&) = delete;
   Node& operator=(const Node&) = delete;
@@ -190,6 +202,8 @@ struct Node {
   typename P::NodeStats stats{};
 
  private:
+  Node() = default;
+
   uint32_t in_flight_ = 0;  // Total active reservations across `tried_`.
   uint64_t reachability_fp_ = kWildcardReachabilityFp;
   TerminalKind terminal_ = TerminalKind::kNonTerminal;

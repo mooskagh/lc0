@@ -1608,6 +1608,61 @@ TEST(Lc5GraphTest, ConcurrentOperationsAndEvictionMaintainConsistency) {
   EXPECT_EQ(graph.Size(), 0u);
 }
 
+TEST(Lc5GraphTest, InsertForcedNodeAndReserveInitializesEmptyStatsAndEdge) {
+  Graph graph;
+  const NodeKey key{42};
+  const Move only_move = M(kFileE, kFileE);
+  const uint64_t fp_start = FpOf(ChessBoard::kStartposFen);
+  const uint64_t fp_e4 =
+      FpOf("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1");
+
+  ASSERT_TRUE(graph.InsertForcedNodeAndReserve(key, only_move, fp_start,
+                                               /*reserve_visits_count=*/1));
+  EXPECT_FALSE(graph.InsertForcedNodeAndReserve(key, only_move, fp_start,
+                                                /*reserve_visits_count=*/1));
+
+  ASSERT_TRUE(graph.ReadNode(key, [&](const Graph::Node& node) {
+    EXPECT_EQ(node.terminal(), TerminalKind::kNonTerminal);
+    EXPECT_EQ(node.stats.visits, 0u);
+    EXPECT_EQ(node.in_flight(), 1u);
+    ASSERT_EQ(node.edges().size(), 1u);
+    EXPECT_EQ(node.edges()[0].move, only_move);
+    EXPECT_FLOAT_EQ(static_cast<float>(node.edges()[0].prior), 1.0f);
+    ASSERT_EQ(node.tried().size(), 1u);
+    EXPECT_EQ(node.tried()[0].in_flight(), 1u);
+    EXPECT_EQ(node.tried()[0].stats.visits, 0u);
+  }));
+
+  // While reserved, eviction must not erase the forced node.
+  const std::atomic<bool> is_stopping{false};
+  EXPECT_EQ(graph.EvictUnreachableNodes(NodeKey{999}, fp_e4, is_stopping), 0u);
+  EXPECT_TRUE(HasNode(graph, key));
+
+  // Backing up through edge 0 releases the reservation and initializes stats
+  // solely from the child's backup value.
+  const auto parent_backup = graph.BackupThroughEdgeByIndex(
+      key, /*edge_index=*/0,
+      {.value = {.q = -0.6f, .d = 0.2f, .m = 7.0f},
+       .bounds = GameResultBounds::Exact(-1.0f, 3.0f),
+       .child_visits = 1});
+  EXPECT_FLOAT_EQ(parent_backup.value.q, 0.6f);
+  EXPECT_FLOAT_EQ(parent_backup.value.d, 0.2f);
+  EXPECT_FLOAT_EQ(parent_backup.value.m, 8.0f);
+  EXPECT_EQ(parent_backup.bounds, GameResultBounds::Exact(1.0f, 4.0f));
+
+  ASSERT_TRUE(graph.ReadNode(key, [&](const Graph::Node& node) {
+    EXPECT_EQ(node.in_flight(), 0u);
+    EXPECT_EQ(node.stats.visits, 1u);
+    EXPECT_FLOAT_EQ(node.stats.Q(), -0.6f);
+    EXPECT_FLOAT_EQ(node.stats.D(), 0.2f);
+    EXPECT_FLOAT_EQ(node.stats.M(), 7.0f);
+    EXPECT_EQ(node.stats.bounds, GameResultBounds::Exact(-1.0f, 3.0f));
+    EXPECT_EQ(node.tried()[0].in_flight(), 0u);
+    EXPECT_EQ(node.tried()[0].stats.visits, 1u);
+  }));
+  graph.Clear();
+}
+
 }  // namespace
 }  // namespace lczero::lc5
 

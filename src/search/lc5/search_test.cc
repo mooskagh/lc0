@@ -66,7 +66,7 @@ Settings::Resolved TestSettings() {
 
 std::unique_ptr<SearchAlgorithm> MakeTestEngine(
     std::string_view policy = "puct", bool sticky_endgames = false,
-    int history_key_length = 7) {
+    int history_key_length = 7, bool is_bypass_forced_moves = true) {
   OptionsParser parser;
   Settings::Populate(&parser);
   PopulatePolicyOptions(&parser);
@@ -77,6 +77,8 @@ std::unique_ptr<SearchAlgorithm> MakeTestEngine(
   parser.SetUciOption("FpuValue", "0");
   parser.SetUciOption("StickyEndgames", sticky_endgames ? "true" : "false");
   parser.SetUciOption("HistoryKeyLength", std::to_string(history_key_length));
+  parser.SetUciOption("BypassForcedMoves",
+                      is_bypass_forced_moves ? "true" : "false");
   auto engine = MakeSearchAlgorithm(policy);
   engine->Configure(parser.GetOptionsDict(), {.has_mlh = true,
                                               .has_wdl = true,
@@ -114,7 +116,9 @@ std::vector<VisitOrigin> InsertUniformRootChildren(SearchAlgorithm& engine,
     if (moves.size() == count) break;
     VisitOrigin child = root;
     child.history.Append(move);
-    if (child.history.Last().GetBoard().GenerateLegalMoves().empty()) continue;
+    if (child.history.Last().GetBoard().GenerateLegalMoves().size() < 2) {
+      continue;
+    }
     child.key = MakeNodeKey(child.history, 7);
     moves.push_back(move);
     children.push_back(std::move(child));
@@ -2240,6 +2244,399 @@ TEST(Lc5SearchTest, DeepPathLeavesUseFlatPathStorageCleanly) {
   EXPECT_GE(CommentMetric(responder.thinking.back(), "bak_steps"), kChainDepth);
   EXPECT_EQ(CommentMetric(responder.thinking.back(), "created"), 4u);
   ExpectNoLeakedReservations(*engine);
+}
+
+TEST(Lc5SearchTest, ForcedMoveInteriorNodeBypassesNnEvalAndFlipsPerspective) {
+  // White Rh1-h8+ gives check; Black's sole legal reply is Kg8xh8, after which
+  // White has multiple legal king moves.
+  constexpr std::string_view kForcedReplyFen =
+      "6k1/5p1p/5K2/8/8/8/8/7R w - - 0 1";
+  const VisitOrigin root = Origin(kForcedReplyFen);
+  const Move check_move =
+      Move::White(Square(kFileH, kRank1), Square(kFileH, kRank8));
+  VisitOrigin forced_origin = root;
+  forced_origin.history.Append(check_move);
+  forced_origin.key = MakeNodeKey(forced_origin.history, 7);
+  const MoveList forced_legal =
+      forced_origin.history.Last().GetBoard().GenerateLegalMoves();
+  ASSERT_EQ(forced_legal.size(), 1u);
+
+  VisitOrigin child_origin = forced_origin;
+  child_origin.history.Append(forced_legal[0]);
+  child_origin.key = MakeNodeKey(child_origin.history, 7);
+  ASSERT_GE(child_origin.history.Last().GetBoard().GenerateLegalMoves().size(),
+            2u);
+
+  for (const std::string_view policy : {"puct-dag", "puct"}) {
+    SCOPED_TRACE(policy);
+    auto engine = MakeTestEngine(policy, /*sticky_endgames=*/false,
+                                 /*history_key_length=*/7,
+                                 /*is_bypass_forced_moves=*/true);
+    ASSERT_TRUE(engine->InsertNode(root.key,
+                                   {.leaf = {.q = 0.0f, .d = 0.0f, .m = 10.0f},
+                                    .moves = {check_move},
+                                    .priors = {1.0f}}));
+    ControlledBackend backend;
+    backend.q = 0.6f;
+    RecordingResponder responder;
+    SearchSession session(engine.get(), &backend, &responder, TestSettings(),
+                          TimeManager::MoveBudget{}, root,
+                          GoParams{.nodes = 1, .infinite = true},
+                          std::chrono::steady_clock::now());
+    session.Start();
+    session.Wait();
+
+    ExpectIdleFinalOutput(responder, 2);
+    const auto& final = responder.thinking.back();
+    // Only the child after Black's forced reply is sent to the backend.
+    EXPECT_EQ(backend.inputs.load(), 1u);
+    EXPECT_EQ(CommentMetric(final, "eps_evals"), 1u);
+    EXPECT_EQ(CommentMetric(final, "forced"), 1u);
+    EXPECT_EQ(CommentMetric(final, "created"), 2u);
+    EXPECT_GE(final.depth, 3);
+
+    const NodeSummary forced_summary =
+        engine->GetNodeSummary(forced_origin.key);
+    ASSERT_TRUE(forced_summary.materialized);
+    EXPECT_EQ(forced_summary.visits, 1u);
+    EXPECT_EQ(forced_summary.edges, 1u);
+
+    const NodeSummary child_summary = engine->GetNodeSummary(child_origin.key);
+    ASSERT_TRUE(child_summary.materialized);
+    EXPECT_EQ(child_summary.visits, 1u);
+
+    ThinkingInfo child_info;
+    engine->FillThinkingInfo(child_origin, child_info);
+    ASSERT_TRUE(child_info.score.has_value());
+    EXPECT_EQ(*child_info.score, CentipawnsFromQ(0.6f));
+
+    // Forced node value equals exact negated child value (no static eval
+    // blend).
+    ThinkingInfo forced_info;
+    engine->FillThinkingInfo(forced_origin, forced_info);
+    ASSERT_TRUE(forced_info.score.has_value());
+    EXPECT_EQ(*forced_info.score, CentipawnsFromQ(-0.6f));
+
+    // Root backed up +0.6f blended with its own 0.0f visit -> +0.3f.
+    ThinkingInfo root_info;
+    engine->FillThinkingInfo(root, root_info);
+    ASSERT_TRUE(root_info.score.has_value());
+    EXPECT_EQ(*root_info.score, CentipawnsFromQ(0.3f));
+
+    // A second visit descends through the forced node into a grandchild and
+    // updates the forced node's Q to remain -child.Q in puct-dag.
+    if (policy == "puct-dag") {
+      backend.q =
+          -0.2f;  // Grandchild (Black to move): +0.2f for child (White).
+      RecordingResponder responder2;
+      SearchSession session2(engine.get(), &backend, &responder2,
+                             TestSettings(), TimeManager::MoveBudget{}, root,
+                             GoParams{.nodes = 1, .infinite = true},
+                             std::chrono::steady_clock::now());
+      session2.Start();
+      session2.Wait();
+
+      // Child has 2 visits: (+0.6 + +0.2) / 2 = +0.4 -> forced node is -0.4!
+      EXPECT_EQ(engine->GetNodeSummary(forced_origin.key).visits, 2u);
+      ThinkingInfo forced_after;
+      engine->FillThinkingInfo(forced_origin, forced_after);
+      ASSERT_TRUE(forced_after.score.has_value());
+      EXPECT_EQ(*forced_after.score, CentipawnsFromQ(-0.4f));
+    }
+    ExpectNoLeakedReservations(*engine);
+  }
+
+  // With BypassForcedMoves=false, the forced node itself is evaluated directly.
+  {
+    auto engine = MakeTestEngine("puct-dag", /*sticky_endgames=*/false,
+                                 /*history_key_length=*/7,
+                                 /*is_bypass_forced_moves=*/false);
+    ASSERT_TRUE(engine->InsertNode(root.key,
+                                   {.leaf = {.q = 0.0f, .d = 0.0f, .m = 10.0f},
+                                    .moves = {check_move},
+                                    .priors = {1.0f}}));
+    ControlledBackend backend;
+    backend.q = 0.6f;
+    RecordingResponder responder;
+    SearchSession session(engine.get(), &backend, &responder, TestSettings(),
+                          TimeManager::MoveBudget{}, root,
+                          GoParams{.nodes = 1, .infinite = true},
+                          std::chrono::steady_clock::now());
+    session.Start();
+    session.Wait();
+
+    ExpectIdleFinalOutput(responder, 2);
+    const auto& final = responder.thinking.back();
+    EXPECT_EQ(backend.inputs.load(), 1u);
+    EXPECT_EQ(CommentMetric(final, "forced"), 0u);
+    EXPECT_EQ(CommentMetric(final, "created"), 1u);
+    EXPECT_FALSE(engine->GetNodeSummary(child_origin.key).materialized);
+    ThinkingInfo forced_info;
+    engine->FillThinkingInfo(forced_origin, forced_info);
+    ASSERT_TRUE(forced_info.score.has_value());
+    EXPECT_EQ(*forced_info.score, CentipawnsFromQ(0.6f));
+    ExpectNoLeakedReservations(*engine);
+  }
+}
+
+TEST(Lc5SearchTest, ForcedMoveChainAndTerminalCheckmateBypassNnEval) {
+  // 1. Two-ply forced chain: Ra7-a8+ -> forced Rd4-d8+ (discovered check from
+  //    Be5) -> forced Ka1-b1 -> branching Black node.
+  {
+    constexpr std::string_view kChainFen =
+        "7k/R1p3pp/8/4b3/3r4/8/P7/K7 w - - 0 1";
+    const VisitOrigin root = Origin(kChainFen);
+    const Move ra8_check =
+        Move::White(Square(kFileA, kRank7), Square(kFileA, kRank8));
+    VisitOrigin f1 = root;
+    f1.history.Append(ra8_check);
+    f1.key = MakeNodeKey(f1.history, 7);
+    const MoveList f1_moves = f1.history.Last().GetBoard().GenerateLegalMoves();
+    ASSERT_EQ(f1_moves.size(), 1u);
+
+    VisitOrigin f2 = f1;
+    f2.history.Append(f1_moves[0]);
+    f2.key = MakeNodeKey(f2.history, 7);
+    const MoveList f2_moves = f2.history.Last().GetBoard().GenerateLegalMoves();
+    ASSERT_EQ(f2_moves.size(), 1u);
+
+    VisitOrigin leaf = f2;
+    leaf.history.Append(f2_moves[0]);
+    leaf.key = MakeNodeKey(leaf.history, 7);
+    ASSERT_GE(leaf.history.Last().GetBoard().GenerateLegalMoves().size(), 2u);
+
+    auto engine = MakeTestEngine("puct-dag");
+    ASSERT_TRUE(engine->InsertNode(
+        root.key,
+        {.leaf = {.q = 0.0f}, .moves = {ra8_check}, .priors = {1.0f}}));
+    ControlledBackend backend;
+    backend.q = 0.5f;  // Black to move at `leaf`.
+    RecordingResponder responder;
+    SearchSession session(engine.get(), &backend, &responder, TestSettings(),
+                          TimeManager::MoveBudget{}, root,
+                          GoParams{.nodes = 1, .infinite = true},
+                          std::chrono::steady_clock::now());
+    session.Start();
+    session.Wait();
+
+    ExpectIdleFinalOutput(responder, 2);
+    const auto& final = responder.thinking.back();
+    EXPECT_EQ(backend.inputs.load(), 1u);
+    EXPECT_EQ(CommentMetric(final, "eps_evals"), 1u);
+    EXPECT_EQ(CommentMetric(final, "forced"), 2u);
+    EXPECT_EQ(CommentMetric(final, "created"), 3u);
+    EXPECT_GE(final.depth, 4);
+
+    ThinkingInfo leaf_info, f2_info, f1_info;
+    engine->FillThinkingInfo(leaf, leaf_info);
+    engine->FillThinkingInfo(f2, f2_info);
+    engine->FillThinkingInfo(f1, f1_info);
+    ASSERT_TRUE(leaf_info.score.has_value());
+    ASSERT_TRUE(f2_info.score.has_value());
+    ASSERT_TRUE(f1_info.score.has_value());
+    EXPECT_EQ(*leaf_info.score, CentipawnsFromQ(0.5f));
+    EXPECT_EQ(*f2_info.score, CentipawnsFromQ(-0.5f));
+    EXPECT_EQ(*f1_info.score, CentipawnsFromQ(0.5f));
+    ExpectNoLeakedReservations(*engine);
+  }
+
+  // 2. Forced reply delivers immediate checkmate: Ra7-a8+ -> forced Rd4-d8#.
+  //    Completes inline OOO with 0 NN evals and proves loss-in-2 at root.
+  {
+    constexpr std::string_view kForcedMateFen =
+        "7k/R1p3pp/8/4b3/3r4/8/P1p5/K7 w - - 0 1";
+    const VisitOrigin root = Origin(kForcedMateFen);
+    const Move ra8_check =
+        Move::White(Square(kFileA, kRank7), Square(kFileA, kRank8));
+    VisitOrigin f1 = root;
+    f1.history.Append(ra8_check);
+    f1.key = MakeNodeKey(f1.history, 7);
+    const MoveList f1_moves = f1.history.Last().GetBoard().GenerateLegalMoves();
+    ASSERT_EQ(f1_moves.size(), 1u);
+
+    VisitOrigin mate_node = f1;
+    mate_node.history.Append(f1_moves[0]);
+    mate_node.key = MakeNodeKey(mate_node.history, 7);
+    ASSERT_TRUE(
+        mate_node.history.Last().GetBoard().GenerateLegalMoves().empty());
+    ASSERT_TRUE(mate_node.history.Last().GetBoard().IsUnderCheck());
+
+    auto engine = MakeTestEngine("puct-dag", /*sticky_endgames=*/true);
+    ASSERT_TRUE(engine->InsertNode(
+        root.key,
+        {.leaf = {.q = 0.0f}, .moves = {ra8_check}, .priors = {1.0f}}));
+    ControlledBackend backend;
+    RecordingResponder responder;
+    SearchSession session(engine.get(), &backend, &responder, TestSettings(),
+                          TimeManager::MoveBudget{}, root,
+                          GoParams{.nodes = 1, .infinite = true},
+                          std::chrono::steady_clock::now());
+    session.Start();
+    session.Wait();
+
+    ExpectIdleFinalOutput(responder, 2);
+    const auto& final = responder.thinking.back();
+    EXPECT_EQ(backend.inputs.load(), 0u);
+    EXPECT_EQ(CommentMetric(final, "eps_evals"), 0u);
+    EXPECT_EQ(CommentMetric(final, "forced"), 1u);
+    EXPECT_EQ(CommentMetric(final, "terminal"), 1u);
+    EXPECT_EQ(CommentMetric(final, "ooo"), 1u);
+    EXPECT_TRUE(engine->GetNodeSummary(root.key).decided);
+    EXPECT_TRUE(engine->GetNodeSummary(f1.key).decided);
+    EXPECT_EQ(engine->GetNodeSummary(f1.key).visits, 1u);
+
+    ThinkingInfo root_info, f1_info;
+    engine->FillThinkingInfo(root, root_info);
+    engine->FillThinkingInfo(f1, f1_info);
+    ASSERT_TRUE(root_info.mate.has_value());
+    EXPECT_EQ(*root_info.mate, -1);  // Mated in 2 plies (1 full move).
+    ASSERT_TRUE(f1_info.mate.has_value());
+    EXPECT_EQ(*f1_info.mate, 1);  // Mates in 1 ply.
+    ExpectNoLeakedReservations(*engine);
+  }
+}
+
+TEST(Lc5SearchTest, ForcedMoveBypassHandlesTwoFoldRepetitionAndDisabledParity) {
+  // Position where Black's king on a8 is confined to a8/b8 and has a single
+  // legal move Ka8-b8 after White shuffles Kh1-g1; verify in-search 2-fold
+  // cycles complete cleanly with zero leaked reservations.
+  constexpr std::string_view kConfinedFen = "k7/p7/P7/8/8/8/8/7K w - - 0 1";
+  const VisitOrigin root = Origin(kConfinedFen);
+  auto engine = MakeTestEngine("puct-dag", /*sticky_endgames=*/false,
+                               /*history_key_length=*/0,
+                               /*is_bypass_forced_moves=*/true);
+  ControlledBackend backend;
+  RecordingResponder responder;
+  SearchSession session(engine.get(), &backend, &responder, TestSettings(),
+                        TimeManager::MoveBudget{}, root,
+                        GoParams{.nodes = 40, .infinite = true},
+                        std::chrono::steady_clock::now());
+  session.Start();
+  session.Wait();
+
+  ExpectIdleFinalOutput(responder, 40);
+  EXPECT_GT(CommentMetric(responder.thinking.back(), "forced"), 0u);
+  EXPECT_GT(CommentMetric(responder.thinking.back(), "twofold"), 0u);
+  ExpectNoLeakedReservations(*engine);
+
+  // Verify BypassForcedMoves=false is deterministic and never bypasses.
+  auto run_disabled = [&]() {
+    auto disabled_engine = MakeTestEngine("puct-dag", /*sticky_endgames=*/false,
+                                          /*history_key_length=*/0,
+                                          /*is_bypass_forced_moves=*/false);
+    ControlledBackend disabled_backend;
+    RecordingResponder disabled_responder;
+    SearchSession disabled_session(disabled_engine.get(), &disabled_backend,
+                                   &disabled_responder, TestSettings(),
+                                   TimeManager::MoveBudget{}, root,
+                                   GoParams{.nodes = 40, .infinite = true},
+                                   std::chrono::steady_clock::now());
+    disabled_session.Start();
+    disabled_session.Wait();
+    const ThinkingInfo info = disabled_responder.thinking.back();
+    EXPECT_EQ(CommentMetric(info, "forced"), 0u);
+    ExpectNoLeakedReservations(*disabled_engine);
+    return std::tuple(info.score, info.depth, disabled_backend.inputs.load(),
+                      CommentMetric(info, "graph"));
+  };
+  EXPECT_EQ(run_disabled(), run_disabled());
+}
+
+TEST(Lc5SearchTest, ForcedMoveBypassCancellationAndConcurrencyLeakNoInFlight) {
+  constexpr std::string_view kChainFen =
+      "7k/R1p3pp/8/4b3/3r4/8/P7/K7 w - - 0 1";
+  const VisitOrigin root = Origin(kChainFen);
+  const Move ra8_check =
+      Move::White(Square(kFileA, kRank7), Square(kFileA, kRank8));
+
+  // 1. Abort and Stop while a 2-ply bypassed leaf is blocked in evaluation:
+  //    all reservations on root and both bypassed forced nodes must release.
+  for (const bool is_abort : {true, false}) {
+    SCOPED_TRACE(is_abort);
+    auto engine = MakeTestEngine("puct-dag");
+    ASSERT_TRUE(engine->InsertNode(
+        root.key,
+        {.leaf = {.q = 0.0f}, .moves = {ra8_check}, .priors = {1.0f}}));
+    ControlledBackend backend(ControlledBackend::Cache::kNone,
+                              /*blocked=*/true);
+    RecordingResponder responder;
+    SearchSession session(engine.get(), &backend, &responder, TestSettings(),
+                          TimeManager::MoveBudget{}, root,
+                          GoParams{.nodes = 10, .infinite = true},
+                          std::chrono::steady_clock::now());
+    session.Start();
+    ASSERT_TRUE(backend.WaitForCompute(1));
+    if (is_abort) {
+      session.Abort();
+    } else {
+      session.Stop();
+    }
+    backend.Release();
+    session.Wait();
+    ExpectNoLeakedReservations(*engine);
+  }
+
+  // 2. Concurrent multi-thread gatherers racing on the same forced-move chain.
+  {
+    auto engine = MakeTestEngine("puct-dag");
+    ASSERT_TRUE(engine->InsertNode(
+        root.key,
+        {.leaf = {.q = 0.0f}, .moves = {ra8_check}, .priors = {1.0f}}));
+    struct QueuedLeaf {
+      NodeKey key;
+      NodeEval eval;
+      uint64_t fp;
+      std::vector<PathStep> path;
+      std::optional<size_t> two_fold_idx;
+      int two_fold_plies;
+    };
+    class ThreadSafeSink final : public LeafSink {
+     public:
+      LeafSubmitResult SubmitLeaf(const PendingLeaf& leaf,
+                                  NodeEval& eval) override {
+        std::lock_guard lock(mutex_);
+        eval.leaf = {.q = 0.25f, .d = 0.5f, .m = 4.0f};
+        eval.priors.assign(eval.moves.size(), 1.0f / eval.moves.size());
+        leaves.push_back(
+            {.key = leaf.key,
+             .eval = std::move(eval),
+             .fp = MakeReachabilityFingerprint(leaf.history->Last().GetBoard()),
+             .path = {leaf.path.begin(), leaf.path.end()},
+             .two_fold_idx = leaf.first_two_fold_step_index,
+             .two_fold_plies = leaf.two_fold_cycle_plies});
+        return LeafSubmitResult::kQueued;
+      }
+      std::mutex mutex_;
+      std::vector<QueuedLeaf> leaves;
+    };
+
+    ThreadSafeSink sink;
+    Metrics metrics;
+    constexpr int kThreadsCount = 4;
+    std::vector<std::thread> threads;
+    threads.reserve(kThreadsCount);
+    for (int t = 0; t < kThreadsCount; ++t) {
+      threads.emplace_back([&] {
+        auto gatherer = engine->CreateBatchGatherer(root);
+        const BatchGatherConfig config{.target_batch_size = 4,
+                                       .max_out_of_order_count = 8,
+                                       .visit_budget_remaining = 4,
+                                       .max_collision_visits_count = 4};
+        gatherer->GatherBatch(config, sink, metrics);
+      });
+    }
+    for (auto& thread : threads) thread.join();
+
+    LocalMetrics local_metrics(metrics);
+    for (const auto& leaf : sink.leaves) {
+      PublishEvaluatedLeaf(*engine, leaf.key, leaf.eval, leaf.fp, leaf.path,
+                           leaf.two_fold_idx, leaf.two_fold_plies,
+                           local_metrics);
+    }
+    local_metrics.Flush();
+    EXPECT_GE(metrics.forced_moves_bypassed.load(), 2u);
+    ExpectNoLeakedReservations(*engine);
+  }
 }
 
 }  // namespace

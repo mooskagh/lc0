@@ -119,7 +119,7 @@ OptionsParser MakeOptionsParser(
 
 std::unique_ptr<SearchAlgorithm> MakeConfiguredEngine(
     std::string_view name, bool sticky_endgames = false,
-    int history_key_length = 7) {
+    int history_key_length = 7, bool is_bypass_forced_moves = true) {
   const std::string history_len_str = std::to_string(history_key_length);
   OptionsParser parser = MakeOptionsParser(
       {{"CPuct", "1"},
@@ -129,7 +129,8 @@ std::unique_ptr<SearchAlgorithm> MakeConfiguredEngine(
        {"FpuValue", "0"},
        {"MovesLeft", "false"},
        {"StickyEndgames", sticky_endgames ? "true" : "false"},
-       {"HistoryKeyLength", history_len_str}});
+       {"HistoryKeyLength", history_len_str},
+       {"BypassForcedMoves", is_bypass_forced_moves ? "true" : "false"}});
   auto engine = MakeSearchAlgorithm(name);
   engine->Configure(parser.GetOptionsDict(), kMlh);
   return engine;
@@ -1728,8 +1729,12 @@ TEST(Lc5PuctTest, PuctDagRepetitionBackupDoesNotOverwriteSharedEdge) {
     ASSERT_NE(child_rep0_key, child_rep1_key);
     const VisitOrigin p2_origin{.key = p2_key, .history = p2_nonrep_h};
 
+    // Disable forced-move bypass here because the synthetic Ka8/pa7/Pa6 leaf
+    // has only one legal move (Ka8-b8) and this test injects mock values at
+    // that ply directly.
     auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/false,
-                                       /*history_key_length=*/0);
+                                       /*history_key_length=*/0,
+                                       /*is_bypass_forced_moves=*/false);
     Metrics metrics;
     ASSERT_TRUE(engine->InsertNode(
         r0, {.leaf = {.q = 0.0f}, .moves = {w_kg1}, .priors = {1.0f}}));
@@ -1803,7 +1808,8 @@ TEST(Lc5PuctTest, PuctDagRepetitionBackupDoesNotOverwriteSharedEdge) {
                                   .history = parent_nonrep_h};
 
   auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/false,
-                                     /*history_key_length=*/0);
+                                     /*history_key_length=*/0,
+                                     /*is_bypass_forced_moves=*/false);
   Metrics metrics;
   ASSERT_TRUE(engine->InsertNode(
       base_key, {.leaf = {.q = 0.0f}, .moves = {w_kg1}, .priors = {1.0f}}));

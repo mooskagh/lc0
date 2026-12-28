@@ -44,6 +44,7 @@ std::string Metrics::Format(size_t graph_nodes_count,
       << " terminal=" << terminal_visits.load(std::memory_order_relaxed)
       << " proven=" << proven_visits.load(std::memory_order_relaxed)
       << " twofold=" << two_fold_visits.load(std::memory_order_relaxed)
+      << " forced=" << forced_moves_bypassed.load(std::memory_order_relaxed)
       << " active_leaves=" << active_leaves_count
       << " queued_batches=" << queued_batches_count
       << " graph=" << graph_nodes_count

@@ -27,6 +27,7 @@
 
 #pragma once
 
+#include <absl/algorithm/container.h>
 #include <absl/cleanup/cleanup.h>
 #include <absl/container/flat_hash_set.h>
 #include <absl/types/span.h>
@@ -79,7 +80,9 @@ class PolicyAlgorithm final : public SearchAlgorithm {
   void Configure(const OptionsDict& options,
                  const BackendAttributes& backend) override {
     params_ = P::Params::FromOptions(options, backend);
-    const int new_history_key_length = Settings(options).history_key_length();
+    const Settings settings(options);
+    is_bypass_forced_moves_ = settings.is_bypass_forced_moves();
+    const int new_history_key_length = settings.history_key_length();
     if (std::exchange(history_key_length_, new_history_key_length) !=
             new_history_key_length &&
         graph_.Size() > 0) {
@@ -220,6 +223,7 @@ class PolicyAlgorithm final : public SearchAlgorithm {
   GameGraph<P> graph_;
   typename P::Params params_{};
   int history_key_length_ = 0;  // Preceding positions hashed into a NodeKey.
+  bool is_bypass_forced_moves_ = true;
 };
 
 // Reusable per-root multivisit DFS batch gatherer.
@@ -379,6 +383,7 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
 
  private:
   static constexpr int kReservedSearchPlies = 256;
+  static constexpr uint8_t kMaxForcedChainLength = 16;
 
   struct DfsFrame {
     size_t parent_depth = 0;
@@ -387,6 +392,7 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
     int max_limit = std::numeric_limits<int>::max();
     std::optional<typename P::EdgeStats> incoming_edge_stats{};
     TwoFoldContext two_fold{};
+    uint8_t forced_chain_length = 0;
   };
 
   struct CollisionRecord {
@@ -550,6 +556,13 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
     }
 
     NodeEval eval = DetectTerminal(scratch_history_.Last(), is_root);
+    if (algorithm_.is_bypass_forced_moves_ && !is_root &&
+        eval.terminal == TerminalKind::kNonTerminal && eval.moves.size() == 1 &&
+        !two_fold.first_step_index &&
+        frame.forced_chain_length < kMaxForcedChainLength &&
+        TryBypassForcedNode(node_key, eval.moves[0], frame, two_fold, state)) {
+      return;
+    }
     if (eval.terminal == TerminalKind::kNonTerminal) {
       const PendingLeaf pending{
           .key = node_key,
@@ -587,6 +600,72 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
     } else {
       ++state.round_rejections_count;
     }
+  }
+
+  // Attempts to materialize a non-root single-legal-move node without an NN
+  // evaluation and push a child frame to continue descending through its sole
+  // legal move. Returns true if the frame was handled (descended, collided on
+  // an in-flight child, or rejected on concurrent insertion), or false to fall
+  // back to normal NN evaluation (e.g. a cycle back onto an active path key).
+  bool TryBypassForcedNode(NodeKey node_key, Move only_move,
+                           const DfsFrame& frame, TwoFoldContext two_fold,
+                           BatchState& state) {
+    const uint64_t reachability_fp =
+        MakeReachabilityFingerprint(scratch_history_.Last().GetBoard());
+    const int current_history_length = scratch_history_.GetLength();
+    scratch_history_.Reserve(current_history_length + 1);
+    scratch_history_.Append(only_move);
+    const NodeKey child_key =
+        MakeNodeKey(scratch_history_, algorithm_.history_key_length_);
+    scratch_history_.Trim(current_history_length);
+
+    // Never bypass into a cycle back onto the active path.
+    if (child_key == node_key ||
+        absl::c_any_of(full_path_, [child_key](const PathStep& step) {
+          return step.key == child_key;
+        })) {
+      return false;
+    }
+
+    // If the sole child already has an NN eval in flight, collide cleanly on
+    // `full_path_` without creating an unvisited forced node.
+    if (state.leaf_sink.IsInFlight(child_key)) {
+      RecordCollision(full_path_, /*visit_count=*/1,
+                      frame.visit_count == 1
+                          ? UpsizeLimit(frame.visit_count, frame.max_limit,
+                                        state.round_limit)
+                          : 0);
+      state.active_visits_count = 0;
+      return true;
+    }
+
+    // Pre-reserve before inserting so a bad_alloc cannot leak the edge-0
+    // reservation committed by InsertForcedNodeAndReserve.
+    dfs_stack_.reserve(dfs_stack_.size() + 1);
+    if (!algorithm_.graph_.InsertForcedNodeAndReserve(
+            node_key, only_move, reachability_fp, /*reserve_visits_count=*/1)) {
+      ++state.local_metrics.publications_rejected_count;
+      algorithm_.CancelPath(full_path_);
+      state.active_visits_count = 0;
+      ++state.round_rejections_count;
+      return true;
+    }
+
+    ++state.local_metrics.graph_nodes_created_count;
+    ++state.local_metrics.forced_moves_bypassed_count;
+    dfs_stack_.push_back(DfsFrame{
+        .parent_depth = full_path_.size(),
+        .incoming_step =
+            PathStep{.key = node_key, .move = only_move, .edge_index = 0},
+        .visit_count = 1,
+        .max_limit = 1,
+        .incoming_edge_stats = typename P::EdgeStats{},
+        .two_fold = two_fold,
+        .forced_chain_length =
+            static_cast<uint8_t>(frame.forced_chain_length + 1),
+    });
+    state.active_visits_count = 0;
+    return true;
   }
 
   void PushPickedChildren(NodeKey node_key, int node_max_limit,

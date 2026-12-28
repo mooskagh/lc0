@@ -56,6 +56,9 @@ TEST(Lc5SettingsTest, DefaultsResolveAgainstBackend) {
   EXPECT_FLOAT_EQ(resolved.collision_scaling.scaling_power, 1.25f);
   EXPECT_FLOAT_EQ(resolved.max_out_of_order_evals_factor, 2.4f);
   EXPECT_EQ(settings.history_key_length(), 0);
+  EXPECT_TRUE(settings.is_bypass_forced_moves());
+  parser.SetUciOption("BypassForcedMoves", "false");
+  EXPECT_FALSE(Settings(parser.GetOptionsDict()).is_bypass_forced_moves());
 }
 
 TEST(Lc5SettingsTest, CollisionScalingMatchesDagClassicCurve) {
