@@ -85,11 +85,145 @@ struct PuctParams {
   // Use proven bounds in selection, the move choice, early stopping and
   // mate scores. Bounds are tracked either way.
   bool sticky_endgames = false;
+  // Root-only equal-depth horizon-parity drift credit: compensates shallower
+  // root rivals when the current visit leader's Q has drifted upward since it
+  // was at the rival's visit count. Strictly self-zeroing when leader Q is
+  // flat, falling, or already decisively won/lost/drawn.
+  struct DriftParity {
+    float beta = 0.75f;          // 0.0 disables (bit-identical baseline).
+    float max_bonus = 0.15f;     // Cap on added selection credit in Q units.
+    float q_gap_margin = 0.30f;  // Smooth taper to 0 at this leader-rival Q gap.
+
+    bool is_enabled() const {
+      return beta > 0.0f && max_bonus > 0.0f && q_gap_margin > 0.0f;
+    }
+  };
+  DriftParity drift_parity = {};
 
   static void Populate(OptionsParser* options);
   // Moves-left stays off if the backend has no moves-left head.
   static PuctParams FromOptions(const OptionsDict& options,
                                 const BackendAttributes& backend);
+};
+
+// Gatherer-local log-binned Q(N) trajectory tracker for root edges. Adds zero
+// bytes to `Node` or `TriedEdge`, lives strictly on the single gatherer thread,
+// and resets cleanly whenever a new search starts (including on tree reuse).
+class RootDriftTracker {
+ public:
+  static constexpr uint32_t kMinHistoryVisitsCount = 16;
+  static constexpr size_t kHalfOctaveBinsCount = 64;
+
+  void Reset() {
+    edge_histories_.clear();
+    is_last_selection_drift_active_ = false;
+  }
+
+  void ObserveEdge(size_t edge_index, uint32_t visits_count, float q) {
+    if (visits_count < kMinHistoryVisitsCount) return;
+    if (edge_index >= edge_histories_.size()) {
+      edge_histories_.resize(edge_index + 1);
+    }
+    EdgeDriftHistory& history = edge_histories_[edge_index];
+    if (visits_count < history.last_visits_count) {
+      history = EdgeDriftHistory{};
+    }
+    if (visits_count == history.last_visits_count) return;
+    history.last_visits_count = visits_count;
+
+    const size_t bin_index = BinIndexForVisits(visits_count);
+    if (history.bins[bin_index].log2_visits < 0.0f) {
+      history.bins[bin_index] = {
+          .log2_visits = std::log2(static_cast<float>(visits_count)),
+          .q = q,
+      };
+      if (bin_index < history.first_bin_index) {
+        history.first_bin_index = static_cast<uint8_t>(bin_index);
+      }
+      if (bin_index > history.last_bin_index) {
+        history.last_bin_index = static_cast<uint8_t>(bin_index);
+      }
+    }
+  }
+
+  // Returns the edge's linearly interpolated Q (in log2 visits) at
+  // `target_visits_count`, clamping below the earliest recorded sample (so
+  // pre-reuse history never fabricates phantom drift) and returning `current_q`
+  // at or above `current_visits_count`.
+  float InterpolateQAtVisits(size_t edge_index, uint32_t target_visits_count,
+                             uint32_t current_visits_count,
+                             float current_q) const {
+    if (edge_index >= edge_histories_.size() ||
+        target_visits_count >= current_visits_count) {
+      return current_q;
+    }
+    const EdgeDriftHistory& history = edge_histories_[edge_index];
+    if (history.first_bin_index >= kHalfOctaveBinsCount) {
+      return current_q;
+    }
+    const float target_log2 =
+        std::log2(static_cast<float>(std::max<uint32_t>(1, target_visits_count)));
+    const DriftBinSample& first = history.bins[history.first_bin_index];
+    if (target_log2 <= first.log2_visits) {
+      return first.q;
+    }
+    const float current_log2 =
+        std::log2(static_cast<float>(current_visits_count));
+    if (target_log2 >= current_log2) {
+      return current_q;
+    }
+
+    DriftBinSample lo = first;
+    DriftBinSample hi{.log2_visits = current_log2, .q = current_q};
+    for (size_t bin_index = history.first_bin_index + 1;
+         bin_index <= history.last_bin_index; ++bin_index) {
+      const DriftBinSample& sample = history.bins[bin_index];
+      if (sample.log2_visits < 0.0f) continue;
+      if (sample.log2_visits <= target_log2) {
+        lo = sample;
+      } else {
+        hi = sample;
+        break;
+      }
+    }
+
+    const float span = hi.log2_visits - lo.log2_visits;
+    if (span <= 1e-6f) return hi.q;
+    const float t =
+        std::clamp((target_log2 - lo.log2_visits) / span, 0.0f, 1.0f);
+    return lo.q + t * (hi.q - lo.q);
+  }
+
+  bool is_last_selection_drift_active() const {
+    return is_last_selection_drift_active_;
+  }
+  void SetLastSelectionDriftActive(bool is_active) {
+    is_last_selection_drift_active_ = is_active;
+  }
+
+ private:
+  struct DriftBinSample {
+    float log2_visits = -1.0f;  // Negative sentinel for unpopulated bins.
+    float q = 0.0f;
+  };
+
+  struct EdgeDriftHistory {
+    std::array<DriftBinSample, kHalfOctaveBinsCount> bins{};
+    uint8_t first_bin_index = kHalfOctaveBinsCount;
+    uint8_t last_bin_index = 0;
+    uint32_t last_visits_count = 0;
+  };
+
+  static size_t BinIndexForVisits(uint32_t visits_count) {
+    if (visits_count <= 1) return 0;
+    const float log2_n = std::log2(static_cast<float>(visits_count));
+    return std::min<size_t>(
+        kHalfOctaveBinsCount - 1,
+        static_cast<size_t>(std::max(0.0f, std::floor(2.0f * log2_n))));
+  }
+
+  std::vector<EdgeDriftHistory> edge_histories_;
+  bool is_last_selection_drift_active_ = false;
 };
 
 // The WDL and centipawn score that FillThinkingInfo reports for a value.
@@ -172,6 +306,7 @@ struct PuctPolicy {
   }
 
   using BatchEdgePick = lc5::BatchEdgePick<Self>;
+  using RootSelectionState = RootDriftTracker;
 
   // Pure read-only edge selection: distributes `visits_to_distribute` visits
   // across `node`'s edges using completed visits only for `puct_mult` and
@@ -180,11 +315,14 @@ struct PuctPolicy {
   // afterward. Updates `max_limit_io` with the minimum
   // `estimated_visits_to_change_best` along the path (restoring parent's limit
   // on a pure collision that consumes all visits). Populates `picks_out` sorted
-  // by descending `visit_count`.
+  // by descending `visit_count`. When `root_state` is non-null (root frame
+  // only) and `params.drift_parity.is_enabled()`, records root Q(N) history and
+  // applies self-zeroing horizon-parity drift credit to shallower rivals.
   static void PickEdgesForBatch(const Node<Self>& node, const Params& params,
                                 int visits_to_distribute, int& max_limit_io,
                                 uint64_t remaining_playouts,
-                                std::vector<BatchEdgePick>& picks_out);
+                                std::vector<BatchEdgePick>& picks_out,
+                                RootSelectionState* root_state = nullptr);
   // The exact value of a proven node, which a visit backs up instead of
   // descending; nullopt if the node is not proven or StickyEndgames is off.
   static std::optional<VisitValue> GetProvenNodeValue(const Node<Self>& node,
@@ -258,7 +396,7 @@ template <typename Self>
 void PuctPolicy<Self>::PickEdgesForBatch(
     const Node<Self>& node, const Params& params, int visits_to_distribute,
     int& max_limit_io, uint64_t remaining_playouts,
-    std::vector<BatchEdgePick>& picks_out) {
+    std::vector<BatchEdgePick>& picks_out, RootSelectionState* root_state) {
   constexpr uint8_t kUnpicked = std::numeric_limits<uint8_t>::max();
   static_assert(kMaxEdges <= kUnpicked);
   const auto edges = node.edges();
@@ -323,6 +461,102 @@ void PuctPolicy<Self>::PickEdgesForBatch(
     }
   }
 
+  // Root-only horizon-parity drift credit: observe root trajectories and
+  // precompute leader gating once per root selection. Strictly bypassed when
+  // disabled (`beta == 0`) or on non-root nodes (`root_state == nullptr`).
+  const bool is_drift_parity_enabled =
+      root_state != nullptr && params.drift_parity.is_enabled();
+  bool is_drift_credit_eligible = false;
+  size_t drift_leader_index = edge_count;
+  uint32_t drift_leader_visits_count = 0;
+  float drift_leader_q = 0.0f;
+  float drift_leader_sigma = 0.0f;
+  float drift_leader_gate = 0.0f;
+  bool is_any_drift_bonus_applied = false;
+  if (is_drift_parity_enabled) {
+    root_state->SetLastSelectionDriftActive(false);
+    for (size_t i = 0; i < tried_count; ++i) {
+      if (tried[i].stats.visits >= RootDriftTracker::kMinHistoryVisitsCount) {
+        root_state->ObserveEdge(i, tried[i].stats.visits,
+                                StickyQ(tried[i].stats, params));
+      }
+    }
+    const bool is_root_proven =
+        params.sticky_endgames && stats.bounds.Proven();
+    if (!is_root_proven && tried_count >= 2) {
+      drift_leader_index = protected_best_index < edge_count
+                               ? protected_best_index
+                               : GetBestMoveIndex(node, params);
+      if (drift_leader_index < tried_count) {
+        const EdgeStats& leader_stats = tried[drift_leader_index].stats;
+        const bool is_leader_proven =
+            params.sticky_endgames && leader_stats.bounds.Proven();
+        if (!is_leader_proven &&
+            leader_stats.visits >= RootDriftTracker::kMinHistoryVisitsCount) {
+          constexpr float kUncertaintyRef = 0.50f;
+          constexpr float kDecisiveQMax = 0.85f;
+          constexpr float kDecisiveQRamp = 0.25f;
+          drift_leader_visits_count = leader_stats.visits;
+          drift_leader_q = StickyQ(leader_stats, params);
+          const float wdl_var =
+              std::max(0.0f, 1.0f - leader_stats.D() -
+                                 drift_leader_q * drift_leader_q);
+          drift_leader_sigma = std::sqrt(wdl_var);
+          const float uncertainty_gate =
+              std::clamp(drift_leader_sigma / kUncertaintyRef, 0.0f, 1.0f);
+          const float decisive_gate = std::clamp(
+              (kDecisiveQMax - std::abs(drift_leader_q)) / kDecisiveQRamp, 0.0f,
+              1.0f);
+          drift_leader_gate = uncertainty_gate * decisive_gate;
+          is_drift_credit_eligible = drift_leader_gate > 0.0f;
+        }
+      }
+    }
+  }
+
+  const auto compute_drift_bonus = [&](size_t edge_index) -> float {
+    if (!is_drift_credit_eligible || edge_index == drift_leader_index) {
+      return 0.0f;
+    }
+    const EdgeStats& rival_stats = tried[edge_index].stats;
+    if (rival_stats.visits < RootDriftTracker::kMinHistoryVisitsCount ||
+        rival_stats.visits >= drift_leader_visits_count ||
+        (params.sticky_endgames && rival_stats.bounds.Proven())) {
+      return 0.0f;
+    }
+    const float leader_q_at_rival_depth = root_state->InterpolateQAtVisits(
+        drift_leader_index, rival_stats.visits, drift_leader_visits_count,
+        drift_leader_q);
+    const float raw_drift = drift_leader_q - leader_q_at_rival_depth;
+    if (raw_drift <= 0.0f) return 0.0f;
+
+    // Soft-threshold by the finite-sample Monte Carlo noise floor
+    // sigma_leaf * sqrt(1/N_rival - 1/N_leader) + delta_min so normal sampling
+    // jitter on flat/drawn positions produces strictly zero credit.
+    constexpr float kLeafSigmaScale = 0.25f;
+    constexpr float kMinDriftDeadzone = 0.015f;
+    const float inv_sample_diff = std::max(
+        0.0f, 1.0f / static_cast<float>(rival_stats.visits) -
+                  1.0f / static_cast<float>(drift_leader_visits_count));
+    const float noise_floor =
+        kLeafSigmaScale * drift_leader_sigma * std::sqrt(inv_sample_diff) +
+        kMinDriftDeadzone;
+    const float upward_drift = raw_drift - noise_floor;
+    if (upward_drift <= 0.0f) return 0.0f;
+
+    const float rival_q = StickyQ(rival_stats, params);
+    const float q_gap = std::max(0.0f, drift_leader_q - rival_q);
+    const float gap_margin = params.drift_parity.q_gap_margin;
+    if (q_gap >= gap_margin) return 0.0f;
+    const float gap_gate =
+        std::clamp((gap_margin - q_gap) / (0.5f * gap_margin), 0.0f, 1.0f);
+    const float bonus = std::min(
+        params.drift_parity.max_bonus,
+        params.drift_parity.beta * upward_drift * drift_leader_gate * gap_gate);
+    if (bonus > 0.0f) is_any_drift_bonus_applied = true;
+    return bonus;
+  };
+
   std::array<float, kMaxEdges> edge_util;
   std::array<float, kMaxEdges> edge_score;
   std::array<uint32_t, kMaxEdges> edge_started_count;
@@ -371,6 +605,9 @@ void PuctPolicy<Self>::PickEdgesForBatch(
       if (i >= cached_edge_count) {
         if (i < tried_count) {
           edge_util[i] = edge_utility(tried[i]);
+          if (is_drift_credit_eligible) {
+            edge_util[i] += compute_drift_bonus(i);
+          }
           edge_started_count[i] = visits_started(tried[i]);
         } else {
           edge_util[i] = fpu;
@@ -470,6 +707,10 @@ void PuctPolicy<Self>::PickEdgesForBatch(
       edge_started_count[best_index] += started_delta;
       edge_score[best_index] = compute_score(best_index);
     }
+  }
+
+  if (is_drift_parity_enabled && is_any_drift_bonus_applied) {
+    root_state->SetLastSelectionDriftActive(true);
   }
 
   if (picks_out.size() > 1) {

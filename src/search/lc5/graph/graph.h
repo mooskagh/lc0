@@ -103,6 +103,23 @@ struct BatchSelectResult {
   typename P::BackupValue backup{};
 };
 
+// Optional policy-owned per-search root selection state (zero bytes via
+// `[[no_unique_address]]` for policies that do not define one).
+template <typename P>
+struct RootSelectionStateOf {
+  struct Empty {};
+  using type = Empty;
+};
+
+template <typename P>
+  requires requires { typename P::RootSelectionState; }
+struct RootSelectionStateOf<P> {
+  using type = typename P::RootSelectionState;
+};
+
+template <typename P>
+using RootSelectionStateT = typename RootSelectionStateOf<P>::type;
+
 // Contract required of a policy `P` used with `GameGraph<P>`.
 // `Node<P>`, `TriedEdge<P>`, `BatchEdgePick<P>`, and `BatchSelectResult<P>`
 // remain unconstrained so CRTP policy bases (e.g. `PuctPolicy<Self>`) can name
@@ -203,7 +220,8 @@ class GameGraph {
       NodeKey key, const typename P::Params& params, bool is_stop_at_proven,
       const std::optional<typename P::EdgeStats>& incoming_edge_stats,
       uint64_t remaining_playouts, int visits_to_distribute, int& max_limit_io,
-      std::vector<BatchEdgePick<P>>& picks_out);
+      std::vector<BatchEdgePick<P>>& picks_out,
+      RootSelectionStateT<P>* root_state = nullptr);
 
   // O(1) indexed in-flight and backup operations along a gathered path.
   void AddEdgeInFlight(NodeKey key, uint16_t edge_index, uint32_t delta);
@@ -302,7 +320,8 @@ BatchSelectResult<P> GameGraph<P>::SelectEdgesForBatch(
     NodeKey key, const typename P::Params& params, bool is_stop_at_proven,
     const std::optional<typename P::EdgeStats>& incoming_edge_stats,
     uint64_t remaining_playouts, int visits_to_distribute, int& max_limit_io,
-    std::vector<BatchEdgePick<P>>& picks_out) {
+    std::vector<BatchEdgePick<P>>& picks_out,
+    RootSelectionStateT<P>* root_state) {
   auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
   Node* node = FindOrNull(shard.nodes, key);
@@ -324,8 +343,19 @@ BatchSelectResult<P> GameGraph<P>::SelectEdgesForBatch(
               .backup = std::move(*backup)};
     }
   }
-  P::PickEdgesForBatch(std::as_const(*node), params, visits_to_distribute,
-                       max_limit_io, remaining_playouts, picks_out);
+  if constexpr (requires {
+                  P::PickEdgesForBatch(std::as_const(*node), params,
+                                       visits_to_distribute, max_limit_io,
+                                       remaining_playouts, picks_out,
+                                       root_state);
+                }) {
+    P::PickEdgesForBatch(std::as_const(*node), params, visits_to_distribute,
+                         max_limit_io, remaining_playouts, picks_out,
+                         root_state);
+  } else {
+    P::PickEdgesForBatch(std::as_const(*node), params, visits_to_distribute,
+                         max_limit_io, remaining_playouts, picks_out);
+  }
   ApplyBatchReservationsLocked(*node, picks_out);
   return {.status = BatchSelectResult<P>::kEdgesPicked};
 }

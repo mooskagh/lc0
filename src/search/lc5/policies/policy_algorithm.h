@@ -500,7 +500,8 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
         node_key, algorithm_.params_, /*is_stop_at_proven=*/!is_root,
         incoming_edge_stats,
         is_root ? state.config.remaining_playouts : kUnlimitedPlayouts,
-        frame.visit_count, node_max_limit, picked_edges_);
+        frame.visit_count, node_max_limit, picked_edges_,
+        is_root ? &root_state_ : nullptr);
 
     switch (selection.status) {
       case BatchSelectResult<P>::kNodeMissing:
@@ -522,6 +523,16 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
                            /*leaf_steps_count=*/0, two_fold, state);
         return;
       case BatchSelectResult<P>::kEdgesPicked:
+        if (is_root) {
+          ++state.local_metrics.root_selections_count;
+          if constexpr (requires(const RootSelectionStateT<P>& s) {
+                          s.is_last_selection_drift_active();
+                        }) {
+            if (root_state_.is_last_selection_drift_active()) {
+              ++state.local_metrics.root_drift_active_selections_count;
+            }
+          }
+        }
         PushPickedChildren(node_key, node_max_limit, two_fold, state);
         return;
     }
@@ -670,6 +681,7 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
   std::vector<BatchEdgePick<P>> picked_edges_;
   std::vector<CollisionRecord> collisions_;
   std::vector<PathStep> collision_paths_;
+  [[no_unique_address]] RootSelectionStateT<P> root_state_{};
 };
 
 template <SearchPolicy P>

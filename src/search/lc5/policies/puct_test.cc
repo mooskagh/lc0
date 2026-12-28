@@ -242,6 +242,10 @@ TEST(Lc5PuctTest, OptionDefaultsMatchParams) {
   EXPECT_EQ(params.moves_left.quadratic_factor,
             defaults.moves_left.quadratic_factor);
   EXPECT_FALSE(params.sticky_endgames);
+  EXPECT_EQ(params.drift_parity.beta, defaults.drift_parity.beta);
+  EXPECT_EQ(params.drift_parity.max_bonus, defaults.drift_parity.max_bonus);
+  EXPECT_EQ(params.drift_parity.q_gap_margin,
+            defaults.drift_parity.q_gap_margin);
 }
 
 TEST(Lc5PuctTest, OptionsReachParams) {
@@ -252,12 +256,18 @@ TEST(Lc5PuctTest, OptionsReachParams) {
   parser.SetUciOption("MovesLeft", "true");
   parser.SetUciOption("MovesLeftSlope", "0.01");
   parser.SetUciOption("StickyEndgames", "true");
+  parser.SetUciOption("DriftParityBeta", "1.25");
+  parser.SetUciOption("DriftParityMaxBonus", "0.2");
+  parser.SetUciOption("DriftParityQGapMargin", "0.4");
   const auto params = PuctParams::FromOptions(parser.GetOptionsDict(), kMlh);
   EXPECT_EQ(params.cpuct, 3.0f);
   EXPECT_EQ(params.fpu_strategy, FpuStrategy::kAbsolute);
   EXPECT_TRUE(params.moves_left.enabled);
   EXPECT_EQ(params.moves_left.slope, 0.01f);
   EXPECT_TRUE(params.sticky_endgames);
+  EXPECT_FLOAT_EQ(params.drift_parity.beta, 1.25f);
+  EXPECT_FLOAT_EQ(params.drift_parity.max_bonus, 0.2f);
+  EXPECT_FLOAT_EQ(params.drift_parity.q_gap_margin, 0.4f);
   // Without a moves-left head the option has no effect.
   EXPECT_FALSE(
       PuctParams::FromOptions(parser.GetOptionsDict(), MakeAttributes(false))
@@ -2512,6 +2522,415 @@ TEST(Lc5PuctTest, GatherBatchHandlesConcurrentRootBecomingInFlightCleanly) {
   EXPECT_EQ(stats.out_of_order_completed_count, 0u);
   EXPECT_EQ(metrics.collision_events.load(), 0u);
   EXPECT_EQ(metrics.collision_visits.load(), 0u);
+}
+
+TEST(Lc5PuctTest, DriftParityDisabledMatchesBaselineBitIdentically) {
+  auto params_disabled = TestParams();
+  params_disabled.cpuct = 1.0f;
+  params_disabled.drift_parity.beta = 0.0f;
+
+  // Record strong upward Q-drift on edge 0 in a tracker.
+  RootDriftTracker tracker;
+  tracker.ObserveEdge(0, 16, 0.10f);
+  tracker.ObserveEdge(0, 64, 0.16f);
+  tracker.ObserveEdge(0, 256, 0.22f);
+  tracker.ObserveEdge(0, 1024, 0.28f);
+
+  const Node node = MakeNode(
+      {.visits = 1057, .q = 0.27f, .d = 0.40f},
+      {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.3f), MakeEdge(kFileC, 0.2f)},
+      {{.visits = 1024, .q = 0.28f, .d = 0.40f},
+       {.visits = 32, .q = 0.18f, .d = 0.40f}});
+
+  std::vector<TestPolicy::BatchEdgePick> baseline_picks;
+  std::vector<TestPolicy::BatchEdgePick> disabled_picks;
+  int baseline_limit = std::numeric_limits<int>::max();
+  int disabled_limit = std::numeric_limits<int>::max();
+  TestPolicy::PickEdgesForBatch(node, params_disabled,
+                                /*visits_to_distribute=*/16, baseline_limit,
+                                std::numeric_limits<uint64_t>::max(),
+                                baseline_picks, /*root_state=*/nullptr);
+  TestPolicy::PickEdgesForBatch(node, params_disabled,
+                                /*visits_to_distribute=*/16, disabled_limit,
+                                std::numeric_limits<uint64_t>::max(),
+                                disabled_picks, &tracker);
+
+  EXPECT_EQ(disabled_limit, baseline_limit);
+  EXPECT_FALSE(tracker.is_last_selection_drift_active());
+  ASSERT_EQ(disabled_picks.size(), baseline_picks.size());
+  for (size_t i = 0; i < baseline_picks.size(); ++i) {
+    EXPECT_EQ(disabled_picks[i].edge_index, baseline_picks[i].edge_index);
+    EXPECT_EQ(disabled_picks[i].visit_count, baseline_picks[i].visit_count);
+    EXPECT_EQ(disabled_picks[i].kind, baseline_picks[i].kind);
+  }
+}
+
+TEST(Lc5PuctTest, DriftParityCreditsShallowRivalOnUpwardDriftAndDecays) {
+  auto params = TestParams();
+  params.cpuct = 0.5f;
+  params.drift_parity = {.beta = 1.0f, .max_bonus = 0.15f, .q_gap_margin = 0.30f};
+
+  // Leader (edge 0) drifts upward from +0.10 at 16 visits to +0.26 at 1024.
+  RootDriftTracker tracker;
+  tracker.ObserveEdge(0, 16, 0.10f);
+  tracker.ObserveEdge(0, 64, 0.15f);
+  tracker.ObserveEdge(0, 256, 0.20f);
+  tracker.ObserveEdge(0, 1024, 0.26f);
+
+  // Rival (edge 1) at N=32, Q=0.16: without drift credit, leader utility 0.26
+  // easily beats rival (0.16 + 0.5*sqrt(1056)*0.2/33 ~= 0.258). With drift
+  // credit (~+0.135), rival's matched-depth utility (~0.295) overtakes leader.
+  const Node starved_node = MakeNode(
+      {.visits = 1057, .q = 0.25f, .d = 0.40f},
+      {MakeEdge(kFileA, 0.7f), MakeEdge(kFileB, 0.2f), MakeEdge(kFileC, 0.1f)},
+      {{.visits = 1024, .q = 0.26f, .d = 0.40f},
+       {.visits = 32, .q = 0.16f, .d = 0.40f},
+       {.visits = 16, .q = -0.20f, .d = 0.40f}});
+
+  // Baseline (no root_state) stays locked on leader edge 0.
+  EXPECT_EQ(PickOneEdge(starved_node, params), 0u);
+
+  // With drift parity active, rival edge 1 is selected!
+  std::vector<TestPolicy::BatchEdgePick> picks;
+  int max_limit = std::numeric_limits<int>::max();
+  TestPolicy::PickEdgesForBatch(starved_node, params,
+                                /*visits_to_distribute=*/1, max_limit,
+                                std::numeric_limits<uint64_t>::max(), picks,
+                                &tracker);
+  ASSERT_EQ(picks.size(), 1u);
+  EXPECT_EQ(picks[0].edge_index, 1u);
+  EXPECT_TRUE(tracker.is_last_selection_drift_active());
+
+  // Far-behind blunder rival (edge 2, Q=-0.20, gap=0.46 >= q_gap_margin=0.30)
+  // must get strictly zero bonus when it is the only rival.
+  const Node blunder_only = MakeNode(
+      {.visits = 1041, .q = 0.25f, .d = 0.40f},
+      {MakeEdge(kFileA, 0.8f), MakeEdge(kFileB, 0.2f)},
+      {{.visits = 1024, .q = 0.26f, .d = 0.40f},
+       {.visits = 16, .q = -0.20f, .d = 0.40f}});
+  picks.clear();
+  max_limit = std::numeric_limits<int>::max();
+  TestPolicy::PickEdgesForBatch(blunder_only, params,
+                                /*visits_to_distribute=*/1, max_limit,
+                                std::numeric_limits<uint64_t>::max(), picks,
+                                &tracker);
+  EXPECT_EQ(picks[0].edge_index, 0u);
+  EXPECT_FALSE(tracker.is_last_selection_drift_active());
+
+  // Once rival catches up to equal depth (N=1024 == leader's 1024), drift
+  // credit decays strictly to zero and leader edge 0 wins on higher Q.
+  const Node equal_depth = MakeNode(
+      {.visits = 2049, .q = 0.21f, .d = 0.40f},
+      {MakeEdge(kFileA, 0.7f), MakeEdge(kFileB, 0.3f)},
+      {{.visits = 1024, .q = 0.26f, .d = 0.40f},
+       {.visits = 1024, .q = 0.16f, .d = 0.40f}});
+  picks.clear();
+  max_limit = std::numeric_limits<int>::max();
+  TestPolicy::PickEdgesForBatch(equal_depth, params,
+                                /*visits_to_distribute=*/1, max_limit,
+                                std::numeric_limits<uint64_t>::max(), picks,
+                                &tracker);
+  EXPECT_EQ(picks[0].edge_index, 0u);
+  EXPECT_FALSE(tracker.is_last_selection_drift_active());
+}
+
+TEST(Lc5PuctTest, DriftParityStrictlyZeroOnFlatOrFallingLeader) {
+  auto params = TestParams();
+  params.cpuct = 0.5f;
+  params.drift_parity = {.beta = 1.5f, .max_bonus = 0.25f, .q_gap_margin = 0.50f};
+
+  const Node node = MakeNode(
+      {.visits = 1057, .q = 0.15f, .d = 0.40f},
+      {MakeEdge(kFileA, 0.7f), MakeEdge(kFileB, 0.3f)},
+      {{.visits = 1024, .q = 0.15f, .d = 0.40f},
+       {.visits = 32, .q = 0.05f, .d = 0.40f}});
+
+  // Flat trajectory: Q(16) == Q(64) == Q(256) == Q(1024) == 0.15.
+  RootDriftTracker flat_tracker;
+  flat_tracker.ObserveEdge(0, 16, 0.15f);
+  flat_tracker.ObserveEdge(0, 64, 0.15f);
+  flat_tracker.ObserveEdge(0, 256, 0.15f);
+  flat_tracker.ObserveEdge(0, 1024, 0.15f);
+
+  // Falling trajectory: Q(16)=0.30 -> Q(64)=0.25 -> Q(256)=0.20 -> Q(1024)=0.15.
+  RootDriftTracker falling_tracker;
+  falling_tracker.ObserveEdge(0, 16, 0.30f);
+  falling_tracker.ObserveEdge(0, 64, 0.25f);
+  falling_tracker.ObserveEdge(0, 256, 0.20f);
+  falling_tracker.ObserveEdge(0, 1024, 0.15f);
+
+  // Tiny sub-noise-floor jitter (+0.01 total over 16->1024): must stay 0.
+  RootDriftTracker jitter_tracker;
+  jitter_tracker.ObserveEdge(0, 16, 0.14f);
+  jitter_tracker.ObserveEdge(0, 64, 0.145f);
+  jitter_tracker.ObserveEdge(0, 1024, 0.15f);
+
+  std::vector<TestPolicy::BatchEdgePick> base_picks;
+  int base_limit = std::numeric_limits<int>::max();
+  TestPolicy::PickEdgesForBatch(node, params, /*visits_to_distribute=*/16,
+                                base_limit,
+                                std::numeric_limits<uint64_t>::max(),
+                                base_picks, /*root_state=*/nullptr);
+
+  for (RootDriftTracker* tracker :
+       {&flat_tracker, &falling_tracker, &jitter_tracker}) {
+    std::vector<TestPolicy::BatchEdgePick> picks;
+    int max_limit = std::numeric_limits<int>::max();
+    TestPolicy::PickEdgesForBatch(node, params, /*visits_to_distribute=*/16,
+                                  max_limit,
+                                  std::numeric_limits<uint64_t>::max(), picks,
+                                  tracker);
+    EXPECT_FALSE(tracker->is_last_selection_drift_active());
+    EXPECT_EQ(max_limit, base_limit);
+    ASSERT_EQ(picks.size(), base_picks.size());
+    for (size_t i = 0; i < base_picks.size(); ++i) {
+      EXPECT_EQ(picks[i].edge_index, base_picks[i].edge_index);
+      EXPECT_EQ(picks[i].visit_count, base_picks[i].visit_count);
+    }
+  }
+}
+
+TEST(Lc5PuctTest, DriftParityZeroOnDecisiveDrawnProvenAndRespectsSmartPruning) {
+  auto params = TestParams();
+  params.cpuct = 0.5f;
+  params.sticky_endgames = true;
+  params.drift_parity = {.beta = 1.0f, .max_bonus = 0.15f, .q_gap_margin = 0.30f};
+
+  // 1. Decisively winning leader (|Q| >= 0.85): strictly zero credit.
+  {
+    RootDriftTracker tracker;
+    tracker.ObserveEdge(0, 16, 0.70f);
+    tracker.ObserveEdge(0, 1024, 0.90f);
+    const Node winning = MakeNode(
+        {.visits = 1057, .q = 0.89f, .d = 0.05f},
+        {MakeEdge(kFileA, 0.7f), MakeEdge(kFileB, 0.3f)},
+        {{.visits = 1024, .q = 0.90f, .d = 0.05f},
+         {.visits = 32, .q = 0.82f, .d = 0.05f}});
+    std::vector<TestPolicy::BatchEdgePick> picks;
+    int max_limit = std::numeric_limits<int>::max();
+    TestPolicy::PickEdgesForBatch(winning, params, 1, max_limit,
+                                  std::numeric_limits<uint64_t>::max(), picks,
+                                  &tracker);
+    EXPECT_FALSE(tracker.is_last_selection_drift_active());
+  }
+
+  // 2. Dead-drawn leader (D = 1.0, Q = 0.0 -> WDL variance 0): zero credit.
+  {
+    RootDriftTracker tracker;
+    tracker.ObserveEdge(0, 16, -0.10f);
+    tracker.ObserveEdge(0, 1024, 0.0f);
+    const Node drawn = MakeNode(
+        {.visits = 1057, .q = 0.0f, .d = 1.0f},
+        {MakeEdge(kFileA, 0.7f), MakeEdge(kFileB, 0.3f)},
+        {{.visits = 1024, .q = 0.0f, .d = 1.0f},
+         {.visits = 32, .q = -0.05f, .d = 0.95f}});
+    std::vector<TestPolicy::BatchEdgePick> picks;
+    int max_limit = std::numeric_limits<int>::max();
+    TestPolicy::PickEdgesForBatch(drawn, params, 1, max_limit,
+                                  std::numeric_limits<uint64_t>::max(), picks,
+                                  &tracker);
+    EXPECT_FALSE(tracker.is_last_selection_drift_active());
+  }
+
+  // 3. Proven win root / leader under StickyEndgames: strictly zero credit.
+  {
+    RootDriftTracker tracker;
+    tracker.ObserveEdge(0, 16, 0.20f);
+    tracker.ObserveEdge(0, 1024, 0.40f);
+    Node proven_root = MakeNode(
+        {.visits = 1057,
+         .q = 0.40f,
+         .d = 0.20f,
+         .bounds = {.lower = 1, .upper = 1, .plies = 3}},
+        {MakeEdge(kFileA, 0.7f), MakeEdge(kFileB, 0.3f)},
+        {{.visits = 1024,
+          .q = 0.40f,
+          .d = 0.20f,
+          .bounds = {.lower = 1, .upper = 1, .plies = 3}},
+         {.visits = 32, .q = 0.30f, .d = 0.20f}});
+    std::vector<TestPolicy::BatchEdgePick> picks;
+    int max_limit = std::numeric_limits<int>::max();
+    TestPolicy::PickEdgesForBatch(proven_root, params, 1, max_limit,
+                                  std::numeric_limits<uint64_t>::max(), picks,
+                                  &tracker);
+    EXPECT_FALSE(tracker.is_last_selection_drift_active());
+    EXPECT_EQ(picks[0].edge_index, 0u);
+  }
+
+  // 4. Smart pruning interaction: rival within remaining_playouts is rescued by
+  // drift credit; rival outside remaining_playouts is cleanly pruned.
+  {
+    RootDriftTracker tracker;
+    tracker.ObserveEdge(0, 16, 0.10f);
+    tracker.ObserveEdge(0, 64, 0.16f);
+    tracker.ObserveEdge(0, 256, 0.22f);
+    tracker.ObserveEdge(0, 1024, 0.26f);
+    const Node node = MakeNode(
+        {.visits = 1057, .q = 0.25f, .d = 0.40f},
+        {MakeEdge(kFileA, 0.7f), MakeEdge(kFileB, 0.2f),
+         MakeEdge(kFileC, 0.1f)},
+        {{.visits = 1024, .q = 0.26f, .d = 0.40f},
+         {.visits = 32, .q = 0.16f, .d = 0.40f}});
+
+    // Rival gap is 1024 - 32 = 992: with remaining_playouts = 992, rival is
+    // still competitive and gets rescued by horizon-parity credit.
+    std::vector<TestPolicy::BatchEdgePick> picks;
+    int max_limit = std::numeric_limits<int>::max();
+    TestPolicy::PickEdgesForBatch(node, params, 1, max_limit,
+                                  /*remaining_playouts=*/992, picks, &tracker);
+    ASSERT_EQ(picks.size(), 1u);
+    EXPECT_EQ(picks[0].edge_index, 1u);
+    EXPECT_TRUE(tracker.is_last_selection_drift_active());
+
+    // With remaining_playouts = 991, rival cannot catch leader: smart pruning
+    // skips rival and picks leader cleanly without activating drift credit.
+    picks.clear();
+    max_limit = std::numeric_limits<int>::max();
+    TestPolicy::PickEdgesForBatch(node, params, 1, max_limit,
+                                  /*remaining_playouts=*/991, picks, &tracker);
+    ASSERT_EQ(picks.size(), 1u);
+    EXPECT_EQ(picks[0].edge_index, 0u);
+    EXPECT_FALSE(tracker.is_last_selection_drift_active());
+  }
+}
+
+TEST(Lc5PuctTest, DriftParityResetsCleanlyOnConsecutiveMovesAndTreeReuse) {
+  auto make_engine = [](std::string_view beta_str) {
+    OptionsParser parser = MakeOptionsParser(
+        {{"CPuct", "1.0"},
+         {"CPuctBase", "1000"},
+         {"CPuctFactor", "0"},
+         {"FpuStrategy", "absolute"},
+         {"FpuValue", "0.15"},
+         {"MovesLeft", "false"},
+         {"StickyEndgames", "false"},
+         {"HistoryKeyLength", "7"},
+         {"DriftParityBeta", beta_str},
+         {"DriftParityMaxBonus", "0.2"},
+         {"DriftParityQGapMargin", "0.35"}});
+    auto engine = MakeSearchAlgorithm("puct-dag");
+    engine->Configure(parser.GetOptionsDict(), kMlh);
+    return engine;
+  };
+
+  const VisitOrigin root1 = StartOrigin();
+  const Move move_a = M(kFileA, kFileA);
+  const Move move_b = M(kFileB, kFileB);
+  VisitOrigin root2 = root1;
+  root2.history.Append(move_a);
+  root2.key = MakeNodeKey(root2.history, 7);
+  auto child_legal = root2.history.Last().GetBoard().GenerateLegalMoves();
+  absl::c_sort(child_legal,
+               [](Move a, Move b) { return a.raw_data() < b.raw_data(); });
+  const Move reply_a = child_legal[0];
+  const Move reply_b = child_legal[1];
+
+  // Run the exact same upward-drifting synthetic sequence with beta=0 vs
+  // beta=1.2 and verify drift parity gives rival move_b more visits on Move 1,
+  // then resets cleanly on Move 2 (tree reuse at root2) with zero phantom
+  // drift before post-reuse drift occurs.
+  auto run_move1 = [&](SearchAlgorithm& engine, Metrics& metrics,
+                       NodeSummary& summary_out) {
+    ASSERT_TRUE(engine.InsertNode(
+        root1.key, {.leaf = {.q = 0.10f, .d = 0.40f},
+                    .moves = {move_a, move_b},
+                    .priors = {0.60f, 0.40f}}));
+    auto gatherer = engine.CreateBatchGatherer(root1);
+    int move_a_count = 0;
+    for (int step = 0; step < 120; ++step) {
+      RecordingLeafSink sink;
+      gatherer->GatherBatch({.target_batch_size = 1,
+                             .max_out_of_order_count = 1,
+                             .visit_budget_remaining = 1},
+                            sink, metrics);
+      ASSERT_EQ(sink.leaves.size(), 1u);
+      const auto& leaf = sink.leaves[0];
+      ASSERT_EQ(leaf.path.size(), 1u);
+      // Leaf backup is in child's frame (negated for root). Make move_a drift
+      // smoothly upward from +0.08 to +0.28 while move_b stays at +0.16.
+      float root_q = 0.16f;
+      if (leaf.path[0].move == move_a) {
+        ++move_a_count;
+        root_q =
+            std::min(0.28f, 0.08f + 0.004f * static_cast<float>(move_a_count));
+      }
+      BackupLeaf(engine, leaf, {.q = -root_q, .d = 0.40f}, metrics);
+    }
+    summary_out = engine.GetNodeSummary(root1.key);
+  };
+
+  auto base_engine = make_engine("0");
+  auto drift_engine = make_engine("1.2");
+  Metrics base_metrics;
+  Metrics drift_metrics;
+  NodeSummary base_sum;
+  NodeSummary drift_sum;
+  run_move1(*base_engine, base_metrics, base_sum);
+  run_move1(*drift_engine, drift_metrics, drift_sum);
+
+  EXPECT_EQ(base_metrics.root_drift_active_selections.load(), 0u);
+  EXPECT_GT(drift_metrics.root_drift_active_selections.load(), 0u);
+  ASSERT_EQ(base_sum.tried_edges.size(), 2u);
+  ASSERT_EQ(drift_sum.tried_edges.size(), 2u);
+  EXPECT_GT(drift_sum.tried_edges[1].visits, base_sum.tried_edges[1].visits);
+
+  // Move 2 (tree reuse): pre-populate root2 with reused visits (both reply_a
+  // and reply_b >= 8 visits, reply_a leading) before creating root2's gatherer.
+  // On the very first selection after tree reuse, no post-reuse drift has
+  // occurred, so root_drift_active_selections MUST remain 0 (zero stale data
+  // from Move 1 and zero phantom pre-reuse drift).
+  ASSERT_TRUE(drift_engine->InsertNode(
+      root2.key, {.leaf = {.q = 0.15f, .d = 0.40f},
+                  .moves = {reply_a, reply_b},
+                  .priors = {0.60f, 0.40f}}));
+  {
+    auto pre_gatherer = drift_engine->CreateBatchGatherer(root2);
+    Metrics pre_metrics;
+    for (int step = 0; step < 70; ++step) {
+      RecordingLeafSink sink;
+      pre_gatherer->GatherBatch({.target_batch_size = 1,
+                                 .max_out_of_order_count = 1,
+                                 .visit_budget_remaining = 1},
+                                sink, pre_metrics);
+      ASSERT_EQ(sink.leaves.size(), 1u);
+      const float root2_q =
+          sink.leaves[0].path[0].move == reply_a ? 0.20f : 0.16f;
+      BackupLeaf(*drift_engine, sink.leaves[0], {.q = -root2_q, .d = 0.40f},
+                 pre_metrics);
+    }
+    const NodeSummary pre_sum = drift_engine->GetNodeSummary(root2.key);
+    ASSERT_EQ(pre_sum.tried_edges.size(), 2u);
+    ASSERT_GT(pre_sum.tried_edges[0].visits, pre_sum.tried_edges[1].visits);
+    ASSERT_GE(pre_sum.tried_edges[1].visits,
+              RootDriftTracker::kMinHistoryVisitsCount);
+  }
+
+  auto move2_gatherer = drift_engine->CreateBatchGatherer(root2);
+  Metrics move2_metrics;
+  RecordingLeafSink first_reuse_sink;
+  move2_gatherer->GatherBatch({.target_batch_size = 1,
+                               .max_out_of_order_count = 1,
+                               .visit_budget_remaining = 1},
+                              first_reuse_sink, move2_metrics);
+  ASSERT_EQ(first_reuse_sink.leaves.size(), 1u);
+  EXPECT_EQ(move2_metrics.root_drift_active_selections.load(), 0u);
+  // Now feed post-reuse upward drift on reply_a and verify drift credit wakes
+  // up cleanly for root2.
+  BackupLeaf(*drift_engine, first_reuse_sink.leaves[0],
+             {.q = -0.45f, .d = 0.40f}, move2_metrics);
+  for (int step = 0; step < 32; ++step) {
+    RecordingLeafSink sink;
+    move2_gatherer->GatherBatch({.target_batch_size = 1,
+                                 .max_out_of_order_count = 1,
+                                 .visit_budget_remaining = 1},
+                                sink, move2_metrics);
+    ASSERT_EQ(sink.leaves.size(), 1u);
+    const float root2_q =
+        sink.leaves[0].path[0].move == reply_a ? 0.45f : 0.16f;
+    BackupLeaf(*drift_engine, sink.leaves[0], {.q = -root2_q, .d = 0.40f},
+               move2_metrics);
+  }
+  EXPECT_GT(move2_metrics.root_drift_active_selections.load(), 0u);
 }
 
 }  // namespace
