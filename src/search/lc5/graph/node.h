@@ -105,7 +105,9 @@ struct Node {
       for (size_t i = 0; i < edges.size(); ++i) {
         edges[i] = {.move = eval.moves[i], .prior = eval.priors[i]};
       }
-      absl::c_sort(edges, PreferOnTie);
+      absl::c_sort(edges, [](const LegalEdge& a, const LegalEdge& b) {
+        return PreferOnTie(a, b);
+      });
     }
   }
   ~Node() = default;

@@ -79,30 +79,42 @@ struct NodeEval {
   std::vector<float> priors;
 };
 
-// Returns a terminal evaluation, or a non-terminal one populated with legal
-// moves. Draws by rule still have legal moves and are only short-circuited
-// below the root, so the root always has moves to search and play.
-inline NodeEval DetectTerminal(const Position& position, bool is_root) {
-  NodeEval eval;
+// Populates `eval_out` with a terminal evaluation, or a non-terminal one with
+// legal moves, reusing `eval_out`'s vector capacities. Draws by rule still have
+// legal moves and are only short-circuited below the root, so the root always
+// has moves to search and play.
+inline void DetectTerminal(const Position& position, bool is_root,
+                           NodeEval& eval_out) {
+  eval_out.terminal = TerminalKind::kNonTerminal;
+  eval_out.leaf = {};
+  eval_out.moves.clear();
+  eval_out.priors.clear();
   const ChessBoard& board = position.GetBoard();
   MoveList legal = board.GenerateLegalMoves();
   if (legal.empty()) {
-    eval.terminal = board.IsUnderCheck() ? TerminalKind::kCheckmate
-                                         : TerminalKind::kStalemate;
+    eval_out.terminal = board.IsUnderCheck() ? TerminalKind::kCheckmate
+                                             : TerminalKind::kStalemate;
   } else if (!is_root) {
     if (!board.HasMatingMaterial()) {
-      eval.terminal = TerminalKind::kInsufficientMaterial;
+      eval_out.terminal = TerminalKind::kInsufficientMaterial;
     } else if (position.GetRule50Ply() >= 100) {
-      eval.terminal = TerminalKind::kRule50;
+      eval_out.terminal = TerminalKind::kRule50;
     } else if (position.GetRepetitions() >= 2) {
-      eval.terminal = TerminalKind::kRepetition;
+      eval_out.terminal = TerminalKind::kRepetition;
     }
   }
-  if (eval.terminal == TerminalKind::kNonTerminal) {
-    eval.moves = std::move(legal);
+  if (eval_out.terminal == TerminalKind::kNonTerminal) {
+    eval_out.moves = std::move(legal);
   } else {
-    eval.leaf = TerminalValue(eval.terminal);
+    eval_out.leaf = TerminalValue(eval_out.terminal);
   }
+}
+
+// Returns a terminal evaluation, or a non-terminal one populated with legal
+// moves.
+inline NodeEval DetectTerminal(const Position& position, bool is_root) {
+  NodeEval eval;
+  DetectTerminal(position, is_root, eval);
   return eval;
 }
 

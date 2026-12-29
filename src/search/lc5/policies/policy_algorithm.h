@@ -28,6 +28,7 @@
 #pragma once
 
 #include <absl/cleanup/cleanup.h>
+#include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
 
 #include <algorithm>
@@ -269,11 +270,7 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
             full_path_, static_cast<uint32_t>(state.active_visits_count));
       }
       ReleaseRemainingFrames();
-      for (const CollisionRecord& collision : collisions_) {
-        algorithm_.ReleasePathInFlight(
-            CollisionPath(collision),
-            static_cast<uint32_t>(collision.visit_count));
-      }
+      ReleaseCollisions(collisions_);
       dfs_stack_.clear();
       full_path_.clear();
       picked_edges_.clear();
@@ -333,11 +330,7 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
       const std::span round_collisions =
           std::span(collisions_).subspan(collisions_before_count);
       if (state.stats.out_of_order_completed_count > ooo_before_count) {
-        for (const CollisionRecord& collision : round_collisions) {
-          algorithm_.ReleasePathInFlight(
-              CollisionPath(collision),
-              static_cast<uint32_t>(collision.visit_count));
-        }
+        ReleaseCollisions(round_collisions);
         if (collisions_before_count < collisions_.size()) {
           collision_paths_.resize(
               collisions_[collisions_before_count].path_offset);
@@ -429,6 +422,28 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
       assert(!full_path_.empty());
       RecordCollision(full_path_, state.active_visits_count - 1);
       state.active_visits_count = 1;
+    }
+  }
+
+  void ReleaseCollisions(std::span<const CollisionRecord> collisions) {
+    if (collisions.empty()) return;
+    if (collisions.size() == 1) {
+      algorithm_.ReleasePathInFlight(
+          CollisionPath(collisions.front()),
+          static_cast<uint32_t>(collisions.front().visit_count));
+      return;
+    }
+    collision_release_deltas_.clear();
+    for (const CollisionRecord& collision : collisions) {
+      const uint32_t visits = static_cast<uint32_t>(collision.visit_count);
+      if (visits == 0) continue;
+      for (const PathStep& step : CollisionPath(collision)) {
+        collision_release_deltas_[{step.key, step.edge_index}] += visits;
+      }
+    }
+    for (const auto& [edge_key, visits] : collision_release_deltas_) {
+      algorithm_.graph_.ReleaseEdgeInFlight(edge_key.first, edge_key.second,
+                                            visits);
     }
   }
 
@@ -535,8 +550,8 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
     }
     PeelExtraActiveVisits(state);
 
-    NodeEval eval = DetectTerminal(scratch_history_.Last(), is_root);
-    if (eval.terminal == TerminalKind::kNonTerminal) {
+    DetectTerminal(scratch_history_.Last(), is_root, scratch_eval_);
+    if (scratch_eval_.terminal == TerminalKind::kNonTerminal) {
       const PendingLeaf pending{
           .key = node_key,
           .path = full_path_,
@@ -544,7 +559,8 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
           .is_root = is_root,
           .two_fold = two_fold,
       };
-      const LeafSubmitResult result = state.leaf_sink.SubmitLeaf(pending, eval);
+      const LeafSubmitResult result =
+          state.leaf_sink.SubmitLeaf(pending, scratch_eval_);
 
       if (result == LeafSubmitResult::kQueued) {
         state.active_visits_count = 0;
@@ -566,7 +582,7 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
          .reachability_fp =
              MakeReachabilityFingerprint(scratch_history_.Last().GetBoard()),
          .two_fold = two_fold},
-        eval, state.local_metrics);
+        scratch_eval_, state.local_metrics);
     state.active_visits_count = 0;
     if (is_published) {
       ++state.stats.out_of_order_completed_count;
@@ -631,6 +647,9 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
   std::vector<BatchEdgePick<P>> picked_edges_;
   std::vector<CollisionRecord> collisions_;
   std::vector<PathStep> collision_paths_;
+  absl::flat_hash_map<std::pair<NodeKey, uint16_t>, uint32_t>
+      collision_release_deltas_;
+  NodeEval scratch_eval_;
 };
 
 template <SearchPolicy P>
