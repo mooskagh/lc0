@@ -27,21 +27,27 @@
 
 #pragma once
 
+#include <compare>
 #include <cstdint>
 
 #include "utils/fp16_utils.h"
 
 namespace lczero::lc5 {
 
-// A prior stored as IEEE fp16. It keeps about three significant digits and
-// orders non-negative values like float, with subnormals down to about 6e-8.
+// A non-negative prior stored as IEEE fp16. It keeps about three significant
+// digits and orders non-negative values like float, with subnormals down to
+// about 6e-8. Non-positive and NaN inputs canonicalize to 0 so raw `bits`
+// comparison matches float ordering without software fp16 conversion.
 // Converts implicitly from and to float.
 struct PackedPrior {
   uint16_t bits = 0;
 
   PackedPrior() = default;
-  PackedPrior(float prior) : bits(FP32toFP16(prior)) {}
+  PackedPrior(float prior) : bits(prior > 0.0f ? FP32toFP16(prior) : 0) {}
   operator float() const { return FP16toFP32(bits); }
+
+  bool operator==(const PackedPrior& other) const = default;
+  auto operator<=>(const PackedPrior& other) const = default;
 };
 
 }  // namespace lczero::lc5

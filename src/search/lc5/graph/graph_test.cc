@@ -134,6 +134,47 @@ TEST(Lc5GraphTest, PackedPriorRoundsMonotonically) {
   }
 }
 
+TEST(Lc5GraphTest, PackedPriorComparisonMatchesFloatOrderAndCanonicalizes) {
+  // Non-positive and NaN inputs canonicalize to +0.0 (bits == 0).
+  const PackedPrior zero(0.0f);
+  EXPECT_EQ(zero.bits, 0u);
+  EXPECT_EQ(PackedPrior(-0.0f), zero);
+  EXPECT_EQ(PackedPrior(-0.0f).bits, 0u);
+  EXPECT_EQ(PackedPrior(-1e-7f), zero);
+  EXPECT_EQ(PackedPrior(-1.0f), zero);
+  EXPECT_EQ(PackedPrior(std::numeric_limits<float>::quiet_NaN()), zero);
+
+  // Strictly increasing samples spanning zero, subnormals, normals, and 1.0.
+  const std::vector<float> ascending = {
+      0.0f,   1e-7f,  1e-6f,  5e-5f,  6.1e-5f, 1e-4f, 1e-3f,
+      0.01f,  0.1f,   0.25f,  0.5f,   0.75f,   1.0f,
+  };
+  for (size_t i = 0; i < ascending.size(); ++i) {
+    const PackedPrior a(ascending[i]);
+    const float fa = float(a);
+    for (size_t j = 0; j < ascending.size(); ++j) {
+      const PackedPrior b(ascending[j]);
+      const float fb = float(b);
+      EXPECT_EQ(a == b, fa == fb);
+      EXPECT_EQ(a != b, fa != fb);
+      EXPECT_EQ(a < b, fa < fb);
+      EXPECT_EQ(a <= b, fa <= fb);
+      EXPECT_EQ(a > b, fa > fb);
+      EXPECT_EQ(a >= b, fa >= fb);
+    }
+  }
+
+  // Ties (distinct floats quantizing to the same fp16) compare equal and break
+  // ties by ascending move encoding in PreferOnTie.
+  const PackedPrior p1(0.5f);
+  const PackedPrior p2(0.5001f);
+  ASSERT_EQ(p1, p2);
+  const LegalEdge low_move{.move = M(kFileA, kFileA), .prior = p1};
+  const LegalEdge high_move{.move = M(kFileH, kFileH), .prior = p2};
+  EXPECT_TRUE(PreferOnTie(low_move, high_move));
+  EXPECT_FALSE(PreferOnTie(high_move, low_move));
+}
+
 TEST(Lc5ValueTest, PerspectiveAndMeans) {
   VisitValue child{.q = 0.25f, .d = 0.5f, .m = 3.0f};
   VisitValue parent = child.Parent();

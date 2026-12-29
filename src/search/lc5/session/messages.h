@@ -61,22 +61,44 @@ struct GatheredLeaf {
 };
 
 // Whole batch collected by SearchSession and executed by EvalWorkerPool.
-// Recycled across gather iterations to keep `leaves` and `path_steps` storage
-// warm. `leaves` is reserved before the first `AddInput` so `EvalResultPtr`
-// targets stay valid until `computation` is destroyed.
+// Recycled across gather iterations to keep `leaf_slots_` (including each
+// slot's `eval.priors` capacity) and `path_steps` storage warm. `leaf_slots_`
+// is sized before the first `AddInput` so `EvalResultPtr` targets stay valid
+// until `computation` is destroyed.
 struct GatheredBatch {
-  std::vector<GatheredLeaf> leaves{};
+ private:
+  std::vector<GatheredLeaf> leaf_slots_{};
+  size_t leaves_count_ = 0;
+
+ public:
   std::vector<PathStep> path_steps{};
-  // Declared after `leaves` so ~GatheredBatch destroys `computation` while
-  // `EvalResultPtr` targets inside `leaves` remain valid.
+  // Declared after `leaf_slots_` so ~GatheredBatch destroys `computation` while
+  // `EvalResultPtr` targets inside `leaf_slots_` remain valid.
   std::unique_ptr<BackendComputation> computation{};
   bool is_evaluated = false;
 
   void ReserveForLeaves(size_t max_leaves_count) {
-    assert(!computation && leaves.empty());
-    if (leaves.capacity() < max_leaves_count) {
-      leaves.reserve(max_leaves_count);
+    assert(!computation && leaves_count_ == 0);
+    if (leaf_slots_.size() < max_leaves_count) {
+      leaf_slots_.resize(max_leaves_count);
     }
+  }
+
+  bool HasLeaves() const { return leaves_count_ > 0; }
+  size_t leaves_count() const { return leaves_count_; }
+
+  std::span<const GatheredLeaf> Leaves() const {
+    return std::span(leaf_slots_).first(leaves_count_);
+  }
+
+  GatheredLeaf& AcquireLeafSlot() {
+    assert(leaves_count_ < leaf_slots_.size());
+    return leaf_slots_[leaves_count_++];
+  }
+
+  void PopLastLeafSlot() {
+    assert(leaves_count_ > 0);
+    --leaves_count_;
   }
 
   std::span<const PathStep> PathFor(const GatheredLeaf& leaf) const {
@@ -84,10 +106,11 @@ struct GatheredBatch {
   }
 
   void Reset() {
-    // Destroy computation before clearing leaves (`AddInput` borrows pointers
-    // into `leaves` via `EvalResultPtr`).
+    // Destroy computation before reusing leaf slots (`AddInput` borrows
+    // pointers into `leaf_slots_` via `EvalResultPtr`). Keep `leaf_slots_`
+    // alive so inner `eval.priors` capacities stay warm across batches.
     computation.reset();
-    leaves.clear();
+    leaves_count_ = 0;
     path_steps.clear();
     is_evaluated = false;
   }
