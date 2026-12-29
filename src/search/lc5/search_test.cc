@@ -64,6 +64,8 @@ namespace {
 Settings::Resolved TestSettings() {
   return {.eval_threads = 1,
           .minibatch_size = 4,
+          .minibatch_scaling = {.min_size = 16, .ramp_visits = 0},
+          .idling_minimum_work = 0,
           .collision_scaling = {},
           .max_out_of_order_evals_factor = 2.4f};
 }
@@ -2472,6 +2474,264 @@ TEST(Lc5SearchTest, CollisionScalingMatchesDagClassicCurve) {
                                             .scaling_power = 1.0f};
   EXPECT_EQ(negative_start.MaxVisitsFor(0), 1);
   EXPECT_EQ(negative_start.MaxVisitsFor(50), 51);
+}
+
+TEST(Lc5SearchTest, MinibatchScalingCurveAndEdgeCases) {
+  Settings::MinibatchScaling scaling{.min_size = 16, .ramp_visits = 2048};
+  EXPECT_EQ(scaling.TargetSizeFor(170, 0), 16);
+  EXPECT_EQ(scaling.TargetSizeFor(170, 2048), 170);
+  EXPECT_EQ(scaling.TargetSizeFor(170, 100'000), 170);
+  EXPECT_EQ(scaling.TargetSizeFor(170, std::numeric_limits<uint64_t>::max()),
+            170);
+  // Smooth monotonic ramp: at 512 visits (ratio = sqrt(0.25) = 0.5),
+  // 16 + round((170 - 16) * 0.5) = 93.
+  EXPECT_EQ(scaling.TargetSizeFor(170, 512), 93);
+  EXPECT_LT(scaling.TargetSizeFor(170, 100), scaling.TargetSizeFor(170, 512));
+  EXPECT_LT(scaling.TargetSizeFor(170, 512), scaling.TargetSizeFor(170, 1500));
+
+  // ramp_visits <= 0 disables scaling and returns full max_batch_size.
+  Settings::MinibatchScaling disabled{.min_size = 16, .ramp_visits = 0};
+  EXPECT_EQ(disabled.TargetSizeFor(170, 0), 170);
+  EXPECT_EQ(disabled.TargetSizeFor(170, 1), 170);
+  disabled.ramp_visits = -10;
+  EXPECT_EQ(disabled.TargetSizeFor(170, 0), 170);
+
+  // Edge cases: min_size > max_batch_size, non-positive min/max clamp cleanly.
+  EXPECT_EQ(scaling.TargetSizeFor(8, 0), 8);
+  EXPECT_EQ(scaling.TargetSizeFor(8, 100), 8);
+  Settings::MinibatchScaling non_positive_min{.min_size = 0,
+                                              .ramp_visits = 100};
+  EXPECT_EQ(non_positive_min.TargetSizeFor(32, 0), 1);
+  EXPECT_EQ(non_positive_min.TargetSizeFor(0, 0), 1);
+
+  // UCI options parse and resolve cleanly.
+  OptionsParser parser;
+  Settings::Populate(&parser);
+  parser.SetUciOption("MinibatchSize", "128");
+  parser.SetUciOption("MinibatchSizeMin", "24");
+  parser.SetUciOption("MinibatchRampVisits", "1024");
+  parser.SetUciOption("IdlingMinimumWork", "12");
+  Settings parsed(parser.GetOptionsDict());
+  const Settings::Resolved resolved =
+      parsed.Resolve({.has_mlh = true,
+                      .has_wdl = true,
+                      .runs_on_cpu = false,
+                      .suggested_num_search_threads = 1,
+                      .recommended_batch_size = 170,
+                      .maximum_batch_size = 256});
+  EXPECT_EQ(resolved.minibatch_size, 128);
+  EXPECT_EQ(resolved.minibatch_scaling.min_size, 24);
+  EXPECT_EQ(resolved.minibatch_scaling.ramp_visits, 1024);
+  EXPECT_EQ(resolved.idling_minimum_work, 12);
+}
+
+TEST(Lc5SearchTest, AdaptiveMinibatchRampsFromColdStartAndDisablesCleanly) {
+  constexpr std::string_view kWideFen =
+      "kr6/pp6/3Q4/1Q2Q2Q/8/2Q2Q2/1Q4Q1/3RK3 w - - 0 1";
+  constexpr int kMaxBatch = 32;
+  constexpr int64_t kNodes = 200;
+  const auto root = Origin(kWideFen);
+
+  // Enabled adaptive ramp: starts small at cold start and grows to kMaxBatch.
+  {
+    auto engine = MakeTestEngine();
+    ControlledBackend backend(ControlledBackend::Cache::kNone, false,
+                              kMaxBatch);
+    RecordingResponder responder;
+    auto settings = TestSettings();
+    settings.eval_threads = 1;
+    settings.minibatch_size = kMaxBatch;
+    settings.minibatch_scaling = {.min_size = 4, .ramp_visits = 64};
+    settings.collision_scaling.scaling_end = 0;
+
+    SearchSession session(
+        engine.get(), &backend, &responder, settings, TimeManager::MoveBudget{},
+        root, GoParams{.nodes = kNodes}, std::chrono::steady_clock::now());
+    session.Start();
+    session.Wait();
+
+    ExpectIdleFinalOutput(responder, kNodes);
+    ASSERT_GE(backend.batch_sizes.size(), 4u);
+    // Batch 0 materializes the fresh root (1 leaf).
+    EXPECT_EQ(backend.batch_sizes[0], 1u);
+    // Batch 1 starts near min_size, well below kMaxBatch.
+    EXPECT_EQ(backend.batch_sizes[1],
+              static_cast<size_t>(
+                  settings.minibatch_scaling.TargetSizeFor(kMaxBatch, 1)));
+    EXPECT_LT(backend.batch_sizes[1], static_cast<size_t>(kMaxBatch));
+    // Once root_visits >= 64, batches reach full kMaxBatch.
+    EXPECT_EQ(*absl::c_max_element(backend.batch_sizes),
+              static_cast<size_t>(kMaxBatch));
+    // Monotonic non-decreasing up to the penultimate batch (the final batch may
+    // be capped by remaining visit budget).
+    for (size_t i = 1; i + 1 < backend.batch_sizes.size(); ++i) {
+      EXPECT_GE(backend.batch_sizes[i], backend.batch_sizes[i - 1]);
+    }
+    ExpectNoLeakedReservations(*engine);
+  }
+
+  // Disabled adaptive ramp (ramp_visits = 0): matches fixed minibatch_size.
+  {
+    auto engine = MakeTestEngine();
+    ControlledBackend backend(ControlledBackend::Cache::kNone, false,
+                              kMaxBatch);
+    RecordingResponder responder;
+    auto settings = TestSettings();
+    settings.eval_threads = 1;
+    settings.minibatch_size = kMaxBatch;
+    settings.minibatch_scaling = {.min_size = 4, .ramp_visits = 0};
+    settings.collision_scaling.scaling_end = 0;
+
+    SearchSession session(
+        engine.get(), &backend, &responder, settings, TimeManager::MoveBudget{},
+        root, GoParams{.nodes = kNodes}, std::chrono::steady_clock::now());
+    session.Start();
+    session.Wait();
+
+    ExpectIdleFinalOutput(responder, kNodes);
+    ASSERT_GE(backend.batch_sizes.size(), 3u);
+    EXPECT_EQ(backend.batch_sizes[0], 1u);
+    EXPECT_EQ(backend.batch_sizes[1], static_cast<size_t>(kMaxBatch));
+    ExpectNoLeakedReservations(*engine);
+  }
+}
+
+TEST(Lc5SearchTest, IdlingMinimumWorkPreventsPrematureOneLeafFlush) {
+  // Position where White has > 16 legal moves and Ra1-a8+ forces Black's only
+  // reply (Kh8-h7). After a 1-node warm-up materializes Ra1-a8+ with q = 0
+  // (= FPU), DFS round 1 sends all visits down Ra1-a8+, queuing 1 leaf (Kh8-h7)
+  // and colliding with a finite upsize limit (~14), leaving ample collision
+  // budget for round 2. With eval_threads = 2 and evaluators idle,
+  // idling_minimum_work = 0 flushes after round 1 (1 leaf), while
+  // idling_minimum_work = 4 continues into round 2 and gathers >= 4 leaves.
+  const auto root = Origin("7k/6p1/8/5K2/8/8/8/R7 w - - 0 1");
+  const Move check_move =
+      Move::White(Square(kFileA, kRank1), Square(kFileA, kRank8));
+  const auto legal = root.history.Last().GetBoard().GenerateLegalMoves();
+  ASSERT_GE(legal.size(), 16u);
+  std::vector<Move> moves{check_move};
+  for (const Move move : legal) {
+    if (move == check_move) continue;
+    moves.push_back(move);
+    if (moves.size() == 16u) break;
+  }
+  ASSERT_EQ(moves.size(), 16u);
+  std::vector<float> skewed_priors(16, 0.40f / 15.0f);
+  skewed_priors[0] = 0.60f;
+
+  for (const int idling_minimum_work : {0, 4}) {
+    SCOPED_TRACE(idling_minimum_work);
+    auto engine = MakeTestEngine();
+    ASSERT_TRUE(SeedNode(*engine, root.key,
+                         {.moves = moves, .priors = skewed_priors}));
+    // Warm up 1 visit so move 0 (Ra1-a8+) is materialized with q = 0 (= FPU)
+    // and its single legal reply (Kh8-h7).
+    {
+      ControlledBackend warmup_backend;
+      warmup_backend.q = 0.0f;
+      RecordingResponder warmup_responder;
+      SearchSession warmup(engine.get(), &warmup_backend, &warmup_responder,
+                           TestSettings(), TimeManager::MoveBudget{}, root,
+                           GoParams{.nodes = 1},
+                           std::chrono::steady_clock::now());
+      warmup.Start();
+      warmup.Wait();
+    }
+
+    ControlledBackend backend(ControlledBackend::Cache::kNone, /*blocked=*/true,
+                              /*maximum_batch_size=*/16);
+    RecordingResponder responder;
+    auto settings = TestSettings();
+    settings.eval_threads = 2;
+    settings.minibatch_size = 16;
+    settings.idling_minimum_work = idling_minimum_work;
+    settings.collision_scaling = {.max_visits = 100'000, .scaling_end = 0};
+
+    SearchSession session(engine.get(), &backend, &responder, settings,
+                          TimeManager::MoveBudget{}, root, GoParams{.nodes = 16},
+                          std::chrono::steady_clock::now());
+    session.Start();
+    const bool computing = backend.WaitForCompute(1);
+    session.Stop();
+    backend.Release();
+    session.Wait();
+
+    ASSERT_TRUE(computing);
+    ASSERT_FALSE(backend.batch_sizes.empty());
+    if (idling_minimum_work == 0) {
+      EXPECT_EQ(backend.batch_sizes.front(), 1u);
+    } else {
+      EXPECT_GE(backend.batch_sizes.front(),
+                static_cast<size_t>(idling_minimum_work));
+    }
+    ExpectNoLeakedReservations(*engine);
+  }
+}
+
+TEST(Lc5SearchTest, IdlingMinimumWorkExitsCleanlyOnSmallBudgetSingleMoveMate) {
+  auto make_guarded_settings = [] {
+    auto settings = TestSettings();
+    settings.eval_threads = 2;
+    settings.minibatch_size = 16;
+    settings.idling_minimum_work = 16;
+    return settings;
+  };
+
+  // 1. Small node budgets smaller than idling_minimum_work.
+  for (const int64_t nodes : {1, 3}) {
+    SCOPED_TRACE(nodes);
+    auto engine = MakeTestEngine();
+    ControlledBackend backend(ControlledBackend::Cache::kNone, false, 16);
+    RecordingResponder responder;
+    const auto root = Origin();
+    SearchSession session(engine.get(), &backend, &responder,
+                          make_guarded_settings(), TimeManager::MoveBudget{},
+                          root, GoParams{.nodes = nodes},
+                          std::chrono::steady_clock::now());
+    session.Start();
+    session.Wait();
+    ExpectIdleFinalOutput(responder, static_cast<uint64_t>(nodes));
+    ExpectLegalBestmove(responder, root);
+    ExpectNoLeakedReservations(*engine);
+  }
+
+  // 2. Single legal move position (only Kg8 is legal for Black).
+  {
+    auto engine = MakeTestEngine();
+    ControlledBackend backend(ControlledBackend::Cache::kNone, false, 16);
+    RecordingResponder responder;
+    const auto root = Origin("7k/8/6K1/8/8/8/8/R7 b - - 0 1");
+    ASSERT_EQ(root.history.Last().GetBoard().GenerateLegalMoves().size(), 1u);
+    SearchSession session(engine.get(), &backend, &responder,
+                          make_guarded_settings(), TimeManager::MoveBudget{},
+                          root, GoParams{.nodes = 64},
+                          std::chrono::steady_clock::now());
+    session.Start();
+    session.Wait();
+    ExpectFinalOutput(responder, 64);
+    ExpectLegalBestmove(responder, root);
+    ExpectNoLeakedReservations(*engine);
+  }
+
+  // 3. Forced mate in 1 with StickyEndgames enabled.
+  {
+    auto engine = MakeTestEngine("puct", /*sticky_endgames=*/true);
+    ControlledBackend backend(ControlledBackend::Cache::kNone, false, 16);
+    RecordingResponder responder;
+    const auto root = Origin("6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1");
+    const Move mate =
+        Move::White(Square(kFileD, kRank1), Square(kFileD, kRank8));
+    SearchSession session(engine.get(), &backend, &responder,
+                          make_guarded_settings(), TimeManager::MoveBudget{},
+                          root, GoParams{.nodes = 100'000},
+                          std::chrono::steady_clock::now());
+    session.Start();
+    session.Wait();
+    ExpectFinalOutput(responder, 100'000);
+    EXPECT_EQ(responder.bestmoves[0].bestmove, mate);
+    EXPECT_EQ(responder.thinking.back().mate, 1);
+    ExpectNoLeakedReservations(*engine);
+  }
 }
 
 }  // namespace

@@ -70,6 +70,7 @@ struct GatheredBatch {
   // Declared after `leaves` so ~GatheredBatch destroys `computation` while
   // `EvalResultPtr` targets inside `leaves` remain valid.
   std::unique_ptr<BackendComputation> computation{};
+  size_t target_leaves_count = 0;
   bool is_evaluated = false;
 
   void ReserveForLeaves(size_t max_leaves_count) {
@@ -89,6 +90,7 @@ struct GatheredBatch {
     computation.reset();
     leaves.clear();
     path_steps.clear();
+    target_leaves_count = 0;
     is_evaluated = false;
   }
 };

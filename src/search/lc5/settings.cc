@@ -40,6 +40,18 @@ const OptionId kEvalThreads{"eval-threads", "EvalThreads",
                             "Lc5 concurrent backend evaluators."};
 const OptionId kMinibatchSize{"minibatch-size", "MinibatchSize",
                               "Lc5 neural evaluation batch target."};
+const OptionId kMinibatchSizeMin{
+    "minibatch-size-min", "MinibatchSizeMin",
+    "Minimum neural evaluation batch target at cold start when adaptive "
+    "minibatch scaling is enabled."};
+const OptionId kMinibatchRampVisits{
+    "minibatch-ramp-visits", "MinibatchRampVisits",
+    "Root visits at which adaptive minibatch size reaches full MinibatchSize. "
+    "Set to 0 to disable adaptive minibatch scaling."};
+const OptionId kIdlingMinimumWork{
+    "idling-minimum-work", "IdlingMinimumWork",
+    "Minimum queued leaves required before flushing a partial batch early when "
+    "all evaluators are idle. Set to 0 to allow flushing after 1 leaf."};
 const OptionId kHistoryKeyLength{
     "history-key-length", "HistoryKeyLength",
     "History positions beyond current used in Lc5 keys; shorter keys merge "
@@ -88,10 +100,32 @@ int Settings::CollisionScaling::MaxVisitsFor(uint64_t nodes_count) const {
                          1.0f + static_cast<float>(capped_max - 1) * ratio)));
 }
 
+int Settings::MinibatchScaling::TargetSizeFor(
+    int max_batch_size, uint64_t root_visits_count) const {
+  const int capped_max = std::max(1, max_batch_size);
+  if (ramp_visits <= 0 ||
+      root_visits_count >= static_cast<uint64_t>(ramp_visits)) {
+    return capped_max;
+  }
+  const int capped_min = std::clamp(min_size, 1, capped_max);
+  if (capped_min >= capped_max || root_visits_count == 0) {
+    return capped_min;
+  }
+  const float ratio = std::sqrt(static_cast<float>(root_visits_count) /
+                                static_cast<float>(ramp_visits));
+  const int target =
+      capped_min + static_cast<int>(std::round(
+                       static_cast<float>(capped_max - capped_min) * ratio));
+  return std::clamp(target, capped_min, capped_max);
+}
+
 void Settings::Populate(OptionsParser* options) {
   options->Add<IntOption>(kEvalThreads, 0, 128) = 0;
   // Backend maximum is only known when a run starts; Resolve validates it.
   options->Add<IntOption>(kMinibatchSize, 0, 1000000) = 0;
+  options->Add<IntOption>(kMinibatchSizeMin, 1, 1000000) = 16;
+  options->Add<IntOption>(kMinibatchRampVisits, 0, 100'000'000) = 2048;
+  options->Add<IntOption>(kIdlingMinimumWork, 0, 1000000) = 16;
   options->Add<IntOption>(kHistoryKeyLength, 0, 7) = 0;
   options->Add<IntOption>(kMaxCollisionVisits, 1, 100'000'000) = 80'000;
   options->Add<IntOption>(kMaxCollisionVisitsScalingStart, 1, 100'000) = 28;
@@ -108,6 +142,10 @@ Settings::Settings(const OptionsDict& options)
     : configured_{
           .eval_threads = options.Get<int>(kEvalThreads),
           .minibatch_size = options.Get<int>(kMinibatchSize),
+          .minibatch_scaling =
+              {.min_size = options.Get<int>(kMinibatchSizeMin),
+               .ramp_visits = options.Get<int>(kMinibatchRampVisits)},
+          .idling_minimum_work = options.Get<int>(kIdlingMinimumWork),
           .collision_scaling =
               {.max_visits = options.Get<int>(kMaxCollisionVisits),
                .scaling_start =

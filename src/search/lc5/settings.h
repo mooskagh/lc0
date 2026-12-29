@@ -49,9 +49,21 @@ class Settings {
     int MaxVisitsFor(uint64_t nodes_count) const;
   };
 
+  // Square-root minibatch size ramp: starts at `min_size` at cold start and
+  // ramps smoothly to `max_batch_size` at `ramp_visits` (`ramp_visits <= 0`
+  // disables scaling and returns `max_batch_size`).
+  struct MinibatchScaling {
+    int min_size = 16;
+    int ramp_visits = 2048;
+
+    int TargetSizeFor(int max_batch_size, uint64_t root_visits_count) const;
+  };
+
   struct Resolved {
     int eval_threads;    // Concurrent evaluators.
     int minibatch_size;  // Target NN batch size.
+    MinibatchScaling minibatch_scaling;
+    int idling_minimum_work;
     CollisionScaling collision_scaling;
     float max_out_of_order_evals_factor;
   };

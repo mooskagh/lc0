@@ -82,13 +82,15 @@ class SessionLeafSink final : public LeafSink {
                   absl::flat_hash_set<NodeKey>& in_flight_keys,
                   const std::atomic<bool>& is_stopping,
                   const std::atomic<size_t>* active_eval_batches_count,
-                  size_t max_leaves_count, Metrics& metrics)
+                  size_t max_leaves_count, size_t min_idle_flush_leaves_count,
+                  Metrics& metrics)
       : backend_(backend),
         batch_(batch),
         in_flight_keys_(in_flight_keys),
         is_stopping_(is_stopping),
         active_eval_batches_count_(active_eval_batches_count),
         max_leaves_count_(max_leaves_count),
+        min_idle_flush_leaves_count_(min_idle_flush_leaves_count),
         metrics_(metrics) {}
 
   ~SessionLeafSink() override {
@@ -100,7 +102,8 @@ class SessionLeafSink final : public LeafSink {
 
   bool ShouldStopGathering() const override {
     if (is_stopping_.load(std::memory_order_relaxed)) return true;
-    return active_eval_batches_count_ != nullptr && !batch_.leaves.empty() &&
+    return active_eval_batches_count_ != nullptr &&
+           batch_.leaves.size() >= min_idle_flush_leaves_count_ &&
            active_eval_batches_count_->load(std::memory_order_relaxed) == 0;
   }
 
@@ -172,6 +175,7 @@ class SessionLeafSink final : public LeafSink {
   const std::atomic<bool>& is_stopping_;
   const std::atomic<size_t>* const active_eval_batches_count_;
   const size_t max_leaves_count_;
+  const size_t min_idle_flush_leaves_count_;
   Metrics& metrics_;
   uint64_t cache_hits_count_ = 0;
 };
@@ -448,11 +452,16 @@ void SearchSession::RunGathererLoopBlocking() {
     const uint64_t remaining_playouts =
         std::min(visit_budget_remaining,
                  estimated_remaining_playouts_.load(std::memory_order_relaxed));
-    const uint64_t effective_nodes = std::min(
-        root_visits_at_start_ + visits_completed_local_, remaining_playouts);
+    const uint64_t root_visits_count =
+        root_visits_at_start_ + visits_completed_local_;
+    const uint64_t effective_nodes =
+        std::min(root_visits_count, remaining_playouts);
+    const size_t target_batch_size = static_cast<size_t>(
+        settings_.minibatch_scaling.TargetSizeFor(settings_.minibatch_size,
+                                                  root_visits_count));
 
     const BatchGatherConfig gather_config{
-        .target_batch_size = static_cast<size_t>(settings_.minibatch_size),
+        .target_batch_size = target_batch_size,
         .max_out_of_order_count = max_ooo,
         .visit_budget_remaining = visit_budget_remaining,
         .remaining_playouts = remaining_playouts,
@@ -462,7 +471,12 @@ void SearchSession::RunGathererLoopBlocking() {
 
     const size_t max_leaves_count = static_cast<size_t>(std::min<uint64_t>(
         gather_config.target_batch_size, gather_config.visit_budget_remaining));
+    const size_t min_idle_flush_leaves_count = std::min(
+        max_leaves_count,
+        std::max<size_t>(1, static_cast<size_t>(
+                                std::max(0, settings_.idling_minimum_work))));
     if (!staging_batch) staging_batch = AcquireBatch();
+    staging_batch->target_leaves_count = gather_config.target_batch_size;
     BatchGatherStats gather_stats;
     {
       // Scope `leaf_sink` tightly around GatherBatch so
@@ -473,7 +487,8 @@ void SearchSession::RunGathererLoopBlocking() {
                                 settings_.eval_threads > 1
                                     ? &eval_workers_.active_eval_batches_count()
                                     : nullptr,
-                                max_leaves_count, metrics_);
+                                max_leaves_count, min_idle_flush_leaves_count,
+                                metrics_);
       gather_stats = gatherer_->GatherBatch(gather_config, leaf_sink, metrics_);
     }
 
