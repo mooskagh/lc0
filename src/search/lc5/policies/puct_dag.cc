@@ -25,8 +25,11 @@
   Program grant you additional permission to convey the resulting work.
 */
 
+#include <absl/algorithm/container.h>
+
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <optional>
 #include <string_view>
 
@@ -53,8 +56,10 @@ namespace {
 // shared edge.
 struct PuctDag : PuctPolicy<PuctDag> {
   static constexpr std::string_view kName = "puct-dag";
+  static constexpr bool kSupportsImplicitMinimax = true;
 
-  // Sent to the parent during backprop: the node's current mean and bounds.
+  // Sent to the parent during backprop: the node's current mean, bounds, and
+  // confidence-gated implicit-minimax value (negated into parent's frame).
   static BackupValue MakeCurrentBackup(const Node<PuctDag>& node,
                                        float weight = 1.0f,
                                        bool is_repetition = false) {
@@ -65,7 +70,74 @@ struct PuctDag : PuctPolicy<PuctDag> {
         .bounds = stats.bounds.Parent(),
         .child_visits = stats.visits,
         .weight = weight,
+        .minimax_q = -stats.MinimaxQ(),
         .is_repetition = is_repetition};
+  }
+
+  // Computes the node's confidence-gated implicit-minimax value in the node's
+  // own frame over eligible children (`visits >= min_visits`, excluding proven
+  // losses when a non-lost edge exists). Children are ranked by LCB
+  // `M_i - lcb_z * sqrt(max(0, 1 - D_i - Q_i^2) / N_i)` to prevent noisy
+  // low-visit upper-tail samples from hijacking `Q_mm`, while backing up the
+  // winning child's unbiased `M_i` so shallow nodes do not inject systematic
+  // negamax sign bias. Falls back to `stats.Q()` when no child is eligible.
+  static float ComputeNodeMinimaxQ(const Node<PuctDag>& node,
+                                   const Params& params) {
+    const ValueStats& stats = node.stats;
+    if (params.sticky_endgames && stats.bounds.Proven()) {
+      return static_cast<float>(stats.bounds.lower);
+    }
+    const auto clamp_to_bounds = [&](float q) {
+      return params.sticky_endgames
+                 ? std::clamp<float>(q, stats.bounds.lower, stats.bounds.upper)
+                 : q;
+    };
+    const uint32_t min_visits =
+        static_cast<uint32_t>(std::max(1, params.implicit_minimax.min_visits));
+    // Fast path: `stats.visits` includes the node's initial leaf visit, so no
+    // child edge can have `>= min_visits` while `stats.visits <= min_visits`.
+    if (stats.visits <= min_visits) {
+      return clamp_to_bounds(stats.Q());
+    }
+
+    const auto tried = node.tried();
+    const bool exclude_proven_losses =
+        params.sticky_endgames &&
+        (tried.size() < node.edges().size() ||
+         absl::c_any_of(tried, [&](const TriedEdge<PuctDag>& edge) {
+           return !IsProvenLoss(edge.stats, params);
+         }));
+
+    const float lcb_z = params.implicit_minimax.lcb_z;
+    bool has_eligible = false;
+    float best_lcb = -std::numeric_limits<float>::infinity();
+    float best_minimax_q = stats.Q();
+
+    for (const TriedEdge<PuctDag>& edge : tried) {
+      const EdgeStats& es = edge.stats;
+      if (es.visits == 0) continue;
+      if (exclude_proven_losses && IsProvenLoss(es, params)) continue;
+      if (params.sticky_endgames && es.bounds.Proven() &&
+          es.bounds.lower == 1) {
+        return 1.0f;
+      }
+      if (es.visits < min_visits) continue;
+
+      const float mm_q = StickyMinimaxQ(es, params);
+      float lcb = mm_q;
+      if (lcb_z > 0.0f) {
+        const float q = es.Q();
+        const float var = std::max(0.0f, 1.0f - es.D() - q * q);
+        lcb -= lcb_z * std::sqrt(var / static_cast<float>(es.visits));
+      }
+      if (!has_eligible || lcb > best_lcb ||
+          (lcb == best_lcb && mm_q > best_minimax_q)) {
+        has_eligible = true;
+        best_lcb = lcb;
+        best_minimax_q = mm_q;
+      }
+    }
+    return clamp_to_bounds(has_eligible ? best_minimax_q : stats.Q());
   }
 
   // Short-circuits descent at a transposed child whose stats or bounds have
@@ -81,6 +153,9 @@ struct PuctDag : PuctPolicy<PuctDag> {
     constexpr float kQDiffLimit = 0.01f;
     constexpr float kDDiffLimit = 0.01f;
     constexpr float kMDiffLimit = 2.0f;
+    // Two quantized int8 steps (~0.0157 Q) so quantization rounding never
+    // causes spurious divergence refreshes.
+    constexpr int kMinimaxPackedDiffLimit = 2;
 
     if (node.stats.visits == 0) return std::nullopt;
     const float refresh_weight =
@@ -94,12 +169,18 @@ struct PuctDag : PuctPolicy<PuctDag> {
         (node.stats.bounds.Proven() || more_visits) &&
         incoming_edge_stats.bounds.Tighten(current.bounds) !=
             incoming_edge_stats.bounds;
+    const bool diverged_minimax =
+        params.implicit_minimax.alpha > 0.0f && more_visits &&
+        std::abs(static_cast<int>(PackMinimaxQ(current.minimax_q)) -
+                 static_cast<int>(incoming_edge_stats.minimax_q_packed)) >=
+            kMinimaxPackedDiffLimit;
     const bool diverged_value =
         more_visits &&
         (std::abs(current.value.q - incoming_edge_stats.Q()) >= kQDiffLimit ||
          std::abs(current.value.d - incoming_edge_stats.D()) >= kDDiffLimit ||
          std::abs(current.value.m - incoming_edge_stats.M()) >= kMDiffLimit);
-    if (incoming_edge_stats.visits == 0 || tighter_bounds || diverged_value) {
+    if (incoming_edge_stats.visits == 0 || tighter_bounds || diverged_value ||
+        diverged_minimax) {
       return current;
     }
     return std::nullopt;
@@ -125,6 +206,7 @@ struct PuctDag : PuctPolicy<PuctDag> {
                                        const BackupValue& backup,
                                        const Params& params) {
     const bool is_uw_enabled = params.uncertainty_weighting.enabled;
+    const bool is_minimax_enabled = params.implicit_minimax.alpha > 0.0f;
     if (backup.is_repetition ||
         (edge_stats.visits > 0 &&
          backup.child_visits <= std::max<uint32_t>(1, edge_stats.visits / 2))) {
@@ -134,6 +216,21 @@ struct PuctDag : PuctPolicy<PuctDag> {
       } else {
         node.stats.Add(backup.value);
         edge_stats.Add(backup.value);
+      }
+      if (is_minimax_enabled) {
+        if (edge_stats.visits == 1) {
+          edge_stats.SetMinimaxQ(backup.minimax_q);
+        } else {
+          const float old_mm = edge_stats.MinimaxQ();
+          const float frac =
+              is_uw_enabled
+                  ? std::min(1.0f, std::max(1e-6f, backup.weight) /
+                                       std::max(1e-6f,
+                                                edge_stats.EffectiveWeight(
+                                                    true)))
+                  : 1.0f / static_cast<float>(edge_stats.visits);
+          edge_stats.SetMinimaxQ(old_mm + (backup.minimax_q - old_mm) * frac);
+        }
       }
     } else if (!is_uw_enabled) {
       ValueStats& stats = node.stats;
@@ -158,6 +255,9 @@ struct PuctDag : PuctPolicy<PuctDag> {
       edge_stats.q = value.q;
       edge_stats.d = value.d;
       edge_stats.m = value.m;
+      if (is_minimax_enabled) {
+        edge_stats.SetMinimaxQ(backup.minimax_q);
+      }
     } else {
       ValueStats& stats = node.stats;
       const VisitValue& value = backup.value;
@@ -190,8 +290,14 @@ struct PuctDag : PuctPolicy<PuctDag> {
       edge_stats.q = value.q;
       edge_stats.d = value.d;
       edge_stats.m = value.m;
+      if (is_minimax_enabled) {
+        edge_stats.SetMinimaxQ(backup.minimax_q);
+      }
     }
     TightenEdgeBounds(node, edge_stats, backup.bounds);
+    if (is_minimax_enabled) {
+      node.stats.SetMinimaxQ(ComputeNodeMinimaxQ(node, params));
+    }
     return MakeCurrentBackup(node, backup.weight);
   }
 };

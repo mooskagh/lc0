@@ -119,6 +119,18 @@ const OptionId kUncertaintyWeightingCap{
     "uncertainty-weighting-cap", "UncertaintyWeightingCap",
     "Maximum value of uncertainty weighting, also used for non-network "
     "evaluations such as terminals and proven bounds."};
+const OptionId kImplicitMinimaxAlpha{
+    "implicit-minimax-alpha", "ImplicitMinimaxAlpha",
+    "Mixing weight for confidence-gated implicit-minimax Q in PUCT selection "
+    "utility: u = (1 - alpha) * Q + alpha * Q_mm. Set to 0 to disable."};
+const OptionId kImplicitMinimaxMinVisits{
+    "implicit-minimax-min-visits", "ImplicitMinimaxMinVisits",
+    "Minimum child edge visits required before a child is eligible to set a "
+    "node's confidence-gated implicit-minimax value."};
+const OptionId kImplicitMinimaxLcbZ{
+    "implicit-minimax-lcb-z", "ImplicitMinimaxLcbZ",
+    "WDL lower-confidence-bound multiplier used to gate eligible children "
+    "when selecting the implicit-minimax best reply."};
 
 }  // namespace
 
@@ -160,6 +172,10 @@ void PuctParams::Populate(OptionsParser* options) {
   options->Add<FloatOption>(kUncertaintyWeightingScale, 0.0f, 10.0f) = uw.scale;
   options->Add<FloatOption>(kUncertaintyWeightingBase, 0.0f, 10.0f) = uw.base;
   options->Add<FloatOption>(kUncertaintyWeightingCap, 0.0f, 10.0f) = uw.cap;
+  const auto& im = defaults.implicit_minimax;
+  options->Add<FloatOption>(kImplicitMinimaxAlpha, 0.0f, 1.0f) = im.alpha;
+  options->Add<IntOption>(kImplicitMinimaxMinVisits, 1, 10000) = im.min_visits;
+  options->Add<FloatOption>(kImplicitMinimaxLcbZ, 0.0f, 10.0f) = im.lcb_z;
 }
 
 PuctParams PuctParams::FromOptions(const OptionsDict& options,
@@ -189,14 +205,18 @@ PuctParams PuctParams::FromOptions(const OptionsDict& options,
            .min_visits = options.Get<int>(kPriorDampMinVisits),
            .ramp_k = options.Get<float>(kPriorDampRampK),
            .floor = options.Get<float>(kPriorDampFloor)},
-      .uncertainty_weighting = {
-          .enabled = options.Get<bool>(kUseUncertaintyWeighting),
-          .mid_point = options.Get<float>(kUncertaintyWeightingMidPoint),
-          .minus_exponent =
-              options.Get<float>(kUncertaintyWeightingMinusExponent),
-          .scale = options.Get<float>(kUncertaintyWeightingScale),
-          .base = options.Get<float>(kUncertaintyWeightingBase),
-          .cap = options.Get<float>(kUncertaintyWeightingCap)}};
+      .uncertainty_weighting =
+          {.enabled = options.Get<bool>(kUseUncertaintyWeighting),
+           .mid_point = options.Get<float>(kUncertaintyWeightingMidPoint),
+           .minus_exponent =
+               options.Get<float>(kUncertaintyWeightingMinusExponent),
+           .scale = options.Get<float>(kUncertaintyWeightingScale),
+           .base = options.Get<float>(kUncertaintyWeightingBase),
+           .cap = options.Get<float>(kUncertaintyWeightingCap)},
+      .implicit_minimax = {
+          .alpha = options.Get<float>(kImplicitMinimaxAlpha),
+          .min_visits = options.Get<int>(kImplicitMinimaxMinVisits),
+          .lcb_z = options.Get<float>(kImplicitMinimaxLcbZ)}};
 }
 
 float PuctParams::MovesLeft::Utility(float child_m, float node_m,

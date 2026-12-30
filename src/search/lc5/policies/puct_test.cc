@@ -293,6 +293,10 @@ TEST(Lc5PuctTest, OptionDefaultsMatchParams) {
             defaults.uncertainty_weighting.base);
   EXPECT_EQ(params.uncertainty_weighting.cap,
             defaults.uncertainty_weighting.cap);
+  EXPECT_EQ(params.implicit_minimax.alpha, defaults.implicit_minimax.alpha);
+  EXPECT_EQ(params.implicit_minimax.min_visits,
+            defaults.implicit_minimax.min_visits);
+  EXPECT_EQ(params.implicit_minimax.lcb_z, defaults.implicit_minimax.lcb_z);
 }
 
 TEST(Lc5PuctTest, OptionsReachParams) {
@@ -314,6 +318,9 @@ TEST(Lc5PuctTest, OptionsReachParams) {
   parser.SetUciOption("UncertaintyWeightingScale", "0.8");
   parser.SetUciOption("UncertaintyWeightingBase", "0.4");
   parser.SetUciOption("UncertaintyWeightingCap", "1.5");
+  parser.SetUciOption("ImplicitMinimaxAlpha", "0.25");
+  parser.SetUciOption("ImplicitMinimaxMinVisits", "24");
+  parser.SetUciOption("ImplicitMinimaxLcbZ", "2.0");
   const auto params = PuctParams::FromOptions(parser.GetOptionsDict(), kMlh);
   EXPECT_EQ(params.cpuct, 3.0f);
   EXPECT_EQ(params.fpu_strategy, FpuStrategy::kAbsolute);
@@ -331,6 +338,9 @@ TEST(Lc5PuctTest, OptionsReachParams) {
   EXPECT_FLOAT_EQ(params.uncertainty_weighting.scale, 0.8f);
   EXPECT_FLOAT_EQ(params.uncertainty_weighting.base, 0.4f);
   EXPECT_FLOAT_EQ(params.uncertainty_weighting.cap, 1.5f);
+  EXPECT_EQ(params.implicit_minimax.alpha, 0.25f);
+  EXPECT_EQ(params.implicit_minimax.min_visits, 24);
+  EXPECT_EQ(params.implicit_minimax.lcb_z, 2.0f);
   // Without a moves-left head the option has no effect.
   EXPECT_FALSE(
       PuctParams::FromOptions(parser.GetOptionsDict(), MakeAttributes(false))
@@ -3420,6 +3430,413 @@ TEST(Lc5PuctTest, UncertaintyWeightingMakeNodeSummaryMinPlayoutsToOvertake) {
   const NodeSummary locked_off =
       TestPolicy::MakeNodeSummary(locked, no_uw_params);
   EXPECT_EQ(locked_off.min_playouts_to_overtake_best, 200u);
+}
+
+TEST(Lc5PuctTest, PackMinimaxQIsSymmetricBoundedAndNanSafe) {
+  static_assert(sizeof(ValueStats) == 24);
+  EXPECT_EQ(PackMinimaxQ(0.0f), 0);
+  EXPECT_EQ(PackMinimaxQ(1.0f), 127);
+  EXPECT_EQ(PackMinimaxQ(-1.0f), -127);
+  EXPECT_FLOAT_EQ(UnpackMinimaxQ(PackMinimaxQ(0.0f)), 0.0f);
+  EXPECT_FLOAT_EQ(UnpackMinimaxQ(PackMinimaxQ(1.0f)), 1.0f);
+  EXPECT_FLOAT_EQ(UnpackMinimaxQ(PackMinimaxQ(-1.0f)), -1.0f);
+
+  EXPECT_EQ(PackMinimaxQ(2.5f), 127);
+  EXPECT_EQ(PackMinimaxQ(-2.5f), -127);
+  EXPECT_EQ(PackMinimaxQ(std::numeric_limits<float>::infinity()), 127);
+  EXPECT_EQ(PackMinimaxQ(-std::numeric_limits<float>::infinity()), -127);
+  EXPECT_EQ(PackMinimaxQ(std::numeric_limits<float>::quiet_NaN()), 0);
+
+  for (int i = -100; i <= 100; ++i) {
+    const float q = static_cast<float>(i) * 0.01f;
+    EXPECT_EQ(PackMinimaxQ(-q), -PackMinimaxQ(q));
+    EXPECT_NEAR(UnpackMinimaxQ(PackMinimaxQ(q)), q, 0.005f);
+  }
+}
+
+TEST(Lc5PuctTest, ImplicitMinimaxPropagatesRefutationInTensOfVisits) {
+  // 2-ply tactical refutation test through the public SearchAlgorithm API:
+  //   root (White): move_a -> child_a (Black), move_b -> child_b (White -0.35)
+  //   child_a (Black): reply_quiet -> Black +0.20 (White -0.20),
+  //                    reply_refute -> Black +0.90 (White -0.90).
+  // With FpuValue = 0.0 and CPuct = 0.05:
+  //   - At root, both move_a (-0.20) and move_b (-0.35) are < 0.0, so both get
+  //     visited.
+  //   - At child_a, reply_quiet (+0.20) > 0.0 accumulates ~70+ visits before
+  //     reply_refute is explored and receives 20 visits at +0.90.
+  //   - child_a's mean White Q is still > -0.32 (beating move_b's -0.35), so
+  //     with ImplicitMinimaxAlpha = 0.0 root keeps picking move_a.
+  //   - With ImplicitMinimaxAlpha = 0.25, child_a's Q_mm flips to +0.90
+  //     (White -0.90), dropping move_a's utility below -0.35 so root pivots
+  //     immediately to move_b while mean wl stays untouched.
+  const auto run_scenario = [](std::string_view alpha_str) {
+    OptionsParser parser =
+        MakeOptionsParser({{"CPuct", "0.05"},
+                           {"CPuctBase", "100"},
+                           {"CPuctFactor", "0"},
+                           {"FpuStrategy", "absolute"},
+                           {"FpuValue", "0.0"},
+                           {"MovesLeft", "false"},
+                           {"StickyEndgames", "false"},
+                           {"PriorDampBeta", "0"},
+                           {"ImplicitMinimaxAlpha", alpha_str},
+                           {"ImplicitMinimaxMinVisits", "16"},
+                           {"ImplicitMinimaxLcbZ", "1.5"},
+                           {"HistoryKeyLength", "7"}});
+    auto engine = MakeSearchAlgorithm("puct-dag");
+    engine->Configure(parser.GetOptionsDict(), kMlh);
+
+    const VisitOrigin root = StartOrigin(/*history_key_length=*/7);
+    const Move move_a = Move::White({kFileE, kRank2}, {kFileE, kRank4});
+    const Move move_b = Move::White({kFileD, kRank2}, {kFileD, kRank4});
+
+    PositionHistory child_a_h = root.history;
+    child_a_h.Append(move_a);
+    const NodeKey child_a_key = MakeNodeKey(child_a_h, 7);
+    const VisitOrigin child_a_origin{.key = child_a_key, .history = child_a_h};
+
+    auto child_a_legal = child_a_h.Last().GetBoard().GenerateLegalMoves();
+    absl::c_sort(child_a_legal,
+                 [](Move a, Move b) { return a.raw_data() < b.raw_data(); });
+    const Move reply_quiet = child_a_legal[0];
+    const Move reply_refute = child_a_legal[1];
+
+    PositionHistory child_b_h = root.history;
+    child_b_h.Append(move_b);
+    const NodeKey child_b_key = MakeNodeKey(child_b_h, 7);
+    auto child_b_legal = child_b_h.Last().GetBoard().GenerateLegalMoves();
+    const Move child_b_reply = child_b_legal[0];
+
+    EXPECT_TRUE(SeedNode(*engine, root.key,
+                         {.leaf = {.q = -0.20f, .d = 0.4f, .m = 30.0f},
+                          .moves = {move_a, move_b},
+                          .priors = {0.51f, 0.49f}}));
+    EXPECT_TRUE(SeedNode(*engine, child_a_key,
+                         {.leaf = {.q = 0.20f, .d = 0.4f, .m = 29.0f},
+                          .moves = {reply_quiet, reply_refute},
+                          .priors = {0.51f, 0.49f}}));
+    EXPECT_TRUE(SeedNode(*engine, child_b_key,
+                         {.leaf = {.q = 0.40f, .d = 0.4f, .m = 29.0f},
+                          .moves = {child_b_reply},
+                          .priors = {1.0f}}));
+
+    Metrics metrics;
+    // Sync both move_a (-0.20) and move_b (-0.40) on root.
+    for (int i = 0; i < 6; ++i) {
+      const auto batch = GatherOne(*engine, root, metrics);
+      if (batch.leaves.empty()) continue;
+      const auto& leaf = batch.leaves[0];
+      const float white_q = (leaf.path[0].move == move_a) ? -0.20f : -0.40f;
+      EXPECT_TRUE(PublishLeafValue(
+          *engine, leaf,
+          ValueForLeafDepth({.q = white_q, .d = 0.4f, .m = 28.0f},
+                            leaf.path.size()),
+          metrics));
+    }
+
+    // Drive visits at child_a until reply_quiet has >= 65 visits at Black +0.20
+    // and reply_refute has 20 visits at Black +0.90, D = 0.05.
+    int refute_visits_count = 0;
+    for (int i = 0; i < 200 && refute_visits_count < 20; ++i) {
+      const auto batch = GatherOne(*engine, child_a_origin, metrics);
+      if (batch.leaves.empty()) continue;
+      const auto& leaf = batch.leaves[0];
+      const bool is_refute = leaf.path[0].move == reply_refute;
+      if (is_refute) ++refute_visits_count;
+      EXPECT_TRUE(PublishLeafValue(
+          *engine, leaf,
+          ValueForLeafDepth({.q = is_refute ? 0.90f : 0.20f,
+                             .d = is_refute ? 0.05f : 0.40f,
+                             .m = 28.0f},
+                            leaf.path.size()),
+          metrics));
+    }
+    EXPECT_EQ(refute_visits_count, 20);
+
+    // Refresh root's cached edge stats for child_a until a real leaf is picked.
+    for (int i = 0; i < 8; ++i) {
+      const auto batch = GatherOne(*engine, root, metrics);
+      if (!batch.leaves.empty()) {
+        const Move picked = batch.leaves[0].path[0].move;
+        engine->CancelPath(batch.leaves[0].path);
+        return std::pair{picked, engine->GetNodeSummary(root.key)};
+      }
+    }
+    ADD_FAILURE() << "Expected root gather to select a leaf";
+    return std::pair{move_a, engine->GetNodeSummary(root.key)};
+  };
+
+  const Move move_a = Move::White({kFileE, kRank2}, {kFileE, kRank4});
+  const Move move_b = Move::White({kFileD, kRank2}, {kFileD, kRank4});
+
+  const auto [baseline_pick, baseline_summary] = run_scenario("0.0");
+  const auto [minimax_pick, minimax_summary] = run_scenario("0.25");
+
+  // Both runs leave child_a's mean White Q > -0.40 (move_b's Q).
+  ASSERT_GE(baseline_summary.tried_edges.size(), 2u);
+  ASSERT_GE(minimax_summary.tried_edges.size(), 2u);
+  EXPECT_GT(baseline_summary.tried_edges[0].wl, -0.38f);
+  EXPECT_GT(minimax_summary.tried_edges[0].wl, -0.38f);
+
+  // Pure mean (alpha=0) still picks refuted move_a; implicit minimax pivots
+  // immediately to safe move_b.
+  EXPECT_EQ(baseline_pick, move_a);
+  EXPECT_EQ(minimax_pick, move_b);
+}
+
+TEST(Lc5PuctTest, ImplicitMinimaxGatesNoisyChildrenByMinVisitsAndLcb) {
+  // Verify two winner's-curse guards on child_a (Black):
+  //   1. A noisy child with visits < min_visits cannot hijack Q_mm.
+  //   2. A noisy child with visits == min_visits (16) and high WDL variance
+  //      (Q=+0.30, D=0.0 -> LCB = 0.30 - 2.0*sqrt(0.91/16) = -0.177) cannot
+  //      beat a stable sibling (N=100, Q=+0.10, D=0.5 -> LCB = -0.040) when
+  //      lcb_z = 2.0, whereas with lcb_z = 0.0 it hijacks Q_mm to +0.30.
+  const auto run_lcb_check = [](int noisy_visits_count,
+                                std::string_view lcb_z_str) {
+    // Note: FpuValue = 0.05 is above root's move_a (-0.10) and move_b (-0.15)
+    // so both root moves are visited, and below reply_stable (+0.10) so
+    // reply_stable accumulates ~87 visits before reply_noisy is explored.
+    OptionsParser parser =
+        MakeOptionsParser({{"CPuct", "0.011"},
+                           {"CPuctBase", "100"},
+                           {"CPuctFactor", "0"},
+                           {"FpuStrategy", "absolute"},
+                           {"FpuValue", "0.05"},
+                           {"MovesLeft", "false"},
+                           {"StickyEndgames", "false"},
+                           {"PriorDampBeta", "0"},
+                           {"ImplicitMinimaxAlpha", "0.50"},
+                           {"ImplicitMinimaxMinVisits", "16"},
+                           {"ImplicitMinimaxLcbZ", lcb_z_str},
+                           {"HistoryKeyLength", "7"}});
+    auto engine = MakeSearchAlgorithm("puct-dag");
+    engine->Configure(parser.GetOptionsDict(), kMlh);
+
+    const VisitOrigin root = StartOrigin(/*history_key_length=*/7);
+    const Move move_a = Move::White({kFileE, kRank2}, {kFileE, kRank4});
+    const Move move_b = Move::White({kFileD, kRank2}, {kFileD, kRank4});
+
+    PositionHistory child_a_h = root.history;
+    child_a_h.Append(move_a);
+    const NodeKey child_a_key = MakeNodeKey(child_a_h, 7);
+    const VisitOrigin child_a_origin{.key = child_a_key, .history = child_a_h};
+    auto child_a_legal = child_a_h.Last().GetBoard().GenerateLegalMoves();
+    absl::c_sort(child_a_legal,
+                 [](Move a, Move b) { return a.raw_data() < b.raw_data(); });
+    const Move reply_stable = child_a_legal[0];
+    const Move reply_noisy = child_a_legal[1];
+
+    PositionHistory child_b_h = root.history;
+    child_b_h.Append(move_b);
+    const NodeKey child_b_key = MakeNodeKey(child_b_h, 7);
+    auto child_b_legal = child_b_h.Last().GetBoard().GenerateLegalMoves();
+    const Move child_b_reply = child_b_legal[0];
+
+    EXPECT_TRUE(SeedNode(*engine, root.key,
+                         {.leaf = {.q = -0.10f, .d = 0.5f, .m = 30.0f},
+                          .moves = {move_a, move_b},
+                          .priors = {0.51f, 0.49f}}));
+    EXPECT_TRUE(SeedNode(*engine, child_a_key,
+                         {.leaf = {.q = 0.10f, .d = 0.5f, .m = 29.0f},
+                          .moves = {reply_stable, reply_noisy},
+                          .priors = {0.5f, 0.5f}}));
+    EXPECT_TRUE(SeedNode(*engine, child_b_key,
+                         {.leaf = {.q = 0.15f, .d = 0.5f, .m = 29.0f},
+                          .moves = {child_b_reply},
+                          .priors = {1.0f}}));
+
+    Metrics metrics;
+    for (int i = 0; i < 4; ++i) {
+      const auto batch = GatherOne(*engine, root, metrics);
+      if (!batch.leaves.empty()) {
+        const auto& leaf = batch.leaves[0];
+        const float white_q = (leaf.path[0].move == move_a) ? -0.10f : -0.15f;
+        EXPECT_TRUE(PublishLeafValue(
+            *engine, leaf,
+            ValueForLeafDepth({.q = white_q, .d = 0.5f, .m = 28.0f},
+                              leaf.path.size()),
+            metrics));
+      }
+    }
+
+    int stable_done = 0;
+    int noisy_done = 0;
+    while (stable_done < 100) {
+      const auto batch = GatherOne(*engine, child_a_origin, metrics);
+      if (batch.leaves.empty()) continue;
+      const auto& leaf = batch.leaves[0];
+      if (leaf.path[0].move == reply_stable) {
+        ++stable_done;
+        EXPECT_TRUE(PublishLeafValue(
+            *engine, leaf,
+            ValueForLeafDepth({.q = 0.10f, .d = 0.5f, .m = 28.0f},
+                              leaf.path.size()),
+            metrics));
+      } else {
+        ++noisy_done;
+        EXPECT_TRUE(PublishLeafValue(
+            *engine, leaf,
+            ValueForLeafDepth({.q = 0.30f, .d = 0.0f, .m = 28.0f},
+                              leaf.path.size()),
+            metrics));
+        if (noisy_done >= noisy_visits_count) break;
+      }
+    }
+    while (noisy_done < noisy_visits_count) {
+      const auto batch = GatherOne(*engine, child_a_origin, metrics);
+      if (batch.leaves.empty()) continue;
+      const auto& leaf = batch.leaves[0];
+      const bool is_noisy = leaf.path[0].move == reply_noisy;
+      if (is_noisy) ++noisy_done;
+      EXPECT_TRUE(PublishLeafValue(
+          *engine, leaf,
+          ValueForLeafDepth({.q = is_noisy ? 0.30f : 0.10f,
+                             .d = is_noisy ? 0.0f : 0.5f,
+                             .m = 28.0f},
+                            leaf.path.size()),
+          metrics));
+    }
+
+    for (int i = 0; i < 8; ++i) {
+      const auto batch = GatherOne(*engine, root, metrics);
+      if (!batch.leaves.empty()) {
+        const Move picked = batch.leaves[0].path[0].move;
+        engine->CancelPath(batch.leaves[0].path);
+        return picked;
+      }
+    }
+    ADD_FAILURE() << "Expected root gather to select a leaf";
+    return move_a;
+  };
+
+  const Move move_a = Move::White({kFileE, kRank2}, {kFileE, kRank4});
+  const Move move_b = Move::White({kFileD, kRank2}, {kFileD, kRank4});
+
+  // Guard 1: 1-visit and 10-visit noisy child below min_visits=16 cannot
+  // hijack Q_mm even with lcb_z=0.0 -> root keeps move_a.
+  EXPECT_EQ(run_lcb_check(/*noisy_visits_count=*/1, "0.0"), move_a);
+  EXPECT_EQ(run_lcb_check(/*noisy_visits_count=*/10, "0.0"), move_a);
+
+  // Guard 2: 16-visit noisy child (D=0.0, high variance) is blocked by
+  // lcb_z=2.0 -> root keeps move_a; without LCB (lcb_z=0.0) it hijacks Q_mm
+  // and flips root to move_b.
+  EXPECT_EQ(run_lcb_check(/*noisy_visits_count=*/16, "2.0"), move_a);
+  EXPECT_EQ(run_lcb_check(/*noisy_visits_count=*/16, "0.0"), move_b);
+}
+
+TEST(Lc5PuctTest, ImplicitMinimaxRefreshesTransposedParentOnMinimaxDivergence) {
+  // Classic chess transposition with history_key_length = 0:
+  //   Path A: 1. Nf3 Nf6 2. Nc3 -> transposed_node (Black to move)
+  //   Path B: 1. Nc3 Nf6 2. Nf3 -> same transposed_node.
+  // Give transposed_node 200 visits on a quiet reply (Black -0.20), then 20
+  // visits on a refutation reply (Black +0.80) so Q_mm jumps by ~1.0. Verify
+  // that descending Path B triggers a DAG divergence OOO refresh and that a
+  // second visit descends cleanly (idempotent, no spin loop).
+  OptionsParser parser =
+      MakeOptionsParser({{"CPuct", "0.05"},
+                         {"CPuctBase", "100"},
+                         {"CPuctFactor", "0"},
+                         {"FpuStrategy", "absolute"},
+                         {"FpuValue", "0.0"},
+                         {"MovesLeft", "false"},
+                         {"StickyEndgames", "false"},
+                         {"PriorDampBeta", "0"},
+                         {"ImplicitMinimaxAlpha", "0.15"},
+                         {"ImplicitMinimaxMinVisits", "16"},
+                         {"ImplicitMinimaxLcbZ", "1.5"},
+                         {"HistoryKeyLength", "0"}});
+  auto engine = MakeSearchAlgorithm("puct-dag");
+  engine->Configure(parser.GetOptionsDict(), kMlh);
+
+  const VisitOrigin root = StartOrigin(/*history_key_length=*/0);
+  const Move w_nf3 = Move::White({kFileG, kRank1}, {kFileF, kRank3});
+  const Move w_nc3 = Move::White({kFileB, kRank1}, {kFileC, kRank3});
+  const Move b_nf6 = Move::White({kFileG, kRank1}, {kFileF, kRank3});
+
+  PositionHistory path_a1 = root.history;
+  path_a1.Append(w_nf3);
+  const NodeKey a1_key = MakeNodeKey(path_a1, 0);
+  PositionHistory path_a2 = path_a1;
+  path_a2.Append(b_nf6);
+  const NodeKey a2_key = MakeNodeKey(path_a2, 0);
+  PositionHistory path_a3 = path_a2;
+  path_a3.Append(w_nc3);
+  const NodeKey transposed_key = MakeNodeKey(path_a3, 0);
+
+  PositionHistory path_b1 = root.history;
+  path_b1.Append(w_nc3);
+  const NodeKey b1_key = MakeNodeKey(path_b1, 0);
+  PositionHistory path_b2 = path_b1;
+  path_b2.Append(b_nf6);
+  const NodeKey b2_key = MakeNodeKey(path_b2, 0);
+  PositionHistory path_b3 = path_b2;
+  path_b3.Append(w_nf3);
+  ASSERT_EQ(MakeNodeKey(path_b3, 0), transposed_key);
+
+  // Irreversible Black pawn pushes (in Black's flipped side-to-move frame:
+  // rank 2 -> rank 4) so leaves below transposed_node do not accidentally
+  // transpose back into existing nodes.
+  const Move reply_quiet = Move::White({kFileA, kRank2}, {kFileA, kRank4});
+  const Move reply_refute = Move::White({kFileH, kRank2}, {kFileH, kRank4});
+
+  ASSERT_TRUE(SeedNode(*engine, root.key,
+                       {.leaf = {.q = -0.2f},
+                        .moves = {w_nf3, w_nc3},
+                        .priors = {0.51f, 0.49f}}));
+  ASSERT_TRUE(SeedNode(*engine, a1_key,
+                       {.leaf = {.q = 0.2f}, .moves = {b_nf6}, .priors = {1.0f}}));
+  ASSERT_TRUE(SeedNode(*engine, a2_key,
+                       {.leaf = {.q = -0.2f}, .moves = {w_nc3}, .priors = {1.0f}}));
+  ASSERT_TRUE(SeedNode(*engine, b1_key,
+                       {.leaf = {.q = 0.2f}, .moves = {b_nf6}, .priors = {1.0f}}));
+  ASSERT_TRUE(SeedNode(*engine, b2_key,
+                       {.leaf = {.q = -0.2f}, .moves = {w_nf3}, .priors = {1.0f}}));
+  ASSERT_TRUE(SeedNode(*engine, transposed_key,
+                       {.leaf = {.q = 0.2f, .d = 0.4f, .m = 25.0f},
+                        .moves = {reply_quiet, reply_refute},
+                        .priors = {0.51f, 0.49f}}));
+
+  Metrics metrics;
+  const VisitOrigin b2_origin{.key = b2_key, .history = path_b2};
+  const VisitOrigin transposed_origin{.key = transposed_key, .history = path_a3};
+
+  {
+    const auto sync = GatherOne(*engine, b2_origin, metrics);
+    ASSERT_TRUE(sync.leaves.empty());
+    ASSERT_EQ(sync.out_of_order_completed_count, 1u);
+  }
+
+  int refute_visits_count = 0;
+  for (int i = 0; i < 200 && refute_visits_count < 20; ++i) {
+    const auto b = GatherOne(*engine, transposed_origin, metrics);
+    if (b.leaves.empty()) continue;
+    const auto& leaf = b.leaves[0];
+    const bool is_refute = leaf.path[0].move == reply_refute;
+    if (is_refute) ++refute_visits_count;
+    ASSERT_TRUE(PublishLeafValue(
+        *engine, leaf,
+        ValueForLeafDepth(
+            {.q = is_refute ? 0.90f : 0.20f,
+             .d = is_refute ? 0.05f : 0.40f,
+             .m = 24.0f},
+            leaf.path.size()),
+        metrics));
+  }
+  ASSERT_EQ(refute_visits_count, 20);
+
+  const auto refresh = GatherOne(*engine, b2_origin, metrics);
+  EXPECT_TRUE(refresh.leaves.empty());
+  EXPECT_EQ(refresh.out_of_order_completed_count, 1u);
+
+  const auto next_descend = GatherOne(*engine, b2_origin, metrics);
+  EXPECT_EQ(next_descend.out_of_order_completed_count, 0u);
+  ASSERT_EQ(next_descend.leaves.size(), 1u);
+  engine->CancelPath(next_descend.leaves[0].path);
+
+  ThinkingInfo info;
+  engine->FillThinkingInfo(root, info);
+  EXPECT_TRUE(info.score.has_value());
+  EXPECT_TRUE(info.wdl.has_value());
 }
 
 }  // namespace

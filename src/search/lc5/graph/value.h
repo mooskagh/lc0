@@ -76,6 +76,20 @@ struct GameResultBounds {
   bool operator==(const GameResultBounds&) const = default;
 };
 
+// Symmetrically quantizes a minimax Q value in [-1, 1] into [-127, 127]
+// (~0.0079 step) so `PackMinimaxQ(-q) == -PackMinimaxQ(q)` and endpoints
+// {-1, 0, +1} round-trip exactly. Non-finite NaN maps safely to 0.
+inline int8_t PackMinimaxQ(float q) {
+  if (!(q > -1.0f)) return q <= -1.0f ? int8_t{-127} : int8_t{0};
+  if (q >= 1.0f) return int8_t{127};
+  const float scaled = q * 127.0f;
+  return static_cast<int8_t>(scaled >= 0.0f ? scaled + 0.5f : scaled - 0.5f);
+}
+
+inline float UnpackMinimaxQ(int8_t packed) {
+  return static_cast<float>(packed) * (1.0f / 127.0f);
+}
+
 // Running means, as in classic: each Add moves the mean towards the sample.
 struct ValueStats {
   uint32_t visits = 0;
@@ -85,6 +99,9 @@ struct ValueStats {
   float m = 0.0f;
   // Maintained by the policy during backup; Add leaves them alone.
   GameResultBounds bounds{};
+  // Implicit-minimax Q value quantized to [-127, 127], occupying the existing
+  // 1-byte tail padding so sizeof(ValueStats) stays 24 bytes.
+  int8_t minimax_q_packed = 0;
 
   float Q() const { return q; }
   float D() const { return d; }
@@ -93,6 +110,8 @@ struct ValueStats {
     if (!is_uncertainty_weighting_enabled) return static_cast<float>(visits);
     return weight > 0.0f ? weight : static_cast<float>(visits);
   }
+  float MinimaxQ() const { return UnpackMinimaxQ(minimax_q_packed); }
+  void SetMinimaxQ(float value) { minimax_q_packed = PackMinimaxQ(value); }
   void Add(const VisitValue& value) {
     ++visits;
     weight += 1.0f;
@@ -120,5 +139,6 @@ struct ValueStats {
                                  (static_cast<double>(value.m) - m) * frac));
   }
 };
+static_assert(sizeof(ValueStats) == 24);
 
 }  // namespace lczero::lc5
