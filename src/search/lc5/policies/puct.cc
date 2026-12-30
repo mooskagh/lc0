@@ -98,6 +98,26 @@ const OptionId kPriorDampFloor{
     "prior-damp-floor", "PriorDampFloor",
     "Minimum multiplier applied to a damped child prior so exploration is "
     "never hard-zeroed."};
+const OptionId kCusumEnabled{
+    "cusum-enabled", "CusumEnabled",
+    "Enable two-timescale CUSUM change-point detection and recency-weighted "
+    "backup for hot PuctDag nodes."};
+const OptionId kCusumHotVisits{
+    "cusum-hot-visits", "CusumHotVisits",
+    "Minimum node visits before CUSUM change-point tracking activates."};
+const OptionId kCusumDrift{
+    "cusum-drift", "CusumDrift",
+    "Per-update drift tolerance (delta) subtracted from CUSUM innovations."};
+const OptionId kCusumThreshold{
+    "cusum-threshold", "CusumThreshold",
+    "CUSUM alarm threshold (h). Set to 0 to disable CUSUM."};
+const OptionId kCusumLeaderSwapThreshold{
+    "cusum-leader-swap-threshold", "CusumLeaderSwapThreshold",
+    "Single-step leader-edge Q jump required to trigger an immediate CUSUM "
+    "alarm."};
+const OptionId kCusumAlarmCpuctBoost{
+    "cusum-alarm-cpuct-boost", "CusumAlarmCpuctBoost",
+    "Peak relative CPuct boost applied locally while a CUSUM alarm is active."};
 
 }  // namespace
 
@@ -130,6 +150,15 @@ void PuctParams::Populate(OptionsParser* options) {
   options->Add<IntOption>(kPriorDampMinVisits, 1, 10000) = pd.min_visits;
   options->Add<FloatOption>(kPriorDampRampK, 0.0f, 10000.0f) = pd.ramp_k;
   options->Add<FloatOption>(kPriorDampFloor, 0.0f, 1.0f) = pd.floor;
+  const auto& cusum = defaults.cusum;
+  options->Add<BoolOption>(kCusumEnabled) = cusum.enabled;
+  options->Add<IntOption>(kCusumHotVisits, 1, 1000000) = cusum.hot_visits;
+  options->Add<FloatOption>(kCusumDrift, 0.0f, 1.0f) = cusum.drift;
+  options->Add<FloatOption>(kCusumThreshold, 0.0f, 10.0f) = cusum.threshold;
+  options->Add<FloatOption>(kCusumLeaderSwapThreshold, 0.0f, 2.0f) =
+      cusum.leader_swap_threshold;
+  options->Add<FloatOption>(kCusumAlarmCpuctBoost, 0.0f, 5.0f) =
+      cusum.alarm_cpuct_boost;
 }
 
 PuctParams PuctParams::FromOptions(const OptionsDict& options,
@@ -158,7 +187,15 @@ PuctParams PuctParams::FromOptions(const OptionsDict& options,
           .margin = options.Get<float>(kPriorDampMargin),
           .min_visits = options.Get<int>(kPriorDampMinVisits),
           .ramp_k = options.Get<float>(kPriorDampRampK),
-          .floor = options.Get<float>(kPriorDampFloor)}};
+          .floor = options.Get<float>(kPriorDampFloor)},
+      .cusum = {
+          .enabled = options.Get<bool>(kCusumEnabled),
+          .hot_visits = options.Get<int>(kCusumHotVisits),
+          .drift = options.Get<float>(kCusumDrift),
+          .threshold = options.Get<float>(kCusumThreshold),
+          .leader_swap_threshold =
+              options.Get<float>(kCusumLeaderSwapThreshold),
+          .alarm_cpuct_boost = options.Get<float>(kCusumAlarmCpuctBoost)}};
 }
 
 float PuctParams::MovesLeft::Utility(float child_m, float node_m,

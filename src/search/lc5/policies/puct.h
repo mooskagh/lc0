@@ -46,6 +46,7 @@
 #include "search/lc5/graph/graph.h"
 #include "search/lc5/graph/node.h"
 #include "search/lc5/graph/value.h"
+#include "search/lc5/policies/cusum.h"
 #include "search/lc5/search_algorithm.h"
 #include "utils/fastmath.h"
 #include "utils/optionsdict.h"
@@ -96,6 +97,9 @@ struct PuctParams {
     float floor = 0.05f;
   };
   PriorDamping prior_damping = {};
+  // Change-point (CUSUM) and recency-weighted backup for hot `PuctDag` nodes.
+  using Cusum = CusumParams;
+  Cusum cusum = {};
 
   static void Populate(OptionsParser* options);
   // Moves-left stays off if the backend has no moves-left head.
@@ -126,6 +130,10 @@ struct PuctPolicy {
     GameResultBounds bounds = {};
     uint32_t child_visits = 0;
     bool is_repetition = false;
+    // Transient post-shift effective Q (in receiving parent's frame) carried up
+    // the backup path while the child has an active CUSUM alarm; never stored
+    // in Node<P> or TriedEdge<P>.
+    std::optional<float> q_recent = std::nullopt;
   };
 
   // Builds a newly materialized node's initial statistics and bounds from
@@ -192,10 +200,11 @@ struct PuctPolicy {
   // `estimated_visits_to_change_best` along the path (restoring parent's limit
   // on a pure collision that consumes all visits). Populates `picks_out` sorted
   // by descending `visit_count`.
-  static void PickEdgesForBatch(const Node<Self>& node, const Params& params,
-                                int visits_to_distribute, int& max_limit_io,
-                                uint64_t remaining_playouts,
-                                std::vector<BatchEdgePick>& picks_out);
+  static void PickEdgesForBatch(
+      const Node<Self>& node, const Params& params, int visits_to_distribute,
+      int& max_limit_io, uint64_t remaining_playouts,
+      std::vector<BatchEdgePick>& picks_out,
+      const HotChangePointState* hot_state = nullptr);
   // The exact value of a proven node, which a visit backs up instead of
   // descending; nullopt if the node is not proven or StickyEndgames is off.
   static std::optional<VisitValue> GetProvenNodeValue(const Node<Self>& node,
@@ -269,7 +278,8 @@ template <typename Self>
 void PuctPolicy<Self>::PickEdgesForBatch(
     const Node<Self>& node, const Params& params, int visits_to_distribute,
     int& max_limit_io, uint64_t remaining_playouts,
-    std::vector<BatchEdgePick>& picks_out) {
+    std::vector<BatchEdgePick>& picks_out,
+    const HotChangePointState* hot_state) {
   constexpr uint8_t kUnpicked = std::numeric_limits<uint8_t>::max();
   static_assert(kMaxEdges <= kUnpicked);
   const auto edges = node.edges();
@@ -345,23 +355,44 @@ void PuctPolicy<Self>::PickEdgesForBatch(
     }
   }
 
-  const float cpuct =
+  const bool is_cusum_alarm = hot_state != nullptr && hot_state->alarm_ttl > 0;
+  const float alarm_fraction =
+      is_cusum_alarm ? static_cast<float>(hot_state->alarm_ttl) /
+                           static_cast<float>(kCusumAlarmDuration)
+                     : 0.0f;
+  const float base_cpuct =
       params.cpuct +
       params.cpuct_factor *
           std::log((stats.visits + params.cpuct_base) / params.cpuct_base);
+  const float cpuct =
+      is_cusum_alarm
+          ? base_cpuct * (1.0f + params.cusum.alarm_cpuct_boost * alarm_fraction)
+          : base_cpuct;
   const float puct_mult =
       cpuct * std::sqrt(static_cast<float>(
                   std::max<uint64_t>(1, completed_children_visits)));
+  const float fpu_base_q =
+      is_cusum_alarm ? std::clamp(hot_state->q_eff, -1.0f, 1.0f) : stats.Q();
   const float fpu =
       params.fpu_strategy == FpuStrategy::kAbsolute
           ? params.fpu_value
-          : stats.Q() - params.fpu_value * std::sqrt(visited_policy);
+          : fpu_base_q - params.fpu_value * std::sqrt(visited_policy);
   const bool is_moves_left_active = params.moves_left.ActiveAt(stats.Q());
 
-  const auto edge_utility = [&](const TriedEdge<Self>& edge) -> float {
+  const auto edge_utility = [&](size_t edge_index,
+                                const TriedEdge<Self>& edge) -> float {
     if (edge.stats.visits == 0) return fpu;
-    const float q = StickyQ(edge.stats, params);
+    float q = StickyQ(edge.stats, params);
     if (params.sticky_endgames && edge.stats.bounds.Proven()) return q;
+    if (is_cusum_alarm && edge_index == hot_state->last_alarm_edge_index) {
+      const float shifted_q =
+          std::clamp(hot_state->last_alarm_edge_q_eff, -1.0f, 1.0f);
+      q = (1.0f - alarm_fraction) * q + alarm_fraction * shifted_q;
+      if (params.sticky_endgames) {
+        q = std::clamp<float>(q, edge.stats.bounds.lower,
+                              edge.stats.bounds.upper);
+      }
+    }
     return is_moves_left_active ? q + params.moves_left.Utility(
                                           edge.stats.M() - 1.0f, stats.M(), q)
                                 : q;
@@ -438,7 +469,7 @@ void PuctPolicy<Self>::PickEdgesForBatch(
 
       if (i >= cached_edge_count) {
         if (i < tried_count) {
-          edge_util[i] = edge_utility(tried[i]);
+          edge_util[i] = edge_utility(i, tried[i]);
           edge_started_count[i] = visits_started(tried[i]);
         } else {
           edge_util[i] = fpu;

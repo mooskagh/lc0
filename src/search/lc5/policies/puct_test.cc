@@ -34,6 +34,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -279,6 +280,13 @@ TEST(Lc5PuctTest, OptionDefaultsMatchParams) {
   EXPECT_EQ(params.prior_damping.min_visits, defaults.prior_damping.min_visits);
   EXPECT_EQ(params.prior_damping.ramp_k, defaults.prior_damping.ramp_k);
   EXPECT_EQ(params.prior_damping.floor, defaults.prior_damping.floor);
+  EXPECT_EQ(params.cusum.enabled, defaults.cusum.enabled);
+  EXPECT_EQ(params.cusum.hot_visits, defaults.cusum.hot_visits);
+  EXPECT_EQ(params.cusum.drift, defaults.cusum.drift);
+  EXPECT_EQ(params.cusum.threshold, defaults.cusum.threshold);
+  EXPECT_EQ(params.cusum.leader_swap_threshold,
+            defaults.cusum.leader_swap_threshold);
+  EXPECT_EQ(params.cusum.alarm_cpuct_boost, defaults.cusum.alarm_cpuct_boost);
 }
 
 TEST(Lc5PuctTest, OptionsReachParams) {
@@ -294,6 +302,12 @@ TEST(Lc5PuctTest, OptionsReachParams) {
   parser.SetUciOption("PriorDampMinVisits", "16");
   parser.SetUciOption("PriorDampRampK", "32");
   parser.SetUciOption("PriorDampFloor", "0.1");
+  parser.SetUciOption("CusumEnabled", "false");
+  parser.SetUciOption("CusumHotVisits", "512");
+  parser.SetUciOption("CusumDrift", "0.08");
+  parser.SetUciOption("CusumThreshold", "0.55");
+  parser.SetUciOption("CusumLeaderSwapThreshold", "0.2");
+  parser.SetUciOption("CusumAlarmCpuctBoost", "0.75");
   const auto params = PuctParams::FromOptions(parser.GetOptionsDict(), kMlh);
   EXPECT_EQ(params.cpuct, 3.0f);
   EXPECT_EQ(params.fpu_strategy, FpuStrategy::kAbsolute);
@@ -305,6 +319,13 @@ TEST(Lc5PuctTest, OptionsReachParams) {
   EXPECT_EQ(params.prior_damping.min_visits, 16);
   EXPECT_EQ(params.prior_damping.ramp_k, 32.0f);
   EXPECT_EQ(params.prior_damping.floor, 0.1f);
+  EXPECT_FALSE(params.cusum.enabled);
+  EXPECT_EQ(params.cusum.hot_visits, 512);
+  EXPECT_EQ(params.cusum.drift, 0.08f);
+  EXPECT_EQ(params.cusum.threshold, 0.55f);
+  EXPECT_EQ(params.cusum.leader_swap_threshold, 0.2f);
+  EXPECT_EQ(params.cusum.alarm_cpuct_boost, 0.75f);
+  EXPECT_FALSE(params.cusum.IsActive());
   // Without a moves-left head the option has no effect.
   EXPECT_FALSE(
       PuctParams::FromOptions(parser.GetOptionsDict(), MakeAttributes(false))
@@ -2961,6 +2982,261 @@ TEST(Lc5PuctTest, PriorDampingLeaderBreaksEqualVisitTiesByHigherStickyQ) {
   PuctParams enabled = disabled;
   enabled.prior_damping.beta = 8.0f;
   EXPECT_EQ(PickOneEdge(node, enabled), 1u);
+}
+
+TEST(Lc5PuctTest, CusumQuietNoiseHasLowFalseAlarmRate) {
+  HotChangePointTable table;
+  const CusumParams params;
+  const NodeKey key{0x123456789abcdef0ull};
+  HotChangePointState& state = table.FindOrCreate(key, 0.10f, 1000);
+  state.lead_edge_index = 0;
+
+  std::mt19937 rng(42);
+  std::normal_distribution<float> noise(0.10f, 0.12f);
+  constexpr int kSamplesCount = 10000;
+  int false_alarms_count = 0;
+  float prev_edge_q = 0.10f;
+  for (int i = 0; i < kSamplesCount; ++i) {
+    const float sample = std::clamp(noise(rng), -1.0f, 1.0f);
+    const bool is_alarm = HotChangePointTable::UpdateState(
+        state,
+        {.edge_index = 0,
+         .old_edge_visits_count = static_cast<uint32_t>(500 + i),
+         .new_edge_visits_count = static_cast<uint32_t>(501 + i),
+         .old_edge_q = prev_edge_q,
+         .incoming_q = sample,
+         .is_leader_edge = false,
+         .is_incremental = false,
+         .is_child_alarm = false},
+        params);
+    if (is_alarm) ++false_alarms_count;
+    prev_edge_q = sample;
+  }
+  const double false_alarm_rate =
+      static_cast<double>(false_alarms_count) / kSamplesCount;
+  EXPECT_LT(false_alarm_rate, 0.01)
+      << "false_alarms_count=" << false_alarms_count;
+}
+
+TEST(Lc5PuctTest, CusumRefutationPivotsFastWithoutMutatingRawStats) {
+  HotChangePointTable table;
+  const CusumParams params;
+  const NodeKey key{0xabcdef0123456789ull};
+  // Simulate a 50,000-visit hot node at +0.30 hit by a -0.80 refutation.
+  HotChangePointState& state = table.FindOrCreate(key, 0.30f, 50000);
+  state.lead_edge_index = 0;
+
+  int visits_to_cross_zero = -1;
+  for (int i = 1; i <= 120; ++i) {
+    HotChangePointTable::UpdateState(
+        state,
+        {.edge_index = 1,
+         .old_edge_visits_count = static_cast<uint32_t>(i - 1),
+         .new_edge_visits_count = static_cast<uint32_t>(i),
+         .old_edge_q = i == 1 ? 0.0f : -0.80f,
+         .incoming_q = -0.80f,
+         .is_leader_edge = false,
+         .is_incremental = false,
+         .is_child_alarm = false},
+        params);
+    if (visits_to_cross_zero < 0 && state.q_eff < 0.0f) {
+      visits_to_cross_zero = i;
+    }
+  }
+  EXPECT_GT(visits_to_cross_zero, 0);
+  EXPECT_LT(visits_to_cross_zero, 20);
+  EXPECT_LT(state.q_eff, -0.65f);
+  EXPECT_GE(state.q_eff, -1.0f);
+  EXPECT_GT(state.alarm_ttl, 0u);
+
+  // Verify raw PuctDag node/edge stats are untouched compared to CusumEnabled=false
+  // even when CUSUM fires on a hot node.
+  const auto make_engine = [](bool cusum_enabled) {
+    OptionsParser parser = MakeOptionsParser(
+        {{"CPuct", "1"},
+         {"CPuctBase", "100"},
+         {"CPuctFactor", "0"},
+         {"FpuStrategy", "reduction"},
+         {"FpuValue", "0.33"},
+         {"MovesLeft", "false"},
+         {"PriorDampBeta", "0"},
+         {"CusumEnabled", cusum_enabled ? "true" : "false"},
+         {"CusumHotVisits", "4"},
+         {"CusumDrift", "0.06"},
+         {"CusumThreshold", "0.40"}});
+    auto engine = MakeSearchAlgorithm("puct-dag");
+    engine->Configure(parser.GetOptionsDict(), kMlh);
+    return engine;
+  };
+
+  auto baseline = make_engine(/*cusum_enabled=*/false);
+  auto cusum = make_engine(/*cusum_enabled=*/true);
+  const VisitOrigin origin = StartOrigin();
+  const Position& root_pos = origin.history.Last();
+  const MoveList moves = root_pos.GetBoard().GenerateLegalMoves();
+  ASSERT_GE(moves.size(), 2u);
+
+  NodeEval root_eval;
+  root_eval.leaf = {.q = 0.30f, .d = 0.2f, .m = 30.0f};
+  root_eval.moves = moves;
+  root_eval.priors.assign(moves.size(), 0.01f);
+  root_eval.priors[0] = 0.50f;
+  root_eval.priors[1] = 0.40f;
+  ASSERT_TRUE(SeedNode(*baseline, origin.key, root_eval));
+  ASSERT_TRUE(SeedNode(*cusum, origin.key, root_eval));
+
+  // Drive identical leaf evaluations into both engines on the exact same path
+  // (using PublishEvaluatedLeaf with an already-reserved root edge via GatherOne)
+  // while the root is hot (visits >= 4) and receives a sharp refutation (-0.80).
+  Metrics m_base, m_cusum;
+  for (int i = 0; i < 6; ++i) {
+    const RecordedBatch b_base = GatherOne(*baseline, origin, m_base);
+    const RecordedBatch b_cusum = GatherOne(*cusum, origin, m_cusum);
+    ASSERT_EQ(b_base.leaves.size(), 1u);
+    ASSERT_EQ(b_cusum.leaves.size(), 1u);
+    const float q_parent = i < 4 ? 0.30f : -0.80f;
+    const VisitValue leaf_val = ValueForLeafDepth(
+        {.q = q_parent, .d = 0.2f, .m = 30.0f}, b_base.leaves[0].path.size());
+    ASSERT_TRUE(PublishLeafValue(*baseline, b_base.leaves[0], leaf_val, m_base));
+    if (b_cusum.leaves[0].path.size() == b_base.leaves[0].path.size() &&
+        b_cusum.leaves[0].key == b_base.leaves[0].key) {
+      ASSERT_TRUE(
+          PublishLeafValue(*cusum, b_cusum.leaves[0], leaf_val, m_cusum));
+    } else {
+      // Once CUSUM alarm fires on step 5, selection can diverge on step 6,
+      // while step 5's raw stats already matched!
+      ASSERT_TRUE(PublishLeafValue(
+          *cusum, b_cusum.leaves[0],
+          ValueForLeafDepth({.q = q_parent, .d = 0.2f, .m = 30.0f},
+                            b_cusum.leaves[0].path.size()),
+          m_cusum));
+      break;
+    }
+    const NodeSummary s_base = baseline->GetNodeSummary(origin.key);
+    const NodeSummary s_cusum = cusum->GetNodeSummary(origin.key);
+    EXPECT_EQ(s_cusum.visits, s_base.visits);
+    ASSERT_EQ(s_cusum.tried_edges.size(), s_base.tried_edges.size());
+    for (size_t e = 0; e < s_base.tried_edges.size(); ++e) {
+      EXPECT_EQ(s_cusum.tried_edges[e].visits, s_base.tried_edges[e].visits);
+      EXPECT_FLOAT_EQ(s_cusum.tried_edges[e].wl, s_base.tried_edges[e].wl);
+    }
+  }
+}
+
+TEST(Lc5PuctTest, CusumSelectionUsesAlarmBoostFpuAndEdgeBlend) {
+  // Edge 0 has high visits and positive raw Q (+0.40), edge 1 is tried with
+  // moderate Q (0.00), and edge 2 is untried with low prior.
+  const Node node = MakeNode(
+      {.visits = 1000, .q = 0.35f},
+      {MakeEdge(kFileA, 0.60f), MakeEdge(kFileB, 0.39f),
+       MakeEdge(kFileC, 0.005f)},
+      {{.visits = 800, .q = 0.40f}, {.visits = 199, .q = 0.00f}});
+
+  PuctParams params = TestParams();
+  params.fpu_strategy = FpuStrategy::kReduction;
+  params.fpu_value = 0.33f;
+  params.prior_damping.beta = 0.0f;
+  params.cusum.enabled = true;
+  params.cusum.alarm_cpuct_boost = 0.50f;
+
+  // Without alarm (or with alarm_ttl == 0), edge 0 wins easily.
+  EXPECT_EQ(PickOneEdge(node, params), 0u);
+  HotChangePointState quiet_state;
+  quiet_state.alarm_ttl = 0;
+  quiet_state.q_eff = -0.50f;
+  quiet_state.last_alarm_edge_index = 0;
+  quiet_state.last_alarm_edge_q_eff = -0.80f;
+  {
+    std::vector<TestPolicy::BatchEdgePick> picks_null, picks_quiet;
+    int max_null = std::numeric_limits<int>::max();
+    int max_quiet = std::numeric_limits<int>::max();
+    TestPolicy::PickEdgesForBatch(node, params, 1, max_null,
+                                  std::numeric_limits<uint64_t>::max(),
+                                  picks_null, nullptr);
+    TestPolicy::PickEdgesForBatch(node, params, 1, max_quiet,
+                                  std::numeric_limits<uint64_t>::max(),
+                                  picks_quiet, &quiet_state);
+    ASSERT_EQ(picks_null.size(), 1u);
+    ASSERT_EQ(picks_quiet.size(), 1u);
+    EXPECT_EQ(picks_quiet[0].edge_index, picks_null[0].edge_index);
+    EXPECT_EQ(max_quiet, max_null);
+  }
+
+  // With an active alarm on edge 0 collapsing to -0.80, edge 0's blended
+  // utility drops sharply and selection immediately pivots away from edge 0.
+  HotChangePointState alarm_state;
+  alarm_state.alarm_ttl = kCusumAlarmDuration;
+  alarm_state.q_eff = -0.25f;
+  alarm_state.last_alarm_edge_index = 0;
+  alarm_state.last_alarm_edge_q_eff = -0.80f;
+  std::vector<TestPolicy::BatchEdgePick> alarm_picks;
+  int max_alarm = std::numeric_limits<int>::max();
+  TestPolicy::PickEdgesForBatch(node, params, 1, max_alarm,
+                                std::numeric_limits<uint64_t>::max(),
+                                alarm_picks, &alarm_state);
+  ASSERT_EQ(alarm_picks.size(), 1u);
+  EXPECT_NE(alarm_picks[0].edge_index, 0u);
+}
+
+TEST(Lc5PuctTest, CusumRepetitionBackupsNeverTriggerAlarm) {
+  // Configure a PuctDag engine with a very low hot_visits threshold and sharp
+  // CUSUM threshold, then back up a repetition draw (q = 0.0) into a hot node
+  // whose Q is +0.90 (|0.0 - 0.90| = 0.90 >> threshold 0.40). Verify the next
+  // selection is identical to CusumEnabled=false (no alarm fired).
+  const auto run_with_repetition = [](bool cusum_enabled) {
+    OptionsParser parser = MakeOptionsParser(
+        {{"CPuct", "1"},
+         {"CPuctBase", "100"},
+         {"CPuctFactor", "0"},
+         {"FpuStrategy", "reduction"},
+         {"FpuValue", "0.33"},
+         {"MovesLeft", "false"},
+         {"PriorDampBeta", "0"},
+         {"CusumEnabled", cusum_enabled ? "true" : "false"},
+         {"CusumHotVisits", "2"},
+         {"CusumDrift", "0.01"},
+         {"CusumThreshold", "0.10"},
+         {"CusumLeaderSwapThreshold", "0.05"},
+         {"CusumAlarmCpuctBoost", "2.0"}});
+    auto engine = MakeSearchAlgorithm("puct-dag");
+    engine->Configure(parser.GetOptionsDict(), kMlh);
+
+    const VisitOrigin origin = StartOrigin();
+    const MoveList moves = origin.history.Last().GetBoard().GenerateLegalMoves();
+    NodeEval root_eval;
+    root_eval.leaf = {.q = 0.90f, .d = 0.0f, .m = 20.0f};
+    root_eval.moves = moves;
+    root_eval.priors.assign(moves.size(), 0.01f);
+    root_eval.priors[0] = 0.50f;
+    root_eval.priors[1] = 0.40f;
+    EXPECT_TRUE(SeedNode(*engine, origin.key, root_eval));
+
+    Metrics metrics;
+    // First visit: non-terminal leaf at Q_parent = +0.90 (node becomes hot:
+    // visits == 2).
+    const RecordedBatch b1 = GatherOne(*engine, origin, metrics);
+    EXPECT_EQ(b1.leaves.size(), 1u);
+    EXPECT_TRUE(PublishLeafValue(
+        *engine, b1.leaves[0],
+        ValueForLeafDepth({.q = 0.90f, .d = 0.0f, .m = 20.0f},
+                          b1.leaves[0].path.size()),
+        metrics));
+
+    // Second visit: repetition terminal at Q_parent = 0.0 (delta = 0.90!).
+    const RecordedBatch b2 = GatherOne(*engine, origin, metrics);
+    EXPECT_EQ(b2.leaves.size(), 1u);
+    EXPECT_TRUE(PublishLeafValue(
+        *engine, b2.leaves[0], TerminalValue(TerminalKind::kRepetition),
+        metrics, TerminalKind::kRepetition));
+
+    // Third gather must pick the exact same leaf whether CUSUM is on or off.
+    const RecordedBatch b3 = GatherOne(*engine, origin, metrics);
+    EXPECT_EQ(b3.leaves.size(), 1u);
+    return b3.leaves[0].key;
+  };
+
+  EXPECT_EQ(run_with_repetition(/*cusum_enabled=*/true),
+            run_with_repetition(/*cusum_enabled=*/false));
 }
 
 }  // namespace

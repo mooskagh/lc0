@@ -32,6 +32,7 @@
 
 #include "search/lc5/graph/graph.h"
 #include "search/lc5/graph/value.h"
+#include "search/lc5/policies/cusum.h"
 #include "search/lc5/policies/policy_algorithm.h"
 #include "search/lc5/policies/puct.h"
 #include "search/lc5/policies/registry.h"
@@ -53,6 +54,23 @@ namespace {
 // shared edge.
 struct PuctDag : PuctPolicy<PuctDag> {
   static constexpr std::string_view kName = "puct-dag";
+  using Context = HotChangePointTable;
+  using PuctPolicy<PuctDag>::PickEdgesForBatch;
+
+  static void PickEdgesForBatch(const Node<PuctDag>& node, NodeKey key,
+                                const Params& params, int visits_to_distribute,
+                                int& max_limit_io, uint64_t remaining_playouts,
+                                std::vector<BatchEdgePick>& picks_out,
+                                const HotChangePointTable* table) {
+    const HotChangePointState* hot_state = nullptr;
+    if (params.cusum.IsActive() && table != nullptr &&
+        node.stats.visits >= static_cast<uint32_t>(params.cusum.hot_visits)) {
+      hot_state = table->Find(key);
+    }
+    PuctPolicy<PuctDag>::PickEdgesForBatch(
+        node, params, visits_to_distribute, max_limit_io, remaining_playouts,
+        picks_out, hot_state);
+  }
 
   // Sent to the parent during backprop: the node's current mean and bounds.
   static BackupValue MakeCurrentBackup(const Node<PuctDag>& node,
@@ -144,6 +162,63 @@ struct PuctDag : PuctPolicy<PuctDag> {
     }
     TightenEdgeBounds(node, edge_stats, backup.bounds);
     return MakeCurrentBackup(node);
+  }
+
+  static BackupValue BackupThroughEdge(Node<PuctDag>& node, uint16_t edge_index,
+                                       const BackupValue& backup, NodeKey key,
+                                       const Params& params,
+                                       HotChangePointTable& table) {
+    EdgeStats& edge_stats = node.tried_stats(edge_index);
+    const float old_edge_q = edge_stats.Q();
+    const uint32_t old_edge_visits_count = edge_stats.visits;
+    const float old_node_q = node.stats.Q();
+    const bool is_incremental =
+        backup.is_repetition ||
+        (old_edge_visits_count > 0 &&
+         backup.child_visits <=
+             std::max<uint32_t>(1, old_edge_visits_count / 2));
+
+    BackupValue result = BackupThroughEdge(node, edge_stats, backup);
+    if (!params.cusum.IsActive() || backup.is_repetition ||
+        node.stats.visits < static_cast<uint32_t>(params.cusum.hot_visits)) {
+      return result;
+    }
+
+    const float q_new =
+        std::clamp(backup.q_recent.value_or(backup.value.q), -1.0f, 1.0f);
+    HotChangePointState& state =
+        table.FindOrCreate(key, old_node_q, node.stats.visits);
+    const auto tried = node.tried();
+    if (state.lead_edge_index >= tried.size()) {
+      uint32_t best_visits_count = 0;
+      uint16_t best_index = edge_index;
+      for (size_t i = 0; i < tried.size(); ++i) {
+        if (tried[i].stats.visits > best_visits_count) {
+          best_visits_count = tried[i].stats.visits;
+          best_index = static_cast<uint16_t>(i);
+        }
+      }
+      state.lead_edge_index = best_index;
+    } else if (edge_stats.visits >
+               tried[state.lead_edge_index].stats.visits) {
+      state.lead_edge_index = edge_index;
+    }
+    const bool is_leader_edge = (edge_index == state.lead_edge_index);
+    HotChangePointTable::UpdateState(
+        state,
+        {.edge_index = edge_index,
+         .old_edge_visits_count = old_edge_visits_count,
+         .new_edge_visits_count = edge_stats.visits,
+         .old_edge_q = old_edge_q,
+         .incoming_q = q_new,
+         .is_leader_edge = is_leader_edge,
+         .is_incremental = is_incremental,
+         .is_child_alarm = backup.q_recent.has_value()},
+        params.cusum);
+    if (state.alarm_ttl > 0) {
+      result.q_recent = -state.q_eff;
+    }
+    return result;
   }
 };
 static_assert(sizeof(TriedEdge<PuctDag>) <= 24);

@@ -87,7 +87,10 @@ class PolicyAlgorithm final : public SearchAlgorithm {
     }
   }
 
-  void Clear() override { graph_.Clear(); }
+  void Clear() override {
+    graph_.Clear();
+    context_.Clear();
+  }
 
   std::unique_ptr<BatchGatherer> CreateBatchGatherer(
       const VisitOrigin& root) override;
@@ -180,6 +183,20 @@ class PolicyAlgorithm final : public SearchAlgorithm {
   static constexpr uint64_t kUnlimitedPlayouts =
       std::numeric_limits<uint64_t>::max();
 
+  struct EmptyPolicyContext {
+    void Clear() {}
+  };
+  template <typename T>
+  struct PolicyContextType {
+    using type = EmptyPolicyContext;
+  };
+  template <typename T>
+    requires requires { typename T::Context; }
+  struct PolicyContextType<T> {
+    using type = typename T::Context;
+  };
+  using PolicyContext = typename PolicyContextType<P>::type;
+
   void BackupPathSteps(std::span<const PathStep> path,
                        typename P::BackupValue backup, size_t leaf_steps_count,
                        TwoFoldContext two_fold, LocalMetrics& metrics) {
@@ -194,8 +211,8 @@ class PolicyAlgorithm final : public SearchAlgorithm {
         ++metrics.two_fold_visits_count;
       }
       const PathStep& step = path[step_index];
-      backup =
-          graph_.BackupThroughEdgeByIndex(step.key, step.edge_index, backup);
+      backup = graph_.BackupThroughEdgeByIndex(
+          step.key, step.edge_index, backup, &params_, &context_);
     }
   }
 
@@ -216,6 +233,7 @@ class PolicyAlgorithm final : public SearchAlgorithm {
 
   GameGraph<P> graph_;
   typename P::Params params_{};
+  [[no_unique_address]] PolicyContext context_{};
   int history_key_length_ = 0;  // Preceding positions hashed into a NodeKey.
 };
 
@@ -490,7 +508,8 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
         node_key, algorithm_.params_, /*is_stop_at_proven=*/!is_root,
         incoming_edge_stats,
         is_root ? state.config.remaining_playouts : kUnlimitedPlayouts,
-        frame.visit_count, node_max_limit, picked_edges_);
+        frame.visit_count, node_max_limit, picked_edges_,
+        &algorithm_.context_);
 
     switch (selection.status) {
       case BatchSelectResult<P>::kNodeMissing:

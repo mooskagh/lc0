@@ -202,17 +202,21 @@ class GameGraph {
   // terminal and proven nodes), or delegates read-only selection to
   // `P::PickEdgesForBatch` and applies `tried_` growth and `in_flight`
   // reservations.
+  template <typename Context = void>
   BatchSelectResult<P> SelectEdgesForBatch(
       NodeKey key, const typename P::Params& params, bool is_stop_at_proven,
       const std::optional<typename P::EdgeStats>& incoming_edge_stats,
       uint64_t remaining_playouts, int visits_to_distribute, int& max_limit_io,
-      std::vector<BatchEdgePick<P>>& picks_out);
+      std::vector<BatchEdgePick<P>>& picks_out,
+      const Context* context = nullptr);
 
   // O(1) indexed in-flight and backup operations along a gathered path.
   void AddEdgeInFlight(NodeKey key, uint16_t edge_index, uint32_t delta);
   void ReleaseEdgeInFlight(NodeKey key, uint16_t edge_index, uint32_t delta);
-  BackupValue BackupThroughEdgeByIndex(NodeKey key, uint16_t edge_index,
-                                       BackupValue backup);
+  template <typename Context = void>
+  BackupValue BackupThroughEdgeByIndex(
+      NodeKey key, uint16_t edge_index, BackupValue backup,
+      const typename P::Params* params = nullptr, Context* context = nullptr);
 
   // Sweeps shards globally and erases unreserved non-`keep` nodes provably
   // unreachable from `root_fp`, shrinking sparse shards. Stops promptly if
@@ -302,11 +306,12 @@ bool GameGraph<P>::InsertNode(NodeKey key, const NodeEval& eval,
 }
 
 template <GraphPolicy P>
+template <typename Context>
 BatchSelectResult<P> GameGraph<P>::SelectEdgesForBatch(
     NodeKey key, const typename P::Params& params, bool is_stop_at_proven,
     const std::optional<typename P::EdgeStats>& incoming_edge_stats,
     uint64_t remaining_playouts, int visits_to_distribute, int& max_limit_io,
-    std::vector<BatchEdgePick<P>>& picks_out) {
+    std::vector<BatchEdgePick<P>>& picks_out, const Context* context) {
   auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
   Node* node = FindOrNull(shard.nodes, key);
@@ -328,8 +333,19 @@ BatchSelectResult<P> GameGraph<P>::SelectEdgesForBatch(
               .backup = std::move(*backup)};
     }
   }
-  P::PickEdgesForBatch(std::as_const(*node), params, visits_to_distribute,
-                       max_limit_io, remaining_playouts, picks_out);
+  if constexpr (!std::is_void_v<Context> &&
+                requires {
+                  P::PickEdgesForBatch(std::as_const(*node), key, params,
+                                       visits_to_distribute, max_limit_io,
+                                       remaining_playouts, picks_out, context);
+                }) {
+    P::PickEdgesForBatch(std::as_const(*node), key, params,
+                         visits_to_distribute, max_limit_io, remaining_playouts,
+                         picks_out, context);
+  } else {
+    P::PickEdgesForBatch(std::as_const(*node), params, visits_to_distribute,
+                         max_limit_io, remaining_playouts, picks_out);
+  }
   ApplyBatchReservationsLocked(*node, picks_out);
   return {.status = BatchSelectResult<P>::kEdgesPicked};
 }
@@ -353,12 +369,24 @@ void GameGraph<P>::ReleaseEdgeInFlight(NodeKey key, uint16_t edge_index,
 }
 
 template <GraphPolicy P>
+template <typename Context>
 typename P::BackupValue GameGraph<P>::BackupThroughEdgeByIndex(
-    NodeKey key, uint16_t edge_index, BackupValue backup) {
+    NodeKey key, uint16_t edge_index, BackupValue backup,
+    const typename P::Params* params, Context* context) {
   auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
   Node& node = FindOrAssert(shard.nodes, key);
   node.ReleaseEdge(edge_index, /*delta=*/1);
+  if constexpr (!std::is_void_v<Context> &&
+                requires {
+                  P::BackupThroughEdge(node, edge_index, backup, key, *params,
+                                       *context);
+                }) {
+    if (params != nullptr && context != nullptr) {
+      return P::BackupThroughEdge(node, edge_index, backup, key, *params,
+                                  *context);
+    }
+  }
   return P::BackupThroughEdge(node, node.tried_stats(edge_index), backup);
 }
 
