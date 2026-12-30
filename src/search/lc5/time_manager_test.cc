@@ -1327,6 +1327,20 @@ TEST(Lc5TimeManagerTest, SmoothVisitsTrendWatcherAndSmartPruningTolerance) {
   const int64_t base_deadline_ms = DeadlineMs(u_quiet.next_deadline);
   EXPECT_LT(base_deadline_ms, piggy_deadline_ms);
 
+  // Equal-WL drawn rival (exact tie at wl == 0.0f) must NOT trigger piggybank
+  // as a higher-WL rival.
+  const std::array<TimeManager::RootEdgeSummary, 2> tied_draw_rival = {{
+      {.visits = 20'500, .wl = 0.0f, .d = 1.0f},
+      {.visits = 10, .wl = 0.0f, .d = 1.0f},
+  }};
+  const auto u_tied_draw = budget.Update({.visits_completed_count = 20'510,
+                                          .batches_completed_count = 102,
+                                          .root_edges_count = 20,
+                                          .tried_edges = tied_draw_rival},
+                                         kStart + milliseconds(1250));
+  ASSERT_FALSE(u_tied_draw.is_time_up);
+  EXPECT_EQ(DeadlineMs(u_tied_draw.next_deadline), base_deadline_ms);
+
   // Advance past trend_nps_update_period_ms (3000ms) so the watcher rotates its
   // window, then give rival edge 1 a strong visit surge (while keeping its WL
   // below edge 0 so kNeedMoreTime is false — isolating VisitsTrendWatcher!).
@@ -1360,6 +1374,86 @@ TEST(Lc5TimeManagerTest, SmoothVisitsTrendWatcherAndSmartPruningTolerance) {
                         kStart + milliseconds(300))
                 .remaining_visits_estimate,
             std::nullopt);
+}
+
+TEST(Lc5TimeManagerTest, SmoothEarlyPostFirstBatchTicksDoNotSpikeNps) {
+  const GoParams params{.wtime = 40'200, .winc = 400};
+  const std::array<TimeManager::RootEdgeSummary, 2> calm_edges = {{
+      {.visits = 2000, .wl = 0.20f, .d = 0.45f},
+      {.visits = 50, .wl = 0.05f, .d = 0.45f},
+  }};
+
+  // Establish reliable 10,000 NPS on move 1.
+  TimeManager manager;
+  auto move1 = manager.StartMove(kSmoothConfig, params, false, 0, kStart, 0);
+  move1.Finish(kStart + milliseconds(1000), 10'000);
+
+  // Move 2: batch 1 completes at +10ms with 170 visits; then controller ticks
+  // at +11ms (1ms later, 0 new visits) and +15ms (5ms later, EvalThreads=2
+  // burst of +170 visits -> would look like 34k-170k NPS without window/offset
+  // guards).
+  auto move2 = manager.StartMove(kSmoothConfig, params, false, 2, kStart, 0);
+  move2.Update({.visits_completed_count = 170,
+                .batches_completed_count = 1,
+                .root_edges_count = 20,
+                .tried_edges = calm_edges},
+               kStart + milliseconds(10));
+  move2.Update({.visits_completed_count = 170,
+                .batches_completed_count = 1,
+                .root_edges_count = 20,
+                .tried_edges = calm_edges},
+               kStart + milliseconds(11));
+  move2.Update({.visits_completed_count = 340,
+                .batches_completed_count = 2,
+                .root_edges_count = 20,
+                .tried_edges = calm_edges},
+               kStart + milliseconds(15));
+
+  // At +220ms (210ms after first_visit_time_): 2100 visits completed since
+  // first batch (exact 10,000 NPS). Remaining visits estimate must reflect
+  // ~10,000 NPS, not a spiked 170,000 NPS.
+  const auto at_220 = move2.Update({.visits_completed_count = 2270,
+                                    .batches_completed_count = 14,
+                                    .root_edges_count = 20,
+                                    .tried_edges = calm_edges},
+                                   kStart + milliseconds(220));
+  ASSERT_FALSE(at_220.is_time_up);
+  ASSERT_TRUE(at_220.next_deadline.has_value());
+  ASSERT_TRUE(at_220.remaining_visits_estimate.has_value());
+  const double remaining_s =
+      std::chrono::duration<double>(*at_220.next_deadline -
+                                    (kStart + milliseconds(220)))
+          .count();
+  const double expected_visits =
+      remaining_s * 10'000.0 / static_cast<double>(kSmoothConfig.smart_pruning_factor);
+  EXPECT_NEAR(static_cast<double>(*at_220.remaining_visits_estimate),
+              expected_visits, expected_visits * 0.05);
+
+  // Short 1-visit move (5ms, 1 visit) must not poison NPS to 200 NPS.
+  TimeManager short_mgr;
+  auto forced = short_mgr.StartMove(kSmoothConfig, params, false, 0, kStart, 0);
+  forced.Finish(kStart + milliseconds(5), /*visits_completed_count=*/1);
+  auto next = short_mgr.StartMove(kSmoothConfig, params, false, 2, kStart, 0);
+  next.Update({.visits_completed_count = 100,
+               .batches_completed_count = 1,
+               .root_edges_count = 20,
+               .tried_edges = calm_edges},
+              kStart + milliseconds(10));
+  const auto probe = next.Update({.visits_completed_count = 2100,
+                                  .batches_completed_count = 10,
+                                  .root_edges_count = 20,
+                                  .tried_edges = calm_edges},
+                                 kStart + milliseconds(210));
+  ASSERT_TRUE(probe.remaining_visits_estimate.has_value());
+  const double probe_remaining_s =
+      std::chrono::duration<double>(*probe.next_deadline -
+                                    (kStart + milliseconds(210)))
+          .count();
+  const double probe_expected =
+      probe_remaining_s * 10'000.0 /
+      static_cast<double>(kSmoothConfig.smart_pruning_factor);
+  EXPECT_NEAR(static_cast<double>(*probe.remaining_visits_estimate),
+              probe_expected, probe_expected * 0.05);
 }
 
 TEST(Lc5TimeManagerTest, SmoothFullGameSimulationsStcLtcAndVltcWithoutFlagging) {

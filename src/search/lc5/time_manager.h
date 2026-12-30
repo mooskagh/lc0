@@ -181,6 +181,7 @@ class TimeManager {
       bool is_nps_reliable = false;
       bool has_nps_sample = false;
       int64_t last_eval_time_ms = 0;
+      uint64_t first_visit_count = 0;
       uint64_t reused_root_visits_count = 0;
       bool is_used_piggybank = false;
       VisitsTrendWatcher visits_trend_watcher;

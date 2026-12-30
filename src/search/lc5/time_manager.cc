@@ -123,6 +123,7 @@ constexpr float kSmoothInitialTreeReuse = 0.52f;
 constexpr float kSmoothMaxTreeReuse = 0.73f;
 constexpr float kSmoothTreeReuseHalfupdateMoves = 3.39f;
 constexpr float kSmoothNpsUpdateSeconds = 20.0f;
+constexpr int64_t kSmoothNpsMinWindowMs = 50;
 constexpr float kSmoothInitialNps = 20000.0f;
 constexpr float kSmoothInitialSmartpruningTimeuse = 0.70f;
 constexpr float kSmoothMinSmartpruningTimeuse = 0.34f;
@@ -182,20 +183,20 @@ float LinearDecay(float cur_value, float target_value,
 // fewer visits than the visit leader currently has a strictly higher WL.
 bool HasHigherWlRival(std::span<const TimeManager::RootEdgeSummary> tried_edges) {
   uint32_t max_visits = 0;
-  float max_wl = -std::numeric_limits<float>::infinity();
-  bool is_max_visits_has_max_wl = true;
+  float leader_wl = -std::numeric_limits<float>::infinity();
   for (const TimeManager::RootEdgeSummary& edge : tried_edges) {
     if (edge.visits == 0) continue;
-    if (max_visits < edge.visits) {
+    if (edge.visits > max_visits ||
+        (edge.visits == max_visits && edge.wl > leader_wl)) {
       max_visits = edge.visits;
-      is_max_visits_has_max_wl = false;
-    }
-    if (max_wl <= edge.wl) {
-      is_max_visits_has_max_wl = (max_visits == edge.visits);
-      max_wl = edge.wl;
+      leader_wl = edge.wl;
     }
   }
-  return max_visits > 0 && !is_max_visits_has_max_wl;
+  if (max_visits == 0) return false;
+  for (const TimeManager::RootEdgeSummary& edge : tried_edges) {
+    if (edge.visits > 0 && edge.wl > leader_wl) return true;
+  }
+  return false;
 }
 
 }  // namespace
@@ -554,7 +555,8 @@ bool TimeManager::MoveBudget::VisitsTrendWatcher::IsBestmoveBeingOvertaken(
 
 float TimeManager::MoveBudget::UpdateSmoothNps(
     int64_t time_since_first_batch_ms, uint64_t visits_completed_count) {
-  if (time_since_first_batch_ms <= 0 || visits_completed_count == 0) {
+  if (time_since_first_batch_ms < kSmoothNpsMinWindowMs ||
+      visits_completed_count == 0) {
     return smooth_.nps;
   }
   const float raw_nps = 1000.0f * static_cast<float>(visits_completed_count) /
@@ -597,6 +599,7 @@ TimeManager::BudgetUpdate TimeManager::MoveBudget::UpdateSmoothBudget(
           .count();
   if (!first_visit_time_ && progress.visits_completed_count > 0) {
     first_visit_time_ = now;
+    smooth_.first_visit_count = progress.visits_completed_count;
   }
   const int64_t time_since_first_batch_ms =
       first_visit_time_
@@ -605,8 +608,13 @@ TimeManager::BudgetUpdate TimeManager::MoveBudget::UpdateSmoothBudget(
                        now - *first_visit_time_)
                        .count())
           : 0;
+  const uint64_t visits_since_first_batch_count =
+      first_visit_time_ &&
+              progress.visits_completed_count > smooth_.first_visit_count
+          ? progress.visits_completed_count - smooth_.first_visit_count
+          : 0;
 
-  UpdateSmoothNps(time_since_first_batch_ms, progress.visits_completed_count);
+  UpdateSmoothNps(time_since_first_batch_ms, visits_since_first_batch_count);
   if (elapsed_ms >= 0) {
     smooth_.visits_trend_watcher.Update(static_cast<uint64_t>(elapsed_ms),
                                         progress.tried_edges);
@@ -908,7 +916,8 @@ void TimeManager::MoveBudget::Finish(Clock::time_point stop_time,
         0, smooth_.piggybank_after_tax_ms - piggybank_time_used_ms);
 
     if (!is_instant_move) {
-      if (!smooth_.has_nps_sample) {
+      if (!smooth_.has_nps_sample && elapsed_ms >= kSmoothNpsMinWindowMs &&
+          visits_completed_count > 1) {
         UpdateSmoothNps(elapsed_ms, visits_completed_count);
       }
       if (smooth_.has_nps_sample) {
