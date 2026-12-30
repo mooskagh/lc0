@@ -98,6 +98,9 @@ struct BatchGatherConfig {
   // Maximum collision visits allowed for this batch (resolved by caller from
   // Settings::CollisionScaling; clamped to >= 1).
   int max_collision_visits_count = 1;
+  // True during `go ponder`, where the search root is the opponent's turn
+  // rather than our side's turn (flips WDL contempt parity).
+  bool is_ponder = false;
 };
 
 // Summary counter returned by BatchGatherer::GatherBatch.

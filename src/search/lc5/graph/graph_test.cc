@@ -1057,7 +1057,8 @@ TEST(Lc5GraphTest, NonPrefixEdgeReservationExpandsTriedCleanly) {
         const Node<NonPrefixPolicy>& node, const Params& /*params*/,
         int /*visits_to_distribute*/, int& /*max_limit_io*/,
         uint64_t /*remaining_playouts*/,
-        std::vector<lc5::BatchEdgePick<NonPrefixPolicy>>& picks_out) {
+        std::vector<lc5::BatchEdgePick<NonPrefixPolicy>>& picks_out,
+        float /*contempt_sign*/ = 1.0f) {
       picks_out.clear();
       picks_out.push_back({.edge_index = 2,
                            .move = node.edges()[2].move,
@@ -1156,7 +1157,8 @@ TEST(Lc5GraphTest, CustomNonValueStatsPolicyWorksWithGameGraph) {
         const Node<CustomPolicy>& node, const Params& /*params*/,
         int visits_to_distribute, int& /*max_limit_io*/,
         uint64_t /*remaining_playouts*/,
-        std::vector<lc5::BatchEdgePick<CustomPolicy>>& picks_out) {
+        std::vector<lc5::BatchEdgePick<CustomPolicy>>& picks_out,
+        float /*contempt_sign*/ = 1.0f) {
       picks_out.clear();
       const auto tried = node.tried();
       const bool is_visited =
@@ -1331,7 +1333,8 @@ TEST(Lc5GraphTest, SelectEdgesForBatchAppliesMixedMultiEdgeReservations) {
         const Node<MixedPicksPolicy>& node, const Params& /*params*/,
         int visits_to_distribute, int& /*max_limit_io*/,
         uint64_t /*remaining_playouts*/,
-        std::vector<lc5::BatchEdgePick<MixedPicksPolicy>>& picks_out) {
+        std::vector<lc5::BatchEdgePick<MixedPicksPolicy>>& picks_out,
+        float /*contempt_sign*/ = 1.0f) {
       picks_out.clear();
       if (visits_to_distribute == 1) {
         // Setup helper: claim the next untried edge.

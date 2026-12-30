@@ -96,6 +96,60 @@ struct PuctParams {
     float floor = 0.05f;
   };
   PriorDamping prior_damping = {};
+  // Selection-time logistic WDL rescaling, contempt, and linear draw score.
+  // Applied read-only during selection so ValueStats in GameGraph and
+  // FillThinkingInfo remain canonical and objective.
+  struct WdlUtility {
+    // Logistic WDL scale multiplier s' = s * ratio (1.0 = raw NN WDL).
+    float ratio = 1.0f;
+    // Logistic WDL location shift per s^2 (derived from Contempt; 0.0 = off).
+    float diff = 0.0f;
+    // Upper bound on sharpness s in WDL rescaling.
+    float max_s = 1.4f;
+    // Linear draw utility adjustment in the root side's frame (negative avoids
+    // draws, positive seeks draws).
+    float draw_score = 0.0f;
+
+    bool HasRescale() const { return ratio != 1.0f || diff != 0.0f; }
+    bool IsActive() const { return HasRescale() || draw_score != 0.0f; }
+
+    // Transforms `(q, d)` in the node's side-to-move frame using
+    // `contempt_sign` (+1 for root side to move, -1 for opponent to move).
+    // Leaves extreme WDL values (W, D, or L at 0 or 1) untouched by the
+    // logistic rescale while still applying `draw_score`.
+    float Utility(float q, float d, float contempt_sign) const {
+      float rescaled_q = q;
+      float rescaled_d = d;
+      if (HasRescale() && ratio > 0.0f) {
+        const float w = 0.5f * (1.0f + q - d);
+        const float l = 0.5f * (1.0f - q - d);
+        constexpr float kEps = 0.0001f;
+        if (w > kEps && d > kEps && l > kEps && w < (1.0f - kEps) &&
+            d < (1.0f - kEps) && l < (1.0f - kEps)) {
+          const float a = FastLog(1.0f / l - 1.0f);
+          const float b = FastLog(1.0f / w - 1.0f);
+          const float a_plus_b = a + b;
+          if (a_plus_b > 1e-6f) {
+            const float s = std::min(max_s, 2.0f / a_plus_b);
+            const float mu = (a - b) / a_plus_b;
+            const float s_new = s * ratio;
+            if (s_new > 1e-6f) {
+              const float mu_new = mu + contempt_sign * s * s * diff;
+              const float w_new = FastLogistic((-1.0f + mu_new) / s_new);
+              const float l_new = FastLogistic((-1.0f - mu_new) / s_new);
+              rescaled_q = w_new - l_new;
+              rescaled_d = std::max(0.0f, 1.0f - w_new - l_new);
+            }
+          }
+        }
+      }
+      if (draw_score != 0.0f) {
+        rescaled_q += contempt_sign * draw_score * rescaled_d;
+      }
+      return rescaled_q;
+    }
+  };
+  WdlUtility wdl_utility = {};
 
   static void Populate(OptionsParser* options);
   // Moves-left stays off if the backend has no moves-left head.
@@ -195,7 +249,8 @@ struct PuctPolicy {
   static void PickEdgesForBatch(const Node<Self>& node, const Params& params,
                                 int visits_to_distribute, int& max_limit_io,
                                 uint64_t remaining_playouts,
-                                std::vector<BatchEdgePick>& picks_out);
+                                std::vector<BatchEdgePick>& picks_out,
+                                float contempt_sign = 1.0f);
   // The exact value of a proven node, which a visit backs up instead of
   // descending; nullopt if the node is not proven or StickyEndgames is off.
   static std::optional<VisitValue> GetProvenNodeValue(const Node<Self>& node,
@@ -254,6 +309,17 @@ struct PuctPolicy {
                                    stats.bounds.upper)
                : stats.Q();
   }
+  static float EvalUtility(const ValueStats& stats, const Params& params,
+                           float contempt_sign) {
+    const float q = StickyQ(stats, params);
+    if (!params.wdl_utility.IsActive()) return q;
+    if (params.sticky_endgames && stats.bounds.Proven()) {
+      return stats.bounds.lower == 0
+                 ? q + contempt_sign * params.wdl_utility.draw_score
+                 : q;
+    }
+    return params.wdl_utility.Utility(q, stats.D(), contempt_sign);
+  }
   static bool IsProvenLoss(const ValueStats& stats, const Params& params) {
     return params.sticky_endgames && stats.bounds.Proven() &&
            stats.bounds.lower < 0;
@@ -269,7 +335,7 @@ template <typename Self>
 void PuctPolicy<Self>::PickEdgesForBatch(
     const Node<Self>& node, const Params& params, int visits_to_distribute,
     int& max_limit_io, uint64_t remaining_playouts,
-    std::vector<BatchEdgePick>& picks_out) {
+    std::vector<BatchEdgePick>& picks_out, float contempt_sign) {
   constexpr uint8_t kUnpicked = std::numeric_limits<uint8_t>::max();
   static_assert(kMaxEdges <= kUnpicked);
   const auto edges = node.edges();
@@ -288,13 +354,15 @@ void PuctPolicy<Self>::PickEdgesForBatch(
   float visited_policy = 0.0f;
   uint32_t leader_visits_count = 0;
   float leader_q = -2.0f;
+  std::array<float, kMaxEdges> tried_q_util;
   for (size_t i = 0; i < tried_count; ++i) {
     const uint32_t visits = tried[i].stats.visits;
     if (visits > 0) {
       completed_children_visits += visits;
       visited_policy += static_cast<float>(edges[i].prior);
+      const float q = EvalUtility(tried[i].stats, params, contempt_sign);
+      tried_q_util[i] = q;
       if (!IsProvenLoss(tried[i].stats, params)) {
-        const float q = StickyQ(tried[i].stats, params);
         if (visits > leader_visits_count ||
             (visits == leader_visits_count && q > leader_q)) {
           leader_visits_count = visits;
@@ -314,8 +382,7 @@ void PuctPolicy<Self>::PickEdgesForBatch(
     for (size_t i = 0; i < tried_count; ++i) {
       const uint32_t child_visits = tried[i].stats.visits;
       if (child_visits <= damp_min_visits) continue;
-      const float dq_eff =
-          (leader_q - StickyQ(tried[i].stats, params)) - damp.margin;
+      const float dq_eff = (leader_q - tried_q_util[i]) - damp.margin;
       if (dq_eff > 0.0f) {
         const float excess_visits =
             static_cast<float>(child_visits - damp_min_visits);
@@ -352,15 +419,20 @@ void PuctPolicy<Self>::PickEdgesForBatch(
   const float puct_mult =
       cpuct * std::sqrt(static_cast<float>(
                   std::max<uint64_t>(1, completed_children_visits)));
+  const float node_q_util =
+      params.wdl_utility.IsActive()
+          ? EvalUtility(stats, params, contempt_sign)
+          : stats.Q();
   const float fpu =
       params.fpu_strategy == FpuStrategy::kAbsolute
           ? params.fpu_value
-          : stats.Q() - params.fpu_value * std::sqrt(visited_policy);
-  const bool is_moves_left_active = params.moves_left.ActiveAt(stats.Q());
+          : node_q_util - params.fpu_value * std::sqrt(visited_policy);
+  const bool is_moves_left_active = params.moves_left.ActiveAt(node_q_util);
 
-  const auto edge_utility = [&](const TriedEdge<Self>& edge) -> float {
+  const auto edge_utility = [&](size_t index) -> float {
+    const TriedEdge<Self>& edge = tried[index];
     if (edge.stats.visits == 0) return fpu;
-    const float q = StickyQ(edge.stats, params);
+    const float q = tried_q_util[index];
     if (params.sticky_endgames && edge.stats.bounds.Proven()) return q;
     return is_moves_left_active ? q + params.moves_left.Utility(
                                           edge.stats.M() - 1.0f, stats.M(), q)
@@ -438,7 +510,7 @@ void PuctPolicy<Self>::PickEdgesForBatch(
 
       if (i >= cached_edge_count) {
         if (i < tried_count) {
-          edge_util[i] = edge_utility(tried[i]);
+          edge_util[i] = edge_utility(i);
           edge_started_count[i] = visits_started(tried[i]);
         } else {
           edge_util[i] = fpu;

@@ -192,6 +192,7 @@ SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
       start_time_(start_time),
       time_budget_(std::move(time_budget)),
       may_stop_early_(!go_params.infinite && !go_params.ponder),
+      is_ponder_(go_params.ponder),
       gatherer_(algorithm_->CreateBatchGatherer(root_)),
       eval_workers_({.settings = settings_,
                      .is_stopping = is_stopping_,
@@ -458,6 +459,7 @@ void SearchSession::RunGathererLoopBlocking() {
         .remaining_playouts = remaining_playouts,
         .max_collision_visits_count =
             settings_.collision_scaling.MaxVisitsFor(effective_nodes),
+        .is_ponder = is_ponder_,
     };
 
     const size_t max_leaves_count = static_cast<size_t>(std::min<uint64_t>(

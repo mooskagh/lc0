@@ -2963,6 +2963,208 @@ TEST(Lc5PuctTest, PriorDampingLeaderBreaksEqualVisitTiesByHigherStickyQ) {
   EXPECT_EQ(PickOneEdge(node, enabled), 1u);
 }
 
+TEST(Lc5PuctTest, WdlUtilityDefaultsAreInactiveAndBitIdentical) {
+  OptionsParser parser;
+  PuctParams::Populate(&parser);
+  const PuctParams defaults =
+      PuctParams::FromOptions(parser.GetOptionsDict(), kMlh);
+  EXPECT_FALSE(defaults.wdl_utility.HasRescale());
+  EXPECT_FALSE(defaults.wdl_utility.IsActive());
+  EXPECT_FLOAT_EQ(defaults.wdl_utility.ratio, 1.0f);
+  EXPECT_FLOAT_EQ(defaults.wdl_utility.diff, 0.0f);
+  EXPECT_FLOAT_EQ(defaults.wdl_utility.draw_score, 0.0f);
+  EXPECT_FLOAT_EQ(defaults.moves_left.threshold, 0.8f);
+
+  const Node node = MakeNode(
+      {.visits = 41, .q = 0.05f, .d = 0.50f},
+      {MakeEdge(kFileA, 0.50f), MakeEdge(kFileB, 0.35f),
+       MakeEdge(kFileC, 0.15f)},
+      {{.visits = 20, .q = 0.05f, .d = 0.85f},
+       {.visits = 20, .q = 0.05f, .d = 0.20f}});
+
+  std::vector<TestPolicy::BatchEdgePick> root_picks;
+  int root_limit = std::numeric_limits<int>::max();
+  TestPolicy::PickEdgesForBatch(node, defaults, /*visits_to_distribute=*/16,
+                                root_limit,
+                                std::numeric_limits<uint64_t>::max(),
+                                root_picks, /*contempt_sign=*/1.0f);
+
+  std::vector<TestPolicy::BatchEdgePick> opp_picks;
+  int opp_limit = std::numeric_limits<int>::max();
+  TestPolicy::PickEdgesForBatch(node, defaults, /*visits_to_distribute=*/16,
+                                opp_limit,
+                                std::numeric_limits<uint64_t>::max(),
+                                opp_picks, /*contempt_sign=*/-1.0f);
+
+  ASSERT_EQ(root_picks.size(), opp_picks.size());
+  EXPECT_EQ(root_limit, opp_limit);
+  for (size_t i = 0; i < root_picks.size(); ++i) {
+    EXPECT_EQ(root_picks[i].edge_index, opp_picks[i].edge_index);
+    EXPECT_EQ(root_picks[i].visit_count, opp_picks[i].visit_count);
+    EXPECT_EQ(root_picks[i].kind, opp_picks[i].kind);
+  }
+}
+
+TEST(Lc5PuctTest,
+     WdlContemptPrefersSharpWinningChancesAtRootAndFlipsSignForOpponent) {
+  OptionsParser parser;
+  PuctParams::Populate(&parser);
+  parser.SetUciOption("Contempt", "150");
+  PuctParams params =
+      PuctParams::FromOptions(parser.GetOptionsDict(), BackendAttributes{});
+  params.cpuct = 1.0f;
+  params.fpu_strategy = FpuStrategy::kAbsolute;
+  params.fpu_value = -1.0f;
+  params.prior_damping.beta = 0.0f;
+  ASSERT_TRUE(params.wdl_utility.IsActive());
+  ASSERT_GT(params.wdl_utility.diff, 0.0f);
+
+  // Two equal-prior, equal-visit, equal-Q edges: edge 0 is drawish (d=0.90),
+  // edge 1 is sharp (d=0.20).
+  const Node node = MakeNode(
+      {.visits = 41, .q = 0.0f, .d = 0.55f},
+      {MakeEdge(kFileA, 0.50f), MakeEdge(kFileB, 0.50f)},
+      {{.visits = 20, .q = 0.0f, .d = 0.90f},
+       {.visits = 20, .q = 0.0f, .d = 0.20f}});
+
+  // Root/our turn (+1.0f): positive contempt prefers sharp edge 1 over drawish
+  // edge 0.
+  std::vector<TestPolicy::BatchEdgePick> root_picks;
+  int root_limit = std::numeric_limits<int>::max();
+  TestPolicy::PickEdgesForBatch(node, params, /*visits_to_distribute=*/1,
+                                root_limit,
+                                std::numeric_limits<uint64_t>::max(),
+                                root_picks, /*contempt_sign=*/1.0f);
+  ASSERT_EQ(root_picks.size(), 1u);
+  EXPECT_EQ(root_picks[0].edge_index, 1u);
+
+  // Opponent turn (-1.0f): sign flips, so opponent prefers drawish edge 0 over
+  // sharp edge 1.
+  std::vector<TestPolicy::BatchEdgePick> opp_picks;
+  int opp_limit = std::numeric_limits<int>::max();
+  TestPolicy::PickEdgesForBatch(node, params, /*visits_to_distribute=*/1,
+                                opp_limit,
+                                std::numeric_limits<uint64_t>::max(),
+                                opp_picks, /*contempt_sign=*/-1.0f);
+  ASSERT_EQ(opp_picks.size(), 1u);
+  EXPECT_EQ(opp_picks[0].edge_index, 0u);
+
+  // Exact negamax antisymmetry: Utility(-q, d, -1) == -Utility(q, d, +1).
+  params.wdl_utility.ratio = 0.85f;
+  params.wdl_utility.draw_score = -0.08f;
+  for (const float q : {-0.6f, -0.25f, 0.0f, 0.25f, 0.6f}) {
+    for (const float d : {0.1f, 0.35f, 0.7f}) {
+      if (std::abs(q) + d >= 1.0f) continue;
+      const float u_pos = params.wdl_utility.Utility(q, d, 1.0f);
+      const float u_neg = params.wdl_utility.Utility(-q, d, -1.0f);
+      EXPECT_FLOAT_EQ(u_neg, -u_pos);
+    }
+  }
+}
+
+TEST(Lc5PuctTest,
+     WdlRescaleAndDrawScoreShiftSelectionWhileKeepingFillThinkingInfoObjective) {
+  OptionsParser parser;
+  PuctParams::Populate(&parser);
+  parser.SetUciOption("Contempt", "120");
+  parser.SetUciOption("WDLCalibrationElo", "3800");
+  parser.SetUciOption("DrawScore", "-0.15");
+  PuctParams params =
+      PuctParams::FromOptions(parser.GetOptionsDict(), BackendAttributes{});
+  params.cpuct = 1.0f;
+  params.fpu_strategy = FpuStrategy::kAbsolute;
+  params.fpu_value = -1.0f;
+  params.prior_damping.beta = 0.0f;
+  EXPECT_TRUE(params.wdl_utility.HasRescale());
+  EXPECT_LT(params.wdl_utility.ratio, 1.0f);
+  EXPECT_GT(params.wdl_utility.diff, 0.0f);
+  EXPECT_FLOAT_EQ(params.wdl_utility.draw_score, -0.15f);
+
+  // FillThinkingInfo must remain 100% objective (identical to baseline).
+  const Node node = MakeNode(
+      {.visits = 41, .q = 0.22f, .d = 0.48f},
+      {MakeEdge(kFileA, 0.50f), MakeEdge(kFileB, 0.50f)},
+      {{.visits = 20, .q = 0.22f, .d = 0.75f},
+       {.visits = 20, .q = 0.22f, .d = 0.20f}});
+  ThinkingInfo baseline_info;
+  TestPolicy::FillThinkingInfo(node, TestParams(), baseline_info);
+  ThinkingInfo contempt_info;
+  TestPolicy::FillThinkingInfo(node, params, contempt_info);
+  ASSERT_TRUE(baseline_info.score.has_value());
+  ASSERT_TRUE(contempt_info.score.has_value());
+  EXPECT_EQ(*contempt_info.score, *baseline_info.score);
+  ASSERT_TRUE(baseline_info.wdl.has_value());
+  ASSERT_TRUE(contempt_info.wdl.has_value());
+  EXPECT_EQ(contempt_info.wdl->w, baseline_info.wdl->w);
+  EXPECT_EQ(contempt_info.wdl->d, baseline_info.wdl->d);
+  EXPECT_EQ(contempt_info.wdl->l, baseline_info.wdl->l);
+
+  // DrawScore alone: negative draw_score avoids proven draws at root (+1) and
+  // seeks them at opponent nodes (-1).
+  Node draw_vs_sharp = MakeBoundedNode(
+      2, {kDraw, GameResultBounds{}}, {0.50f, 0.50f});
+  draw_vs_sharp.stats.visits = 41;
+  draw_vs_sharp.tried_stats(0).visits = 20;
+  draw_vs_sharp.tried_stats(0).q = 0.0f;
+  draw_vs_sharp.tried_stats(0).d = 1.0f;
+  draw_vs_sharp.tried_stats(1).visits = 20;
+  draw_vs_sharp.tried_stats(1).q = 0.0f;
+  draw_vs_sharp.tried_stats(1).d = 0.20f;
+
+  PuctParams draw_score_params = TestParams();
+  draw_score_params.sticky_endgames = true;
+  draw_score_params.cpuct = 1.0f;
+  draw_score_params.fpu_strategy = FpuStrategy::kAbsolute;
+  draw_score_params.fpu_value = -1.0f;
+  draw_score_params.prior_damping.beta = 0.0f;
+  draw_score_params.wdl_utility.draw_score = -0.20f;
+
+  std::vector<TestPolicy::BatchEdgePick> picks;
+  int limit = std::numeric_limits<int>::max();
+  TestPolicy::PickEdgesForBatch(draw_vs_sharp, draw_score_params, 1, limit,
+                                std::numeric_limits<uint64_t>::max(), picks,
+                                /*contempt_sign=*/1.0f);
+  ASSERT_EQ(picks.size(), 1u);
+  EXPECT_EQ(picks[0].edge_index, 1u);
+
+  limit = std::numeric_limits<int>::max();
+  TestPolicy::PickEdgesForBatch(draw_vs_sharp, draw_score_params, 1, limit,
+                                std::numeric_limits<uint64_t>::max(), picks,
+                                /*contempt_sign=*/-1.0f);
+  ASSERT_EQ(picks.size(), 1u);
+  EXPECT_EQ(picks[0].edge_index, 0u);
+}
+
+TEST(Lc5PuctTest, WdlUtilityIsNumericallySafeAtExtremes) {
+  const PuctParams::WdlUtility wdl{
+      .ratio = 0.5f, .diff = 1.2f, .max_s = 1.4f, .draw_score = -0.15f};
+  // Exact boundary preservation at W=1, L=1, D=1.
+  EXPECT_FLOAT_EQ(wdl.Utility(1.0f, 0.0f, 1.0f), 1.0f);
+  EXPECT_FLOAT_EQ(wdl.Utility(1.0f, 0.0f, -1.0f), 1.0f);
+  EXPECT_FLOAT_EQ(wdl.Utility(-1.0f, 0.0f, 1.0f), -1.0f);
+  EXPECT_FLOAT_EQ(wdl.Utility(-1.0f, 0.0f, -1.0f), -1.0f);
+  EXPECT_FLOAT_EQ(wdl.Utility(0.0f, 1.0f, 1.0f), -0.15f);
+  EXPECT_FLOAT_EQ(wdl.Utility(0.0f, 1.0f, -1.0f), 0.15f);
+
+  // Finite outputs at all extreme / degenerate / slight-overshoot WDL corners.
+  const std::pair<float, float> extremes[] = {
+      {1.0f, 0.0f},   {-1.0f, 0.0f},   {0.0f, 1.0f},    {0.0f, 0.0f},
+      {0.5f, 0.5f},   {-0.5f, 0.5f},   {0.9999f, 0.0f}, {-0.9999f, 0.0f},
+      {0.0f, 0.9999f}, {0.0f, 0.0001f}, {1.001f, -0.001f}, {-1.001f, 0.001f},
+  };
+  for (const float ratio : {0.1f, 1.0f, 10.0f}) {
+    const PuctParams::WdlUtility extreme_wdl{
+        .ratio = ratio, .diff = 2.0f, .max_s = 1.4f, .draw_score = -0.25f};
+    for (const auto& [q, d] : extremes) {
+      for (const float sign : {1.0f, -1.0f}) {
+        const float u = extreme_wdl.Utility(q, d, sign);
+        EXPECT_TRUE(std::isfinite(u))
+            << "ratio=" << ratio << " q=" << q << " d=" << d << " sign=" << sign;
+      }
+    }
+  }
+}
+
 }  // namespace
 }  // namespace lczero::lc5
 

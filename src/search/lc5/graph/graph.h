@@ -120,7 +120,8 @@ concept GraphPolicy =
         typename P::EdgeStats& edge_stats, const typename P::Params& params,
         const typename P::BackupValue& backup, const NodeEval& eval,
         int visits_to_distribute, int& max_limit_io,
-        uint64_t remaining_playouts, std::vector<BatchEdgePick<P>>& picks_out) {
+        uint64_t remaining_playouts, std::vector<BatchEdgePick<P>>& picks_out,
+        float contempt_sign) {
       { P::MakeNodeStats(eval) } -> std::same_as<typename P::NodeStats>;
       { P::BackupTerminal(node) } -> std::same_as<typename P::BackupValue>;
       {
@@ -131,7 +132,8 @@ concept GraphPolicy =
       } -> std::same_as<std::optional<typename P::BackupValue>>;
       {
         P::PickEdgesForBatch(const_node, params, visits_to_distribute,
-                             max_limit_io, remaining_playouts, picks_out)
+                             max_limit_io, remaining_playouts, picks_out,
+                             contempt_sign)
       } -> std::same_as<void>;
       {
         P::BackupThroughEdge(node, edge_stats, backup)
@@ -206,7 +208,7 @@ class GameGraph {
       NodeKey key, const typename P::Params& params, bool is_stop_at_proven,
       const std::optional<typename P::EdgeStats>& incoming_edge_stats,
       uint64_t remaining_playouts, int visits_to_distribute, int& max_limit_io,
-      std::vector<BatchEdgePick<P>>& picks_out);
+      std::vector<BatchEdgePick<P>>& picks_out, float contempt_sign = 1.0f);
 
   // O(1) indexed in-flight and backup operations along a gathered path.
   void AddEdgeInFlight(NodeKey key, uint16_t edge_index, uint32_t delta);
@@ -306,7 +308,7 @@ BatchSelectResult<P> GameGraph<P>::SelectEdgesForBatch(
     NodeKey key, const typename P::Params& params, bool is_stop_at_proven,
     const std::optional<typename P::EdgeStats>& incoming_edge_stats,
     uint64_t remaining_playouts, int visits_to_distribute, int& max_limit_io,
-    std::vector<BatchEdgePick<P>>& picks_out) {
+    std::vector<BatchEdgePick<P>>& picks_out, float contempt_sign) {
   auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
   Node* node = FindOrNull(shard.nodes, key);
@@ -329,7 +331,8 @@ BatchSelectResult<P> GameGraph<P>::SelectEdgesForBatch(
     }
   }
   P::PickEdgesForBatch(std::as_const(*node), params, visits_to_distribute,
-                       max_limit_io, remaining_playouts, picks_out);
+                       max_limit_io, remaining_playouts, picks_out,
+                       contempt_sign);
   ApplyBatchReservationsLocked(*node, picks_out);
   return {.status = BatchSelectResult<P>::kEdgesPicked};
 }

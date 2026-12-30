@@ -98,6 +98,116 @@ const OptionId kPriorDampFloor{
     "prior-damp-floor", "PriorDampFloor",
     "Minimum multiplier applied to a damped child prior so exploration is "
     "never hard-zeroed."};
+const OptionId kContempt{
+    "contempt", "Contempt",
+    "Simulated Elo advantage of our side over the opponent for selection-time "
+    "WDL rescaling. Positive favors winning chances over draws; 0 disables."};
+const OptionId kWdlCalibrationElo{
+    "wdl-calibration-elo", "WDLCalibrationElo",
+    "Elo of the active side for simplified logistic WDL calibration. Set to 0 "
+    "to use WDLDrawRateTarget / WDLRescaleRatio instead."};
+const OptionId kWdlRescaleRatio{
+    "wdl-rescale-ratio", "WDLRescaleRatio",
+    "Direct multiplier on the logistic WDL scale s' = s * ratio (< 1 sharpens "
+    "draws, > 1 softens draws). 1.0 retains raw WDL."};
+const OptionId kWdlDrawRateTarget{
+    "wdl-draw-rate-target", "WDLDrawRateTarget",
+    "Target draw rate in equal positions for accurate WDL rescaling. Ignored "
+    "if WDLCalibrationElo > 0. Set to 0 to retain raw WDL."};
+const OptionId kWdlDrawRateReference{
+    "wdl-draw-rate-reference", "WDLDrawRateReference",
+    "Reference draw rate predicted by the neural network at default settings "
+    "for WDL rescaling."};
+const OptionId kWdlBookExitBias{
+    "wdl-book-exit-bias", "WDLBookExitBias",
+    "Book exit bias used for accurate WDL contempt scaling (ignored if "
+    "WDLCalibrationElo > 0)."};
+const OptionId kWdlContemptAttenuation{
+    "wdl-contempt-attenuation", "WDLContemptAttenuation",
+    "Scales how Elo advantage is applied for contempt (0.5-0.6 typical for "
+    "match play, 1.0 for unattenuated)."};
+const OptionId kWdlMaxS{
+    "wdl-max-s", "WDLMaxS",
+    "Maximum sharpness s allowed in logistic WDL rescaling."};
+const OptionId kDrawScore{
+    "draw-score", "DrawScore",
+    "Linear selection-time draw utility adjustment from our side's "
+    "perspective (negative avoids draws, positive seeks draws). 0 disables."};
+
+constexpr float kContemptMaxValue = 420.0f;
+
+struct WdlRescaleCoefficients {
+  float ratio = 1.0f;
+  float diff = 0.0f;
+};
+
+// Logistic random-walk WDL rescaling coefficients (matches classic/params.cc).
+WdlRescaleCoefficients AccurateWdlRescaleParams(
+    float contempt, float draw_rate_target, float draw_rate_reference,
+    float book_exit_bias, float contempt_max, float contempt_attenuation) {
+  if (draw_rate_target > 0.0f && draw_rate_target < 0.001f) {
+    draw_rate_target = 0.001f;
+  }
+  const float scale_reference = 1.0f / std::log((1.0f + draw_rate_reference) /
+                                                (1.0f - draw_rate_reference));
+  const float scale_target =
+      draw_rate_target == 0.0f
+          ? scale_reference
+          : 1.0f / std::log((1.0f + draw_rate_target) /
+                            (1.0f - draw_rate_target));
+  const float ratio = scale_target / scale_reference;
+  const float diff =
+      scale_target / (scale_reference * scale_reference) /
+      (1.0f / std::pow(std::cosh(0.5f * (1.0f - book_exit_bias) / scale_target),
+                       2) +
+       1.0f / std::pow(std::cosh(0.5f * (1.0f + book_exit_bias) / scale_target),
+                       2)) *
+      std::log(10.0f) / 200.0f *
+      std::clamp(contempt, -contempt_max, contempt_max) * contempt_attenuation;
+  return {.ratio = ratio, .diff = diff};
+}
+
+float ConvertRegularToGamePairElo(float elo_regular) {
+  constexpr float kTransitionSharpness = 250.0f;
+  constexpr float kTransitionMidpoint = 2737.0f;
+  return elo_regular +
+         0.5f * kTransitionSharpness *
+             std::log(1.0f + std::exp((kTransitionMidpoint - elo_regular) /
+                                      kTransitionSharpness));
+}
+
+WdlRescaleCoefficients SimplifiedWdlRescaleParams(float contempt,
+                                                  float draw_rate_reference,
+                                                  float elo_active,
+                                                  float contempt_max,
+                                                  float contempt_attenuation) {
+  constexpr float kScaleZero = 15.0f;
+  constexpr float kEloSlope = 425.0f;
+  constexpr float kOffset = 6.75f;
+
+  const float scale_reference = 1.0f / std::log((1.0f + draw_rate_reference) /
+                                                (1.0f - draw_rate_reference));
+  float elo_opp =
+      elo_active - std::clamp(contempt, -contempt_max, contempt_max);
+  elo_active = ConvertRegularToGamePairElo(elo_active);
+  elo_opp = ConvertRegularToGamePairElo(elo_opp);
+  const float scale_active =
+      1.0f / (1.0f / kScaleZero + std::exp(elo_active / kEloSlope - kOffset));
+  const float scale_opp =
+      1.0f / (1.0f / kScaleZero + std::exp(elo_opp / kEloSlope - kOffset));
+  const float scale_target =
+      std::sqrt((scale_active * scale_active + scale_opp * scale_opp) / 2.0f);
+  const float ratio = scale_target / scale_reference;
+  const float mu_active =
+      -std::log(10.0f) / 200.0f * kScaleZero * kEloSlope *
+      std::log(1.0f + std::exp(-elo_active / kEloSlope + kOffset) / kScaleZero);
+  const float mu_opp =
+      -std::log(10.0f) / 200.0f * kScaleZero * kEloSlope *
+      std::log(1.0f + std::exp(-elo_opp / kEloSlope + kOffset) / kScaleZero);
+  const float diff = 1.0f / (scale_reference * scale_reference) *
+                     (mu_active - mu_opp) * contempt_attenuation;
+  return {.ratio = ratio, .diff = diff};
+}
 
 }  // namespace
 
@@ -130,10 +240,41 @@ void PuctParams::Populate(OptionsParser* options) {
   options->Add<IntOption>(kPriorDampMinVisits, 1, 10000) = pd.min_visits;
   options->Add<FloatOption>(kPriorDampRampK, 0.0f, 10000.0f) = pd.ramp_k;
   options->Add<FloatOption>(kPriorDampFloor, 0.0f, 1.0f) = pd.floor;
+  const auto& wdl = defaults.wdl_utility;
+  options->Add<FloatOption>(kContempt, -1000.0f, 1000.0f) = 0.0f;
+  options->Add<FloatOption>(kWdlCalibrationElo, 0.0f, 10000.0f) = 0.0f;
+  options->Add<FloatOption>(kWdlRescaleRatio, 0.1f, 10.0f) = wdl.ratio;
+  options->Add<FloatOption>(kWdlDrawRateTarget, 0.0f, 0.999f) = 0.0f;
+  options->Add<FloatOption>(kWdlDrawRateReference, 0.001f, 0.999f) = 0.5f;
+  options->Add<FloatOption>(kWdlBookExitBias, -2.0f, 2.0f) = 0.65f;
+  options->Add<FloatOption>(kWdlContemptAttenuation, -10.0f, 10.0f) = 1.0f;
+  options->Add<FloatOption>(kWdlMaxS, 0.0f, 10.0f) = wdl.max_s;
+  options->Add<FloatOption>(kDrawScore, -1.0f, 1.0f) = wdl.draw_score;
 }
 
 PuctParams PuctParams::FromOptions(const OptionsDict& options,
                                    const BackendAttributes& backend) {
+  const float contempt = options.Get<float>(kContempt);
+  const float calibration_elo = options.Get<float>(kWdlCalibrationElo);
+  const float rescale_ratio = options.Get<float>(kWdlRescaleRatio);
+  const float draw_rate_target = options.Get<float>(kWdlDrawRateTarget);
+  const float draw_rate_reference = options.Get<float>(kWdlDrawRateReference);
+  const float book_exit_bias = options.Get<float>(kWdlBookExitBias);
+  const float contempt_attenuation =
+      options.Get<float>(kWdlContemptAttenuation);
+
+  WdlRescaleCoefficients wdl_coeffs{.ratio = 1.0f, .diff = 0.0f};
+  if (calibration_elo > 0.0f) {
+    wdl_coeffs = SimplifiedWdlRescaleParams(
+        contempt, draw_rate_reference, calibration_elo, kContemptMaxValue,
+        contempt_attenuation);
+  } else if (contempt != 0.0f || draw_rate_target != 0.0f) {
+    wdl_coeffs = AccurateWdlRescaleParams(
+        contempt, draw_rate_target, draw_rate_reference, book_exit_bias,
+        kContemptMaxValue, contempt_attenuation);
+  }
+  wdl_coeffs.ratio *= rescale_ratio;
+
   return {
       .cpuct = options.Get<float>(kCpuct),
       .cpuct_base = options.Get<float>(kCpuctBase),
@@ -153,12 +294,15 @@ PuctParams PuctParams::FromOptions(const OptionsDict& options,
            .scaled_factor = options.Get<float>(kMovesLeftScaledFactor),
            .quadratic_factor = options.Get<float>(kMovesLeftQuadraticFactor)},
       .sticky_endgames = options.Get<bool>(kStickyEndgames),
-      .prior_damping = {
-          .beta = options.Get<float>(kPriorDampBeta),
-          .margin = options.Get<float>(kPriorDampMargin),
-          .min_visits = options.Get<int>(kPriorDampMinVisits),
-          .ramp_k = options.Get<float>(kPriorDampRampK),
-          .floor = options.Get<float>(kPriorDampFloor)}};
+      .prior_damping = {.beta = options.Get<float>(kPriorDampBeta),
+                        .margin = options.Get<float>(kPriorDampMargin),
+                        .min_visits = options.Get<int>(kPriorDampMinVisits),
+                        .ramp_k = options.Get<float>(kPriorDampRampK),
+                        .floor = options.Get<float>(kPriorDampFloor)},
+      .wdl_utility = {.ratio = wdl_coeffs.ratio,
+                      .diff = wdl_coeffs.diff,
+                      .max_s = options.Get<float>(kWdlMaxS),
+                      .draw_score = options.Get<float>(kDrawScore)}};
 }
 
 float PuctParams::MovesLeft::Utility(float child_m, float node_m,
