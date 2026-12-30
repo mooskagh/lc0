@@ -98,6 +98,18 @@ const OptionId kPriorDampFloor{
     "prior-damp-floor", "PriorDampFloor",
     "Minimum multiplier applied to a damped child prior so exploration is "
     "never hard-zeroed."};
+const OptionId kImplicitMinimaxAlpha{
+    "implicit-minimax-alpha", "ImplicitMinimaxAlpha",
+    "Mixing weight for confidence-gated implicit-minimax Q in PUCT selection "
+    "utility: u = (1 - alpha) * Q + alpha * Q_mm. Set to 0 to disable."};
+const OptionId kImplicitMinimaxMinVisits{
+    "implicit-minimax-min-visits", "ImplicitMinimaxMinVisits",
+    "Minimum child edge visits required before a child is eligible to set a "
+    "node's confidence-gated implicit-minimax value."};
+const OptionId kImplicitMinimaxLcbZ{
+    "implicit-minimax-lcb-z", "ImplicitMinimaxLcbZ",
+    "WDL lower-confidence-bound multiplier used to gate eligible children "
+    "when selecting the implicit-minimax best reply."};
 
 }  // namespace
 
@@ -130,6 +142,10 @@ void PuctParams::Populate(OptionsParser* options) {
   options->Add<IntOption>(kPriorDampMinVisits, 1, 10000) = pd.min_visits;
   options->Add<FloatOption>(kPriorDampRampK, 0.0f, 10000.0f) = pd.ramp_k;
   options->Add<FloatOption>(kPriorDampFloor, 0.0f, 1.0f) = pd.floor;
+  const auto& im = defaults.implicit_minimax;
+  options->Add<FloatOption>(kImplicitMinimaxAlpha, 0.0f, 1.0f) = im.alpha;
+  options->Add<IntOption>(kImplicitMinimaxMinVisits, 1, 10000) = im.min_visits;
+  options->Add<FloatOption>(kImplicitMinimaxLcbZ, 0.0f, 10.0f) = im.lcb_z;
 }
 
 PuctParams PuctParams::FromOptions(const OptionsDict& options,
@@ -153,12 +169,15 @@ PuctParams PuctParams::FromOptions(const OptionsDict& options,
            .scaled_factor = options.Get<float>(kMovesLeftScaledFactor),
            .quadratic_factor = options.Get<float>(kMovesLeftQuadraticFactor)},
       .sticky_endgames = options.Get<bool>(kStickyEndgames),
-      .prior_damping = {
-          .beta = options.Get<float>(kPriorDampBeta),
-          .margin = options.Get<float>(kPriorDampMargin),
-          .min_visits = options.Get<int>(kPriorDampMinVisits),
-          .ramp_k = options.Get<float>(kPriorDampRampK),
-          .floor = options.Get<float>(kPriorDampFloor)}};
+      .prior_damping = {.beta = options.Get<float>(kPriorDampBeta),
+                        .margin = options.Get<float>(kPriorDampMargin),
+                        .min_visits = options.Get<int>(kPriorDampMinVisits),
+                        .ramp_k = options.Get<float>(kPriorDampRampK),
+                        .floor = options.Get<float>(kPriorDampFloor)},
+      .implicit_minimax = {
+          .alpha = options.Get<float>(kImplicitMinimaxAlpha),
+          .min_visits = options.Get<int>(kImplicitMinimaxMinVisits),
+          .lcb_z = options.Get<float>(kImplicitMinimaxLcbZ)}};
 }
 
 float PuctParams::MovesLeft::Utility(float child_m, float node_m,

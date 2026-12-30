@@ -57,7 +57,8 @@ struct TestPolicy : PuctPolicy<TestPolicy> {
 
   static BackupValue BackupThroughEdge(Node<TestPolicy>& node,
                                        EdgeStats& edge_stats,
-                                       const BackupValue& backup) {
+                                       const BackupValue& backup,
+                                       const Params& /*params*/) {
     node.stats.Add(backup.value);
     edge_stats.Add(backup.value);
     TightenEdgeBounds(node, edge_stats, backup.bounds);
@@ -1071,7 +1072,8 @@ TEST(Lc5GraphTest, NonPrefixEdgeReservationExpandsTriedCleanly) {
     }
     static BackupValue BackupThroughEdge(Node<NonPrefixPolicy>& node,
                                          EdgeStats& edge_stats,
-                                         const BackupValue& backup) {
+                                         const BackupValue& backup,
+                                         const Params& /*params*/) {
       node.stats.Add(backup.value);
       edge_stats.Add(backup.value);
       return {backup.value.Parent(), node.stats.bounds.Parent()};
@@ -1146,7 +1148,8 @@ TEST(Lc5GraphTest, CustomNonValueStatsPolicyWorksWithGameGraph) {
     }
     static BackupValue BackupThroughEdge(Node<CustomPolicy>& node,
                                          EdgeStats& edge_stats,
-                                         const BackupValue& backup) {
+                                         const BackupValue& backup,
+                                         const Params& /*params*/) {
       ++node.stats.sample_count;
       ++edge_stats.traversal_count;
       node.stats.is_pinned |= backup.is_pin;
@@ -1267,7 +1270,8 @@ TEST(Lc5GraphTest, SelectEdgesForBatchReturnsDivergedWithoutReserving) {
     }
     static BackupValue BackupThroughEdge(Node<DivergingPolicy>& node,
                                          EdgeStats& edge_stats,
-                                         const BackupValue& backup) {
+                                         const BackupValue& backup,
+                                         const Params& /*params*/) {
       node.stats.Add(backup.value);
       edge_stats.Add(backup.value);
       TightenEdgeBounds(node, edge_stats, backup.bounds);
@@ -1371,7 +1375,8 @@ TEST(Lc5GraphTest, SelectEdgesForBatchAppliesMixedMultiEdgeReservations) {
     }
     static BackupValue BackupThroughEdge(Node<MixedPicksPolicy>& node,
                                          EdgeStats& edge_stats,
-                                         const BackupValue& backup) {
+                                         const BackupValue& backup,
+                                         const Params& /*params*/) {
       node.stats.Add(backup.value);
       edge_stats.Add(backup.value);
       return {backup.value.Parent(), node.stats.bounds.Parent()};

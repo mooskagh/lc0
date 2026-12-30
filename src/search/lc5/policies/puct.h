@@ -96,6 +96,16 @@ struct PuctParams {
     float floor = 0.05f;
   };
   PriorDamping prior_damping = {};
+  // Confidence-gated implicit-minimax dual-track selection (Lanctot et al.
+  // 2014): maintains an LCB-gated minimax value alongside the MC mean and
+  // blends it into selection utility `u = (1 - alpha) * Q + alpha * Q_mm`.
+  // Set `alpha = 0` to disable (bit-identical to pure mean selection).
+  struct ImplicitMinimax {
+    float alpha = 0.10f;
+    int min_visits = 16;
+    float lcb_z = 1.5f;
+  };
+  ImplicitMinimax implicit_minimax = {};
 
   static void Populate(OptionsParser* options);
   // Moves-left stays off if the backend has no moves-left head.
@@ -117,6 +127,8 @@ template <typename Self>
 struct PuctPolicy {
   using Params = PuctParams;
 
+  static constexpr bool kSupportsImplicitMinimax = false;
+
   // Node stats are from the node's side to move, edge stats from the edge's
   // parent's.
   using NodeStats = ValueStats;
@@ -125,6 +137,7 @@ struct PuctPolicy {
     VisitValue value{};
     GameResultBounds bounds = {};
     uint32_t child_visits = 0;
+    float minimax_q = 0.0f;
     bool is_repetition = false;
   };
 
@@ -133,6 +146,7 @@ struct PuctPolicy {
   static NodeStats MakeNodeStats(const NodeEval& eval) {
     NodeStats stats;
     stats.Add(eval.leaf);
+    stats.SetMinimaxQ(eval.leaf.q);
     if (IsExact(eval.terminal)) {
       stats.bounds = GameResultBounds::Exact(eval.leaf.q, eval.leaf.m);
     }
@@ -149,6 +163,7 @@ struct PuctPolicy {
                           ? GameResultBounds::Exact(value.q, value.m).Parent()
                           : GameResultBounds{},
             .child_visits = 1,
+            .minimax_q = -value.q,
             .is_repetition = terminal == TerminalKind::kRepetition};
   }
   // Updates a materialized terminal node with one visit and returns the
@@ -178,6 +193,7 @@ struct PuctPolicy {
     backup = {.value = {.q = 0.0f, .d = 1.0f, .m = parent_moves_left},
               .bounds = {},
               .child_visits = 0,
+              .minimax_q = 0.0f,
               .is_repetition = true};
     return true;
   }
@@ -235,17 +251,6 @@ struct PuctPolicy {
     }
   }
 
- private:
-  // Adds a leaf visit directly to `node` (no outgoing edge) and returns what
-  // the parent receives. Exact terminal bounds are already set by
-  // MakeNodeStats at insertion, and non-terminal nodes keep the bounds from
-  // their edges.
-  static BackupValue BackupLeaf(Node<Self>& node, const VisitValue& value,
-                                bool is_repetition) {
-    node.stats.Add(value);
-    return Self::MakeLeafParentBackup(std::as_const(node), value,
-                                      is_repetition);
-  }
   // Clamps `stats.Q()` to `[bounds.lower, bounds.upper]` when StickyEndgames is
   // enabled (for proven nodes `lower == upper`, returning the exact outcome).
   static float StickyQ(const ValueStats& stats, const Params& params) {
@@ -254,9 +259,28 @@ struct PuctPolicy {
                                    stats.bounds.upper)
                : stats.Q();
   }
+  static float StickyMinimaxQ(const ValueStats& stats, const Params& params) {
+    return params.sticky_endgames
+               ? std::clamp<float>(stats.MinimaxQ(), stats.bounds.lower,
+                                   stats.bounds.upper)
+               : stats.MinimaxQ();
+  }
   static bool IsProvenLoss(const ValueStats& stats, const Params& params) {
     return params.sticky_endgames && stats.bounds.Proven() &&
            stats.bounds.lower < 0;
+  }
+
+ private:
+  // Adds a leaf visit directly to `node` (no outgoing edge) and returns what
+  // the parent receives. Exact terminal bounds are already set by
+  // MakeNodeStats at insertion, and non-terminal nodes keep the bounds from
+  // their edges.
+  static BackupValue BackupLeaf(Node<Self>& node, const VisitValue& value,
+                                bool is_repetition) {
+    node.stats.Add(value);
+    node.stats.SetMinimaxQ(value.q);
+    return Self::MakeLeafParentBackup(std::as_const(node), value,
+                                      is_repetition);
   }
   // The index of the best move in `node.edges`.
   static size_t GetBestMoveIndex(const Node<Self>& node, const Params& params);
@@ -358,13 +382,21 @@ void PuctPolicy<Self>::PickEdgesForBatch(
           : stats.Q() - params.fpu_value * std::sqrt(visited_policy);
   const bool is_moves_left_active = params.moves_left.ActiveAt(stats.Q());
 
+  const float minimax_alpha =
+      Self::kSupportsImplicitMinimax ? params.implicit_minimax.alpha : 0.0f;
   const auto edge_utility = [&](const TriedEdge<Self>& edge) -> float {
     if (edge.stats.visits == 0) return fpu;
     const float q = StickyQ(edge.stats, params);
     if (params.sticky_endgames && edge.stats.bounds.Proven()) return q;
-    return is_moves_left_active ? q + params.moves_left.Utility(
-                                          edge.stats.M() - 1.0f, stats.M(), q)
-                                : q;
+    const float blended_q =
+        minimax_alpha > 0.0f
+            ? (1.0f - minimax_alpha) * q +
+                  minimax_alpha * StickyMinimaxQ(edge.stats, params)
+            : q;
+    return is_moves_left_active
+               ? blended_q + params.moves_left.Utility(edge.stats.M() - 1.0f,
+                                                       stats.M(), q)
+               : blended_q;
   };
   const auto visits_started = [](const TriedEdge<Self>& edge) -> uint32_t {
     return edge.stats.visits + edge.in_flight();
