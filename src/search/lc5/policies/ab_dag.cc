@@ -92,6 +92,7 @@ uint64_t EdgePathKey(uint64_t parent_path_hash, uint16_t edge_index) {
 struct NodeBoundsResult {
   float lo = -1.0f;
   float hi = 1.0f;
+  uint8_t best_edge_index = AbNodeStats::kNoBestEdge;
   bool is_rep_dependent = false;
 };
 
@@ -167,42 +168,45 @@ NodeBoundsResult ComputeNodeBounds(const Node<AbDag>& node, int8_t depth,
   const size_t active_count = AbDag::ActiveEdgeCount(node, params);
   float best_lo = -1.0f;
   float best_hi = -1.0f;
-  bool lo_from_rep = false;
-  bool hi_from_rep = false;
+  uint8_t best_edge_index = 0;
+  bool is_lo_from_rep = false;
+  bool is_hi_from_rep = false;
 
   for (size_t i = 0; i < active_count; ++i) {
     float edge_lo = -1.0f;
     float edge_hi = 1.0f;
-    bool edge_is_rep = false;
+    bool is_edge_rep = false;
     if (override_edge_index && i == *override_edge_index) {
       edge_lo = override_lo;
       edge_hi = override_hi;
-      edge_is_rep = true;
+      is_edge_rep = true;
     } else {
       const EdgeView view = InspectEdge(node, i, depth, params, ctx);
       edge_lo = view.lo;
       edge_hi = view.hi;
-      edge_is_rep = view.is_rep;
+      is_edge_rep = view.is_rep;
     }
 
     if (edge_lo > best_lo) {
       best_lo = edge_lo;
-      lo_from_rep = edge_is_rep;
-    } else if (edge_lo == best_lo && !edge_is_rep) {
-      lo_from_rep = false;
+      best_edge_index = static_cast<uint8_t>(i);
+      is_lo_from_rep = is_edge_rep;
+    } else if (edge_lo == best_lo && !is_edge_rep) {
+      is_lo_from_rep = false;
     }
 
     if (edge_hi > best_hi) {
       best_hi = edge_hi;
-      hi_from_rep = edge_is_rep;
-    } else if (edge_hi == best_hi && !edge_is_rep) {
-      hi_from_rep = false;
+      is_hi_from_rep = is_edge_rep;
+    } else if (edge_hi == best_hi && !is_edge_rep) {
+      is_hi_from_rep = false;
     }
   }
 
   return {.lo = best_lo,
           .hi = std::max(best_lo, best_hi),
-          .is_rep_dependent = lo_from_rep || hi_from_rep};
+          .best_edge_index = best_edge_index,
+          .is_rep_dependent = is_lo_from_rep || is_hi_from_rep};
 }
 
 GameResultBounds ComputeBoundsFromEdges(const Node<AbDag>& node) {
@@ -259,26 +263,87 @@ int8_t InferNodeDepth(const Node<AbDag>& node, int8_t child_depth,
   return static_cast<int8_t>(std::clamp(top_d, 1, d_max));
 }
 
+int8_t RequiredChildDepth(const Node<AbDag>& node, size_t edge_index,
+                          int8_t node_depth, const AbDag::Params& params) {
+  const int8_t reduction = AbDag::PolicyLmrReduction(node, edge_index, params);
+  return static_cast<int8_t>(std::max(
+      0, static_cast<int>(node_depth) - 1 - static_cast<int>(reduction)));
+}
+
 size_t GetBestMoveIndex(const Node<AbDag>& node, const AbDag::Params& params) {
   const auto edges = node.edges();
   const auto tried = node.tried();
   assert(!edges.empty());
 
   const size_t active_count = AbDag::ActiveEdgeCount(node, params);
-  const size_t scan_count = std::min(edges.size(),
-                                     std::max(active_count, tried.size()));
-  size_t best_index = 0;
+  const size_t scan_count =
+      std::min(edges.size(), std::max(active_count, tried.size()));
 
+  // Always prefer the shortest proven win if any tried edge is proven won.
+  size_t best_win_index = edges.size();
+  uint8_t best_win_plies = 255;
+  bool has_non_loss = tried.size() < edges.size();
+  for (size_t i = 0; i < tried.size(); ++i) {
+    const GameResultBounds& b = tried[i].stats.bounds;
+    if (b.Proven() && b.lower == 1) {
+      if (best_win_index == edges.size() || b.plies < best_win_plies) {
+        best_win_index = i;
+        best_win_plies = b.plies;
+      }
+    }
+    if (!b.Proven() || b.lower >= 0) {
+      has_non_loss = true;
+    }
+  }
+  if (best_win_index < edges.size()) return best_win_index;
+
+  // Preserve the PV move from the last completed depth mid-iteration so
+  // temporary `lo = -1.0` resets on the PV edge while searching `D_complete + 1`
+  // never cause a blunder; only switch if another edge proves a strictly better
+  // lower bound at the new depth (or if the saved PV edge is now a proven loss).
+  const uint8_t saved_pv = node.stats.best_edge_index;
+  if (saved_pv < edges.size() && node.stats.completed_depth >= 1) {
+    const bool is_pv_proven_loss =
+        saved_pv < tried.size() && tried[saved_pv].stats.bounds.Proven() &&
+        tried[saved_pv].stats.bounds.lower < 0;
+    if (!is_pv_proven_loss || !has_non_loss) {
+      const int8_t next_depth = static_cast<int8_t>(std::min<int>(
+          AbDag::kMaxDepth, static_cast<int>(node.stats.completed_depth) + 1));
+      const int8_t pv_req_next =
+          RequiredChildDepth(node, saved_pv, next_depth, params);
+      float best_lo = node.stats.completed_value;
+      if (saved_pv < tried.size() &&
+          tried[saved_pv].stats.depth >= pv_req_next &&
+          tried[saved_pv].stats.lo > -1.0f + kBoundEps) {
+        best_lo = tried[saved_pv].stats.lo;
+      }
+      size_t best_index = saved_pv;
+      for (size_t i = 0; i < tried.size(); ++i) {
+        if (i == saved_pv) continue;
+        const AbEdgeStats& es = tried[i].stats;
+        if (es.bounds.Proven() && es.bounds.lower < 0 && has_non_loss) continue;
+        const int8_t req_next = RequiredChildDepth(node, i, next_depth, params);
+        if (es.depth >= req_next && es.lo > best_lo + kBoundEps) {
+          best_lo = es.lo;
+          best_index = i;
+        }
+      }
+      return best_index;
+    }
+  }
+
+  size_t best_index = 0;
   const auto rank = [&](size_t index) {
     const bool is_tried = index < tried.size();
     const AbEdgeStats es = is_tried ? tried[index].stats : AbEdgeStats{};
-    const int outcome = es.bounds.Proven() ? static_cast<int>(es.bounds.lower) : 0;
+    const int outcome =
+        es.bounds.Proven() ? static_cast<int>(es.bounds.lower) : 0;
     const int plies_key = -outcome * static_cast<int>(es.bounds.plies);
     const int is_searched = (es.depth >= 0 || es.bounds.Proven()) ? 1 : 0;
-    const float lo = es.bounds.Proven() ? static_cast<float>(es.bounds.lower)
-                                        : es.lo;
-    const float hi = es.bounds.Proven() ? static_cast<float>(es.bounds.lower)
-                                        : es.hi;
+    const float lo =
+        es.bounds.Proven() ? static_cast<float>(es.bounds.lower) : es.lo;
+    const float hi =
+        es.bounds.Proven() ? static_cast<float>(es.bounds.lower) : es.hi;
     return std::tuple(outcome, plies_key, is_searched, lo, es.depth, hi,
                       es.visits, -static_cast<int>(index));
   };
@@ -405,6 +470,10 @@ AbDag::DescentContext AbDag::MakeRootContext(const Node<AbDag>& root,
                                                        : v_prev - half_low;
     }
   }
+  // If very small `AbAspiration` didn't reach full bounds in 16 doublings,
+  // snap directly so root never spins on a non-exact aspiration cutoff.
+  if (bounds.lo >= beta - kBoundEps) beta = 1.0f;
+  if (bounds.hi <= alpha + kBoundEps) alpha = -1.0f;
   if (alpha >= beta - kBoundEps) {
     alpha = -1.0f;
     beta = 1.0f;
@@ -478,11 +547,13 @@ AbDag::NodeStats AbDag::MakeNodeStats(const NodeEval& eval) {
   NodeStats stats{
       .visits = 1,
       .v0 = std::clamp(eval.leaf.q, -1.0f, 1.0f),
-      .d0 = std::clamp(eval.leaf.d, 0.0f, 1.0f),
-      .bounds = {},
-      .completed_depth = 0,
       .completed_value = std::clamp(eval.leaf.q, -1.0f, 1.0f),
+      .d0_q16 = 0,
+      .best_edge_index = AbNodeStats::kNoBestEdge,
+      .completed_depth = 0,
+      .bounds = {},
   };
+  stats.SetD0(eval.leaf.d);
   if (IsExact(eval.terminal)) {
     stats.bounds = GameResultBounds::Exact(eval.leaf.q, eval.leaf.m);
     stats.completed_value = static_cast<float>(stats.bounds.lower);
@@ -551,6 +622,7 @@ std::optional<AbDag::BackupValue> AbDag::TryShortCircuit(
         .depth = 0,
         .bounds = node.stats.bounds.Parent(),
         .is_repetition = false,
+        .is_short_circuit = true,
     };
   }
 
@@ -564,10 +636,17 @@ std::optional<AbDag::BackupValue> AbDag::TryShortCircuit(
   }
 
   ++node.stats.visits;
-  if (is_exact && !bounds.is_rep_dependent &&
+  // Advance completed_depth/value/best_edge_index on exact resolution.
+  // For shared interior nodes, never persist repetition-dependent state;
+  // for the root itself, advance so a perpetual-check draw doesn't spin at D
+  // and GetBestMove selects the drawing move.
+  if (is_exact && (!bounds.is_rep_dependent || ctx.is_root) &&
       ctx.depth >= node.stats.completed_depth) {
     node.stats.completed_depth = ctx.depth;
     node.stats.completed_value = 0.5f * (bounds.lo + bounds.hi);
+    if (bounds.best_edge_index < node.edges().size()) {
+      node.stats.best_edge_index = bounds.best_edge_index;
+    }
   }
   return BackupValue{
       .lo = -bounds.hi,
@@ -576,6 +655,7 @@ std::optional<AbDag::BackupValue> AbDag::TryShortCircuit(
       .bounds = bounds.is_rep_dependent ? GameResultBounds{}
                                         : node.stats.bounds.Parent(),
       .is_repetition = bounds.is_rep_dependent,
+      .is_short_circuit = true,
   };
 }
 
@@ -613,9 +693,12 @@ void AbDag::PickEdgesForBatch(const Node<AbDag>& node, const Params& params,
   size_t l_max1_index = active_count;
   bool has_completed_child = false;
 
-  // Identify the best previously-searched PV move (depth >= 0) for tie-breaking
-  // when multiple edges share the same upper bound `u_i`.
-  size_t pv_hint_index = active_count;
+  // Identify the PV move for tie-breaking when multiple edges share the same
+  // upper bound `u_i`. Prefer the persisted `best_edge_index` from the last
+  // completed depth so mid-iteration `lo = -1.0` resets don't drop PV ordering.
+  size_t pv_hint_index = node.stats.best_edge_index < active_count
+                             ? static_cast<size_t>(node.stats.best_edge_index)
+                             : active_count;
   float best_pv_hint = -2.0f;
 
   for (size_t i = 0; i < active_count; ++i) {
@@ -631,7 +714,8 @@ void AbDag::PickEdgesForBatch(const Node<AbDag>& node, const Params& params,
     } else if (l_i > l_max2) {
       l_max2 = l_i;
     }
-    if (i < tried.size() && tried[i].stats.depth >= 0) {
+    if (node.stats.best_edge_index >= active_count && i < tried.size() &&
+        tried[i].stats.depth >= 0) {
       const float hint = 0.5f * (tried[i].stats.lo + tried[i].stats.hi);
       if (hint > best_pv_hint) {
         best_pv_hint = hint;
@@ -886,7 +970,8 @@ AbDag::BackupValue AbDag::BackupThroughEdge(Node<AbDag>& node,
         edge_stats.lo = backup.lo;
         edge_stats.hi = backup.hi;
       }
-    } else if (edge_stats.hi - edge_stats.lo > kBoundEps &&
+    } else if (backup.is_short_circuit &&
+               edge_stats.hi - edge_stats.lo > kBoundEps &&
                (backup.hi - backup.lo <= kBoundEps ||
                 backup.lo > edge_stats.lo + kBoundEps ||
                 backup.hi < edge_stats.hi - kBoundEps)) {
@@ -907,6 +992,9 @@ AbDag::BackupValue AbDag::BackupThroughEdge(Node<AbDag>& node,
       d_node >= node.stats.completed_depth) {
     node.stats.completed_depth = d_node;
     node.stats.completed_value = 0.5f * (bounds.lo + bounds.hi);
+    if (bounds.best_edge_index < node.edges().size()) {
+      node.stats.best_edge_index = bounds.best_edge_index;
+    }
   }
 
   return BackupValue{
@@ -915,6 +1003,7 @@ AbDag::BackupValue AbDag::BackupThroughEdge(Node<AbDag>& node,
       .depth = d_node,
       .bounds = node.stats.bounds.Parent(),
       .is_repetition = false,
+      .is_short_circuit = false,
   };
 }
 
@@ -947,8 +1036,9 @@ void AbDag::FillThinkingInfo(const Node<AbDag>& node, const Params& /*params*/,
   const float q = std::clamp(
       stats.completed_depth >= 0 ? stats.completed_value : stats.v0, -1.0f,
       1.0f);
-  const float d = bounds.Proven() ? (bounds.lower == 0 ? 1.0f : 0.0f)
-                                  : std::clamp(stats.d0, 0.0f, 1.0f - std::abs(q));
+  const float d = bounds.Proven()
+                      ? (bounds.lower == 0 ? 1.0f : 0.0f)
+                      : std::clamp(stats.D0(), 0.0f, 1.0f - std::abs(q));
   info.wdl = WdlFromValue(q, d);
   info.mate.reset();
   info.score = CentipawnsFromQ(q);

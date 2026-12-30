@@ -27,7 +27,6 @@
 
 #include "search/lc5/policies/ab_dag.h"
 
-#include <absl/algorithm/container.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -328,18 +327,7 @@ TEST(Lc5AbDagTest, FixedDepthMatchesBruteForceNegamax) {
 }
 
 TEST(Lc5AbDagTest, DetectsForcedMateIn2) {
-  // Classic mate in 2: 1. Qa8+ Kxa8 (or 1. Rc8+ Rxc8 2. Qxc8#).
-  // Use a clean forced mate-in-2: White Kb6, Ra1; Black Ka8 -> 1. Ra7+ Kb8 2. Ra8#
-  // Even simpler: White Kf6, Qg6; Black Kh8 -> 1. Qg7# is mate in 1.
-  // Forced mate in 2: White Kf6, Rh1; Black Kh8, Pg7 -> 1. Kf7 (or 1. Kg6+) ...
-  // Classic unmistakable mate in 2:
-  // White: Kg1, Qd1, Re1; Black: Kg8, Pf7, Pg7, Ph7, Ra8 (back rank mate in 2:
-  // 1. Re8+ Rxe8 ... wait that's mate in 2 only if 1.Qd8+ Rxd8 2.Re8+ Rxe8 no).
-  // Clean 100% forced mate-in-2: White Ka6, Qb7, Rc1; Black Ka8 (stalemate? no)
-  // White: Kb6, Qd7; Black: Ka8, Pb8 -> illegal.
-  // Standard puzzle: "6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1" -> 1. Rd8# is mate in 1.
-  // Mate in 2: "r5k1/5ppp/8/8/8/8/4RPPP/4R1K1 w - - 0 1"
-  // 1. Re8+ Rxe8 2. Rxe8# (only legal reply for Black is Rxe8).
+  // Forced mate in 2: 1. Re8+ Rxe8 2. Rxe8#.
   constexpr std::string_view kMateIn2Fen =
       "r5k1/5ppp/8/8/8/8/4RPPP/4R1K1 w - - 0 1";
   SyntheticEvalBackend neutral_backend([](const Position&) { return 0.0f; });
@@ -355,23 +343,7 @@ TEST(Lc5AbDagTest, DetectsForcedMateIn2) {
 }
 
 TEST(Lc5AbDagTest, DetectsForcedMateIn3) {
-  // Forced mate in 3:
-  // White: Kg1, Re1, Rd1, Qc2; Black: Kg8, Ra8, Rb8, Pf7, Pg7, Ph7
-  // Wait: 1. Re8+ Rxe8 2. Rxe8+ Rxe8 -> not mate.
-  // Clean forced mate in 3 with 2 black rooks + 3 white heavy pieces:
-  // "1r4k1/5ppp/8/8/8/8/5PPP/2QRR1K1 w - - 0 1"
-  // 1. Re8+ Rxe8 2. Rxe8+ (only move? no, Qa1). Better:
-  // "r4rk1/5ppp/8/8/8/8/4QPPP/3RR1K1 w - - 0 1" -> 1. Qe8 Raxe8 2. Rxe8 Rxe8 3. Rxe8#
-  // Wait: 1. Qe8 Rfxe8 2. Rxe8+ Rxe8 3. Rxe8#!
-  // Verify Black has no escape: f7, g7, h7 block king, Ra8 and Rf8 defend e8.
-  // After 1. Qe8! Black can play 1... Raxe8 2. Rxe8 Rxe8 3. Rxe8#, or 1... Rfxe8
-  // 2. Rxe8+ Rxe8 3. Rxe8#, or 1... g6/h6 2. Qxf8+ Kxf8 3. Rd8#? Wait: 1... h6
-  // lets Kh7! So put pawn on h6? No, 1. Qe8+ is check only if e8 is check ->
-  // Qe8 IS check! Because Kg8 is on rank 8 and f8 has Rf8 blocking? Oh! Rf8
-  // blocks check!
-  // Put Black rooks on a8 and b8 (both on rank 8, neither blocking check!):
-  // "rr4k1/5ppp/8/8/8/4Q3/4RPPP/4R1K1 w - - 0 1"
-  // 1. Qe8+! Rxe8 (or Rbxe8) 2. Rxe8+ Rxe8 3. Rxe8#!!
+  // Forced mate in 3: 1. Qe8+ Rxe8 2. Rxe8+ Rxe8 3. Rxe8#.
   constexpr std::string_view kMateIn3Fen =
       "rr4k1/5ppp/8/8/8/4Q3/4RPPP/4R1K1 w - - 0 1";
   SyntheticEvalBackend neutral_backend([](const Position&) { return 0.0f; });
@@ -485,17 +457,111 @@ TEST(Lc5AbDagTest, IncompleteOvershotDepthIsResolvedByTighterShallowerBackup) {
     EXPECT_FLOAT_EQ(node.tried()[e0].stats.hi, 0.5f);
   });
 
-  // An exact shallower backup at depth 4 must resolve the incomplete depth-5
-  // entry so the parent never spins on TryShortCircuit.
+  // A non-short-circuit shallow exact leaf backup (d=1) must NOT clobber the
+  // deeper alpha-beta cutoff [-1.0, +0.5] @ d=5.
   graph.AddEdgeInFlight(key, e0, 1);
   graph.BackupThroughEdgeByIndex(
-      key, e0, {.lo = 0.25f, .hi = 0.25f, .depth = 4, .is_repetition = false},
+      key, e0,
+      {.lo = 0.25f,
+       .hi = 0.25f,
+       .depth = 1,
+       .is_repetition = false,
+       .is_short_circuit = false},
+      params);
+  graph.ReadNode(key, [&](const Node<AbDag>& node) {
+    EXPECT_EQ(node.tried()[e0].stats.depth, 5);
+    EXPECT_FLOAT_EQ(node.tried()[e0].stats.hi, 0.5f);
+  });
+
+  // An exact short-circuit backup at depth 4 (e.g. resolving transposition
+  // overshoot) MUST resolve the incomplete depth-5 entry so the parent never
+  // spins on TryShortCircuit.
+  graph.AddEdgeInFlight(key, e0, 1);
+  graph.BackupThroughEdgeByIndex(
+      key, e0,
+      {.lo = 0.25f,
+       .hi = 0.25f,
+       .depth = 4,
+       .is_repetition = false,
+       .is_short_circuit = true},
       params);
   graph.ReadNode(key, [&](const Node<AbDag>& node) {
     EXPECT_EQ(node.tried()[e0].stats.depth, 4);
     EXPECT_FLOAT_EQ(node.tried()[e0].stats.lo, 0.25f);
     EXPECT_FLOAT_EQ(node.tried()[e0].stats.hi, 0.25f);
   });
+}
+
+TEST(Lc5AbDagTest, MidIterationStopKeepsCompletedPvMove) {
+  GameGraph<AbDag> graph;
+  const NodeKey key{123};
+  NodeEval eval;
+  eval.leaf = {.q = 0.0f, .d = 0.5f, .m = 20.0f};
+  const auto legal =
+      Position::FromFen(ChessBoard::kStartposFen).GetBoard().GenerateLegalMoves();
+  eval.moves = {legal[0], legal[1]};
+  eval.priors = {0.6f, 0.4f};
+  ASSERT_TRUE(graph.InsertNode(key, eval));
+
+  AbDag::Params params;
+  params.lmr_rho = 1.0f;
+  params.prune_eps = 0.0f;
+
+  // Complete depth 1: edge 0 is +0.40 (PV), edge 1 is -0.80 (blunder).
+  std::vector<BatchEdgePick<AbDag>> picks;
+  int max_limit = 10;
+  ASSERT_EQ(graph.SelectEdgesForBatch(key, params, false, std::nullopt, 100, 2,
+                                      max_limit, picks)
+                .status,
+            BatchSelectResult<AbDag>::kEdgesPicked);
+  ASSERT_EQ(picks.size(), 2u);
+  const uint16_t e0 = picks[0].edge_index;
+  const uint16_t e1 = picks[1].edge_index;
+  const Move pv_move = picks[0].move;
+  graph.BackupThroughEdgeByIndex(
+      key, e0, {.lo = 0.40f, .hi = 0.40f, .depth = 0}, params);
+  graph.BackupThroughEdgeByIndex(
+      key, e1, {.lo = -0.80f, .hi = -0.80f, .depth = 0}, params);
+
+  // Start depth 2 on PV move e0: first reply backs up partial [-1.0, +0.40]
+  // at depth 1 (lo = -1.0 < e1's -0.80).
+  graph.AddEdgeInFlight(key, e0, 1);
+  graph.BackupThroughEdgeByIndex(
+      key, e0, {.lo = -1.0f, .hi = 0.40f, .depth = 1}, params);
+
+  // Mid-iteration GetBestMove MUST still return pv_move (e0), not blunder e1!
+  graph.ReadNode(key, [&](const Node<AbDag>& node) {
+    EXPECT_EQ(AbDag::GetBestMove(node, params), pv_move);
+  });
+
+  // If e1 later proves a strictly better lower bound at depth 1 (+0.60 > +0.40),
+  // GetBestMove must upgrade to e1.
+  graph.AddEdgeInFlight(key, e1, 1);
+  graph.BackupThroughEdgeByIndex(
+      key, e1, {.lo = 0.60f, .hi = 0.60f, .depth = 1}, params);
+  graph.ReadNode(key, [&](const Node<AbDag>& node) {
+    EXPECT_EQ(AbDag::GetBestMove(node, params), picks[1].move);
+  });
+}
+
+TEST(Lc5AbDagTest, PerpetualCheckRepetitionAdvancesDepthAndPicksDraw) {
+  // White is statically losing (-0.80) everywhere except the forced 4-ply
+  // 2-fold perpetual check: 1. Qf6+ Rg7 2. Qd8+ Rg8 (repeats start position).
+  constexpr std::string_view kPerpetualFen =
+      "3Q2rk/5p1p/8/8/8/1rr5/8/K7 w - - 0 1";
+  SyntheticEvalBackend losing_backend([](const Position& pos) {
+    // Statically losing (-0.80) for White, winning (+0.80) for Black.
+    return pos.IsBlackToMove() ? 0.80f : -0.80f;
+  });
+
+  const auto res = RunAbDagSearch(kPerpetualFen, losing_backend,
+                                  /*max_depth=*/5, /*minibatch_size=*/16,
+                                  /*node_limit=*/50000, /*aspiration=*/0.05f,
+                                  /*lmr_rho=*/1.0f, /*prune_eps=*/0.0f);
+  EXPECT_EQ(res.last_info.depth, 5);
+  ASSERT_TRUE(res.last_info.score.has_value());
+  EXPECT_EQ(*res.last_info.score, 0);
+  EXPECT_EQ(res.best_move.bestmove.ToString(false), "d8f6");
 }
 
 }  // namespace

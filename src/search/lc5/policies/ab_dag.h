@@ -77,12 +77,21 @@ struct AbDagParams {
 
 // Compact 20-byte per-node stats for `ab-dag` (keeps `Node<AbDag> == 56 B`).
 struct AbNodeStats {
+  static constexpr uint8_t kNoBestEdge = 255;
+
   uint32_t visits = 0;
   float v0 = 0.0f;               // Static NN value (q) at this node.
-  float d0 = 0.0f;               // Static NN draw probability.
-  GameResultBounds bounds{};     // Exact game-theoretic bounds.
-  int8_t completed_depth = -1;   // Highest depth D with L(n, D) == U(n, D).
   float completed_value = 0.0f;  // Exact minimax value at `completed_depth`.
+  uint16_t d0_q16 = 0;           // Static NN draw probability quantized [0, 65535].
+  uint8_t best_edge_index = kNoBestEdge;  // PV edge from `completed_depth`.
+  int8_t completed_depth = -1;   // Highest depth D with L(n, D) == U(n, D).
+  GameResultBounds bounds{};     // Exact game-theoretic bounds.
+
+  float D0() const { return static_cast<float>(d0_q16) / 65535.0f; }
+  void SetD0(float d) {
+    const float clamped = d < 0.0f ? 0.0f : (d > 1.0f ? 1.0f : d);
+    d0_q16 = static_cast<uint16_t>(clamped * 65535.0f + 0.5f);
+  }
 };
 static_assert(sizeof(AbNodeStats) <= 20);
 
@@ -112,6 +121,7 @@ struct AbDag {
     int8_t depth = 0;
     GameResultBounds bounds{};
     bool is_repetition = false;
+    bool is_short_circuit = false;
   };
 
   // Path-local repetition bound cache owned by `PolicyBatchGatherer` so
