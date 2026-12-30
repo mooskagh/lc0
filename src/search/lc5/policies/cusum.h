@@ -183,22 +183,36 @@ class HotChangePointTable {
                           const CusumParams& params) {
     const float q_new = std::clamp(input.incoming_q, -1.0f, 1.0f);
     const float edge_delta_q = std::abs(q_new - input.old_edge_q);
+    // At a MAX node, discovering a bad non-leader move never lowers the node's
+    // value: only the visit leader can trigger downward collapse (cusum_neg) or
+    // pull q_eff downward, while an upward breakthrough (cusum_pos) requires
+    // either the leader or a mature rival (visits >= kCusumRivalMinVisits).
+    const bool is_mature_rival =
+        !input.is_leader_edge &&
+        input.new_edge_visits_count >= kCusumRivalMinVisits;
+    const bool can_trigger_up = input.is_leader_edge || is_mature_rival;
+    const bool can_trigger_down = input.is_leader_edge;
     const bool is_meaningful =
-        edge_delta_q >= kCusumMinEdgeDelta ||
+        (can_trigger_up && edge_delta_q >= kCusumMinEdgeDelta) ||
         (input.is_leader_edge &&
          input.new_edge_visits_count >= kCusumRivalMinVisits) ||
-        input.is_child_alarm;
+        (input.is_child_alarm && can_trigger_up);
 
     bool is_alarm_triggered = false;
     if (is_meaningful && state.cooldown_ttl == 0) {
       const float innovation = q_new - state.q_slow;
-      state.cusum_pos =
-          std::max(0.0f, state.cusum_pos + innovation - params.drift);
-      state.cusum_neg =
-          std::max(0.0f, state.cusum_neg - innovation - params.drift);
+      if (can_trigger_up) {
+        state.cusum_pos =
+            std::max(0.0f, state.cusum_pos + innovation - params.drift);
+      }
+      if (can_trigger_down) {
+        state.cusum_neg =
+            std::max(0.0f, state.cusum_neg - innovation - params.drift);
+      }
 
-      const bool is_cusum_fired = state.cusum_pos > params.threshold ||
-                                  state.cusum_neg > params.threshold;
+      const bool is_cusum_fired =
+          (can_trigger_up && state.cusum_pos > params.threshold) ||
+          (can_trigger_down && state.cusum_neg > params.threshold);
       const bool is_leader_swap_fired =
           input.is_leader_edge && !input.is_incremental &&
           input.old_edge_visits_count > 0 &&
@@ -225,19 +239,21 @@ class HotChangePointTable {
       return true;
     }
 
-    const float alpha = std::max(
-        kCusumMinAlpha,
-        1.0f / (1.0f + static_cast<float>(state.visits_post_count)));
-    state.q_eff =
-        std::clamp(state.q_eff + alpha * (q_new - state.q_eff), -1.0f, 1.0f);
-    if (state.visits_post_count < kCusumMaxPostVisits) {
-      ++state.visits_post_count;
+    if (input.is_leader_edge || (is_mature_rival && q_new > state.q_eff)) {
+      const float alpha = std::max(
+          kCusumMinAlpha,
+          1.0f / (1.0f + static_cast<float>(state.visits_post_count)));
+      state.q_eff =
+          std::clamp(state.q_eff + alpha * (q_new - state.q_eff), -1.0f, 1.0f);
+      if (state.visits_post_count < kCusumMaxPostVisits) {
+        ++state.visits_post_count;
+      }
+      const float slow_alpha =
+          state.alarm_ttl > 0 ? 0.05f : kCusumSlowAlpha;
+      state.q_slow = std::clamp(
+          state.q_slow + slow_alpha * (state.q_eff - state.q_slow), -1.0f,
+          1.0f);
     }
-    const float slow_alpha =
-        state.alarm_ttl > 0 ? 0.05f : kCusumSlowAlpha;
-    state.q_slow = std::clamp(
-        state.q_slow + slow_alpha * (state.q_eff - state.q_slow), -1.0f,
-        1.0f);
     if (state.alarm_ttl > 0) {
       --state.alarm_ttl;
       if (state.alarm_ttl == 0) {

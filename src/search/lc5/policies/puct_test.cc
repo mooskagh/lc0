@@ -3005,8 +3005,8 @@ TEST(Lc5PuctTest, CusumQuietNoiseHasLowFalseAlarmRate) {
          .new_edge_visits_count = static_cast<uint32_t>(501 + i),
          .old_edge_q = prev_edge_q,
          .incoming_q = sample,
-         .is_leader_edge = false,
-         .is_incremental = false,
+         .is_leader_edge = true,
+         .is_incremental = true,
          .is_child_alarm = false},
         params);
     if (is_alarm) ++false_alarms_count;
@@ -3022,7 +3022,8 @@ TEST(Lc5PuctTest, CusumRefutationPivotsFastWithoutMutatingRawStats) {
   HotChangePointTable table;
   const CusumParams params;
   const NodeKey key{0xabcdef0123456789ull};
-  // Simulate a 50,000-visit hot node at +0.30 hit by a -0.80 refutation.
+  // Simulate a 50,000-visit hot node at +0.30 whose leader edge is hit by a
+  // -0.80 refutation.
   HotChangePointState& state = table.FindOrCreate(key, 0.30f, 50000);
   state.lead_edge_index = 0;
 
@@ -3030,12 +3031,12 @@ TEST(Lc5PuctTest, CusumRefutationPivotsFastWithoutMutatingRawStats) {
   for (int i = 1; i <= 120; ++i) {
     HotChangePointTable::UpdateState(
         state,
-        {.edge_index = 1,
-         .old_edge_visits_count = static_cast<uint32_t>(i - 1),
-         .new_edge_visits_count = static_cast<uint32_t>(i),
-         .old_edge_q = i == 1 ? 0.0f : -0.80f,
+        {.edge_index = 0,
+         .old_edge_visits_count = static_cast<uint32_t>(49000 + i - 1),
+         .new_edge_visits_count = static_cast<uint32_t>(49000 + i),
+         .old_edge_q = i == 1 ? 0.30f : -0.80f,
          .incoming_q = -0.80f,
-         .is_leader_edge = false,
+         .is_leader_edge = true,
          .is_incremental = false,
          .is_child_alarm = false},
         params);
@@ -3237,6 +3238,64 @@ TEST(Lc5PuctTest, CusumRepetitionBackupsNeverTriggerAlarm) {
 
   EXPECT_EQ(run_with_repetition(/*cusum_enabled=*/true),
             run_with_repetition(/*cusum_enabled=*/false));
+}
+
+TEST(Lc5PuctTest, CusumIgnoresNonLeaderBlundersAndFiresOnRivalBreakthrough) {
+  HotChangePointTable table;
+  const CusumParams params;
+  const NodeKey key{0x0badc0ffee123456ull};
+  HotChangePointState& state = table.FindOrCreate(key, 0.10f, 5000);
+  state.lead_edge_index = 0;
+
+  // 1. Exploring untried 1-visit blunders (-0.80) and inferior visited
+  // non-leader edges (N >= 16, -0.50) must trigger 0 false alarms and leave
+  // q_eff/q_slow untouched.
+  for (uint16_t edge = 1; edge <= 20; ++edge) {
+    EXPECT_FALSE(HotChangePointTable::UpdateState(
+        state,
+        {.edge_index = edge,
+         .old_edge_visits_count = 0,
+         .new_edge_visits_count = 1,
+         .old_edge_q = 0.0f,
+         .incoming_q = -0.80f,
+         .is_leader_edge = false,
+         .is_incremental = false,
+         .is_child_alarm = false},
+        params));
+  }
+  for (int i = 0; i < 50; ++i) {
+    EXPECT_FALSE(HotChangePointTable::UpdateState(
+        state,
+        {.edge_index = 2,
+         .old_edge_visits_count = static_cast<uint32_t>(16 + i),
+         .new_edge_visits_count = static_cast<uint32_t>(17 + i),
+         .old_edge_q = -0.45f,
+         .incoming_q = -0.50f,
+         .is_leader_edge = false,
+         .is_incremental = false,
+         .is_child_alarm = false},
+        params));
+  }
+  EXPECT_EQ(state.alarm_ttl, 0u);
+  EXPECT_FLOAT_EQ(state.q_eff, 0.10f);
+  EXPECT_FLOAT_EQ(state.q_slow, 0.10f);
+  EXPECT_FLOAT_EQ(state.cusum_neg, 0.0f);
+
+  // 2. A genuine mature rival breakthrough (N >= 16, +0.80) fires immediately!
+  EXPECT_TRUE(HotChangePointTable::UpdateState(
+      state,
+      {.edge_index = 3,
+       .old_edge_visits_count = 15,
+       .new_edge_visits_count = 16,
+       .old_edge_q = 0.10f,
+       .incoming_q = 0.80f,
+       .is_leader_edge = false,
+       .is_incremental = false,
+       .is_child_alarm = false},
+      params));
+  EXPECT_EQ(state.alarm_ttl, kCusumAlarmDuration);
+  EXPECT_GT(state.q_eff, 0.40f);
+  EXPECT_EQ(state.last_alarm_edge_index, 3u);
 }
 
 }  // namespace
