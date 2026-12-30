@@ -261,6 +261,7 @@ if get_option('lc5')
     default_options : ['warning_level=0', 'cpp_std=c++20'])
   deps += absl_synchronization_dep
   lc5_policy_files = [
+    'src/search/lc5/policies/ab_dag.cc',
     'src/search/lc5/policies/puct.cc',
     'src/search/lc5/policies/puct_averaging.cc',
     'src/search/lc5/policies/puct_dag.cc',
@@ -1301,6 +1302,16 @@ if get_option('gtest')
         include_directories: includes, link_with: lc0_lib,
         dependencies: [gtest, absl_flat_hash_map_dep, absl_synchronization_dep]),
       args: '--gtest_output=xml:lc5_puct_test.xml', timeout: 90)
+
+    test('Lc5AbDag',
+      executable('lc5_ab_dag_test',
+        'src/search/lc5/policies/ab_dag_test.cc',
+        lc5_files,
+        'src/search/register.cc',
+        pb_files,
+        include_directories: includes, link_with: lc0_lib,
+        dependencies: [gtest, absl_flat_hash_map_dep, absl_synchronization_dep]),
+      args: '--gtest_output=xml:lc5_ab_dag_test.xml', timeout: 90)
   endif
 endif
 

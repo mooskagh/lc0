@@ -194,8 +194,8 @@ class PolicyAlgorithm final : public SearchAlgorithm {
         ++metrics.two_fold_visits_count;
       }
       const PathStep& step = path[step_index];
-      backup =
-          graph_.BackupThroughEdgeByIndex(step.key, step.edge_index, backup);
+      backup = graph_.BackupThroughEdgeByIndex(step.key, step.edge_index,
+                                               backup, params_);
     }
   }
 
@@ -310,7 +310,14 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
       const size_t ooo_before_count = state.stats.out_of_order_completed_count;
       state.round_rejections_count = 0;
 
-      dfs_stack_.push_back(DfsFrame{.visit_count = state.round_limit});
+      DfsFrame root_frame{.visit_count = state.round_limit};
+      if constexpr (requires {
+                      P::InitRootFrameContext(root_frame.ctx, root_key_,
+                                              gatherer_state_);
+                    }) {
+        P::InitRootFrameContext(root_frame.ctx, root_key_, gatherer_state_);
+      }
+      dfs_stack_.push_back(std::move(root_frame));
       while (!dfs_stack_.empty()) {
         const DfsFrame frame = dfs_stack_.back();
         full_path_.resize(frame.parent_depth);
@@ -375,6 +382,7 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
     int max_limit = std::numeric_limits<int>::max();
     std::optional<typename P::EdgeStats> incoming_edge_stats{};
     TwoFoldContext two_fold{};
+    [[no_unique_address]] DescentContextT<P> ctx{};
   };
 
   struct CollisionRecord {
@@ -481,6 +489,16 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
       if (two_fold.first_step_index &&
           full_path_.size() == *two_fold.first_step_index) {
         incoming_edge_stats.reset();
+        if constexpr (requires {
+                        P::OnTwoFoldShortCircuit(gatherer_state_, frame.ctx,
+                                                 *frame.incoming_step);
+                      }) {
+          auto backup = P::OnTwoFoldShortCircuit(gatherer_state_, frame.ctx,
+                                                 *frame.incoming_step);
+          CompleteOutOfOrder(std::move(backup), /*leaf_steps_count=*/0,
+                             two_fold, state);
+          return;
+        }
       }
     }
 
@@ -490,7 +508,7 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
         node_key, algorithm_.params_, /*is_stop_at_proven=*/!is_root,
         incoming_edge_stats,
         is_root ? state.config.remaining_playouts : kUnlimitedPlayouts,
-        frame.visit_count, node_max_limit, picked_edges_);
+        frame.visit_count, node_max_limit, picked_edges_, frame.ctx);
 
     switch (selection.status) {
       case BatchSelectResult<P>::kNodeMissing:
@@ -498,6 +516,12 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
         return;
       case BatchSelectResult<P>::kNodeTerminal:
         ++state.local_metrics.terminal_visits_count;
+        if constexpr (requires {
+                        P::OnBackupOutOfOrder(gatherer_state_, frame.ctx,
+                                              selection.backup);
+                      }) {
+          P::OnBackupOutOfOrder(gatherer_state_, frame.ctx, selection.backup);
+        }
         CompleteOutOfOrder(std::move(selection.backup), /*leaf_steps_count=*/1,
                            two_fold, state);
         return;
@@ -509,6 +533,16 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
       case BatchSelectResult<P>::kNodeDiverged:
         assert(!is_root);
         CompleteOutOfOrder(std::move(selection.backup), /*leaf_steps_count=*/0,
+                           two_fold, state);
+        return;
+      case BatchSelectResult<P>::kNodeShortCircuited:
+        if constexpr (requires {
+                        P::OnBackupOutOfOrder(gatherer_state_, frame.ctx,
+                                              selection.backup);
+                      }) {
+          P::OnBackupOutOfOrder(gatherer_state_, frame.ctx, selection.backup);
+        }
+        CompleteOutOfOrder(std::move(selection.backup), /*leaf_steps_count=*/1,
                            two_fold, state);
         return;
       case BatchSelectResult<P>::kEdgesPicked:
@@ -617,6 +651,7 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
           .max_limit = child_max_limit,
           .incoming_edge_stats = pick.incoming_edge_stats,
           .two_fold = two_fold,
+          .ctx = pick.child_ctx,
       });
     }
   }
@@ -631,6 +666,7 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
   std::vector<BatchEdgePick<P>> picked_edges_;
   std::vector<CollisionRecord> collisions_;
   std::vector<PathStep> collision_paths_;
+  [[no_unique_address]] GathererStateT<P> gatherer_state_{};
 };
 
 template <SearchPolicy P>

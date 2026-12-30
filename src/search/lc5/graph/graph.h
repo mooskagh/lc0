@@ -57,6 +57,35 @@ enum class BatchPickKind : uint8_t {
   kCollision,       // Unvisited edge already in flight: reserve 0, collision.
 };
 
+// Empty default types for policies that do not carry per-frame descent context
+// or gatherer-local state (zero-sized via [[no_unique_address]]).
+struct EmptyDescentContext {};
+struct EmptyGathererState {};
+
+template <typename P>
+struct PolicyDescentContext {
+  using type = EmptyDescentContext;
+};
+template <typename P>
+  requires requires { typename P::DescentContext; }
+struct PolicyDescentContext<P> {
+  using type = typename P::DescentContext;
+};
+template <typename P>
+using DescentContextT = typename PolicyDescentContext<P>::type;
+
+template <typename P>
+struct PolicyGathererState {
+  using type = EmptyGathererState;
+};
+template <typename P>
+  requires requires { typename P::GathererState; }
+struct PolicyGathererState<P> {
+  using type = typename P::GathererState;
+};
+template <typename P>
+using GathererStateT = typename PolicyGathererState<P>::type;
+
 // One edge chosen during a multivisit batch-gather pass at a node.
 template <typename P>
 struct BatchEdgePick {
@@ -68,6 +97,8 @@ struct BatchEdgePick {
   // `GameGraph::SelectEdgesForBatch` when this edge had `in_flight == 0`
   // before being reserved (enables DAG divergence refresh).
   std::optional<typename P::EdgeStats> incoming_edge_stats{};
+  // Optional policy-defined context passed to the child frame on descent.
+  [[no_unique_address]] DescentContextT<P> child_ctx{};
 
   uint32_t ReservedVisitsCount() const {
     switch (kind) {
@@ -90,12 +121,14 @@ struct BatchSelectResult {
     kNodeTerminal,
     kNodeProven,
     kNodeDiverged,
+    kNodeShortCircuited,
   };
   static constexpr Status kEdgesPicked = Status::kEdgesPicked;
   static constexpr Status kNodeMissing = Status::kNodeMissing;
   static constexpr Status kNodeTerminal = Status::kNodeTerminal;
   static constexpr Status kNodeProven = Status::kNodeProven;
   static constexpr Status kNodeDiverged = Status::kNodeDiverged;
+  static constexpr Status kNodeShortCircuited = Status::kNodeShortCircuited;
 
   Status status = kNodeMissing;
   // Parent-frame backup populated for `kNodeTerminal`, `kNodeProven`, and
@@ -119,6 +152,7 @@ concept GraphPolicy =
         const typename P::EdgeStats& const_edge_stats,
         typename P::EdgeStats& edge_stats, const typename P::Params& params,
         const typename P::BackupValue& backup, const NodeEval& eval,
+        const DescentContextT<P>& ctx, uint16_t edge_index,
         int visits_to_distribute, int& max_limit_io,
         uint64_t remaining_playouts, std::vector<BatchEdgePick<P>>& picks_out) {
       { P::MakeNodeStats(eval) } -> std::same_as<typename P::NodeStats>;
@@ -129,13 +163,31 @@ concept GraphPolicy =
       {
         P::GetDivergentChildBackup(const_node, const_edge_stats, params)
       } -> std::same_as<std::optional<typename P::BackupValue>>;
-      {
-        P::PickEdgesForBatch(const_node, params, visits_to_distribute,
-                             max_limit_io, remaining_playouts, picks_out)
-      } -> std::same_as<void>;
-      {
-        P::BackupThroughEdge(node, edge_stats, backup)
-      } -> std::same_as<typename P::BackupValue>;
+      requires(
+          requires {
+            {
+              P::PickEdgesForBatch(const_node, params, ctx,
+                                   visits_to_distribute, max_limit_io,
+                                   remaining_playouts, picks_out)
+            } -> std::same_as<void>;
+          } ||
+          requires {
+            {
+              P::PickEdgesForBatch(const_node, params, visits_to_distribute,
+                                   max_limit_io, remaining_playouts, picks_out)
+            } -> std::same_as<void>;
+          });
+      requires(
+          requires {
+            {
+              P::BackupThroughEdge(node, edge_index, backup, params)
+            } -> std::same_as<typename P::BackupValue>;
+          } ||
+          requires {
+            {
+              P::BackupThroughEdge(node, edge_stats, backup)
+            } -> std::same_as<typename P::BackupValue>;
+          });
     };
 
 // Sharded map from NodeKey to materialized node search state and outgoing
@@ -206,13 +258,15 @@ class GameGraph {
       NodeKey key, const typename P::Params& params, bool is_stop_at_proven,
       const std::optional<typename P::EdgeStats>& incoming_edge_stats,
       uint64_t remaining_playouts, int visits_to_distribute, int& max_limit_io,
-      std::vector<BatchEdgePick<P>>& picks_out);
+      std::vector<BatchEdgePick<P>>& picks_out,
+      const DescentContextT<P>& ctx = {});
 
   // O(1) indexed in-flight and backup operations along a gathered path.
   void AddEdgeInFlight(NodeKey key, uint16_t edge_index, uint32_t delta);
   void ReleaseEdgeInFlight(NodeKey key, uint16_t edge_index, uint32_t delta);
   BackupValue BackupThroughEdgeByIndex(NodeKey key, uint16_t edge_index,
-                                       BackupValue backup);
+                                       BackupValue backup,
+                                       const typename P::Params& params = {});
 
   // Sweeps shards globally and erases unreserved non-`keep` nodes provably
   // unreachable from `root_fp`, shrinking sparse shards. Stops promptly if
@@ -306,7 +360,7 @@ BatchSelectResult<P> GameGraph<P>::SelectEdgesForBatch(
     NodeKey key, const typename P::Params& params, bool is_stop_at_proven,
     const std::optional<typename P::EdgeStats>& incoming_edge_stats,
     uint64_t remaining_playouts, int visits_to_distribute, int& max_limit_io,
-    std::vector<BatchEdgePick<P>>& picks_out) {
+    std::vector<BatchEdgePick<P>>& picks_out, const DescentContextT<P>& ctx) {
   auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
   Node* node = FindOrNull(shard.nodes, key);
@@ -328,8 +382,35 @@ BatchSelectResult<P> GameGraph<P>::SelectEdgesForBatch(
               .backup = std::move(*backup)};
     }
   }
-  P::PickEdgesForBatch(std::as_const(*node), params, visits_to_distribute,
-                       max_limit_io, remaining_playouts, picks_out);
+  [[maybe_unused]] DescentContextT<P> effective_ctx = ctx;
+  if constexpr (requires {
+                  P::MakeRootContext(std::as_const(*node), params, ctx);
+                }) {
+    if (!is_stop_at_proven) {
+      effective_ctx = P::MakeRootContext(std::as_const(*node), params, ctx);
+    }
+  }
+  if constexpr (requires {
+                  P::TryShortCircuit(*node, params, effective_ctx);
+                }) {
+    if (auto backup = P::TryShortCircuit(*node, params, effective_ctx)) {
+      return {.status = BatchSelectResult<P>::kNodeShortCircuited,
+              .backup = std::move(*backup)};
+    }
+  }
+  if constexpr (requires {
+                  P::PickEdgesForBatch(std::as_const(*node), params,
+                                       effective_ctx, visits_to_distribute,
+                                       max_limit_io, remaining_playouts,
+                                       picks_out);
+                }) {
+    P::PickEdgesForBatch(std::as_const(*node), params, effective_ctx,
+                         visits_to_distribute, max_limit_io, remaining_playouts,
+                         picks_out);
+  } else {
+    P::PickEdgesForBatch(std::as_const(*node), params, visits_to_distribute,
+                         max_limit_io, remaining_playouts, picks_out);
+  }
   ApplyBatchReservationsLocked(*node, picks_out);
   return {.status = BatchSelectResult<P>::kEdgesPicked};
 }
@@ -354,12 +435,19 @@ void GameGraph<P>::ReleaseEdgeInFlight(NodeKey key, uint16_t edge_index,
 
 template <GraphPolicy P>
 typename P::BackupValue GameGraph<P>::BackupThroughEdgeByIndex(
-    NodeKey key, uint16_t edge_index, BackupValue backup) {
+    NodeKey key, uint16_t edge_index, BackupValue backup,
+    const typename P::Params& params) {
   auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
   Node& node = FindOrAssert(shard.nodes, key);
   node.ReleaseEdge(edge_index, /*delta=*/1);
-  return P::BackupThroughEdge(node, node.tried_stats(edge_index), backup);
+  if constexpr (requires {
+                  P::BackupThroughEdge(node, edge_index, backup, params);
+                }) {
+    return P::BackupThroughEdge(node, edge_index, backup, params);
+  } else {
+    return P::BackupThroughEdge(node, node.tried_stats(edge_index), backup);
+  }
 }
 
 template <GraphPolicy P>
