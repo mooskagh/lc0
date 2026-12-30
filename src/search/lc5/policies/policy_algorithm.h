@@ -80,7 +80,9 @@ class PolicyAlgorithm final : public SearchAlgorithm {
   void Configure(const OptionsDict& options,
                  const BackendAttributes& backend) override {
     params_ = P::Params::FromOptions(options, backend);
-    const int new_history_key_length = Settings(options).history_key_length();
+    const Settings settings(options);
+    is_abort_round_on_ooo_ = settings.is_abort_round_on_ooo();
+    const int new_history_key_length = settings.history_key_length();
     if (std::exchange(history_key_length_, new_history_key_length) !=
             new_history_key_length &&
         graph_.Size() > 0) {
@@ -217,6 +219,7 @@ class PolicyAlgorithm final : public SearchAlgorithm {
   GameGraph<P> graph_;
   typename P::Params params_{};
   int history_key_length_ = 0;  // Preceding positions hashed into a NodeKey.
+  bool is_abort_round_on_ooo_ = true;
 };
 
 // Reusable per-root multivisit DFS batch gatherer.
@@ -268,7 +271,7 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
         algorithm_.ReleasePathInFlight(
             full_path_, static_cast<uint32_t>(state.active_visits_count));
       }
-      ReleaseRemainingFrames();
+      ReleaseFramesAtOrAboveDepth(/*min_parent_depth=*/0);
       ReleaseCollisions(collisions_);
       dfs_stack_.clear();
       full_path_.clear();
@@ -446,8 +449,9 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
     }
   }
 
-  void ReleaseRemainingFrames() {
-    while (!dfs_stack_.empty()) {
+  void ReleaseFramesAtOrAboveDepth(size_t min_parent_depth) {
+    while (!dfs_stack_.empty() &&
+           dfs_stack_.back().parent_depth >= min_parent_depth) {
       const DfsFrame frame = dfs_stack_.back();
       dfs_stack_.pop_back();
       assert(frame.parent_depth <= full_path_.size());
@@ -514,16 +518,25 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
         ++state.local_metrics.terminal_visits_count;
         CompleteOutOfOrder(std::move(selection.backup), /*leaf_steps_count=*/1,
                            two_fold, state);
+        if (algorithm_.is_abort_round_on_ooo_ && !is_root) {
+          ReleaseFramesAtOrAboveDepth(frame.parent_depth);
+        }
         return;
       case BatchSelectResult<P>::kNodeProven:
         ++state.local_metrics.proven_visits_count;
         CompleteOutOfOrder(std::move(selection.backup), /*leaf_steps_count=*/1,
                            two_fold, state);
+        if (algorithm_.is_abort_round_on_ooo_ && !is_root) {
+          ReleaseFramesAtOrAboveDepth(frame.parent_depth);
+        }
         return;
       case BatchSelectResult<P>::kNodeDiverged:
         assert(!is_root);
         CompleteOutOfOrder(std::move(selection.backup), /*leaf_steps_count=*/0,
                            two_fold, state);
+        if (algorithm_.is_abort_round_on_ooo_) {
+          ReleaseFramesAtOrAboveDepth(frame.parent_depth);
+        }
         return;
       case BatchSelectResult<P>::kEdgesPicked:
         PushPickedChildren(node_key, node_max_limit, two_fold, state);

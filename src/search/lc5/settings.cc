@@ -68,6 +68,10 @@ const OptionId kSmartPruningFactor{
     "smart-pruning-factor", "SmartPruningFactor",
     "Stop early once the best root move cannot be overtaken by the remaining "
     "visits divided by this factor. 0 disables it."};
+const OptionId kAbortRoundOnOoo{
+    "abort-round-on-ooo", "AbortRoundOnOoo",
+    "Abort remaining sibling visits in the parent batch-pick round when a "
+    "child stops out-of-order on a terminal, proven, or diverged node."};
 
 }  // namespace
 
@@ -102,6 +106,7 @@ void Settings::Populate(OptionsParser* options) {
   options->Add<FloatOption>(kMaxOutOfOrderEvalsFactor, 0.0f, 100.0f) = 2.4f;
   options->Add<IntOption>(kMoveOverhead, 0, 100000000) = 200;
   options->Add<FloatOption>(kSmartPruningFactor, 0.0f, 10.0f) = 1.33f;
+  options->Add<BoolOption>(kAbortRoundOnOoo) = true;
 }
 
 Settings::Settings(const OptionsDict& options)
@@ -119,7 +124,8 @@ Settings::Settings(const OptionsDict& options)
               options.Get<float>(kMaxOutOfOrderEvalsFactor)},
       history_key_length_(options.Get<int>(kHistoryKeyLength)),
       move_overhead_ms_(options.Get<int>(kMoveOverhead)),
-      smart_pruning_factor_(options.Get<float>(kSmartPruningFactor)) {}
+      smart_pruning_factor_(options.Get<float>(kSmartPruningFactor)),
+      is_abort_round_on_ooo_(options.Get<bool>(kAbortRoundOnOoo)) {}
 
 Settings::Resolved Settings::Resolve(const BackendAttributes& backend) const {
   Resolved resolved = configured_;
