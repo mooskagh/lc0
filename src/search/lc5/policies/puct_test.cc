@@ -145,11 +145,13 @@ VisitOrigin StartOrigin(int history_key_length = 7) {
 
 size_t PickOneEdge(
     const Node& node, const PuctParams& params,
-    uint64_t remaining_playouts = std::numeric_limits<uint64_t>::max()) {
+    uint64_t remaining_playouts = std::numeric_limits<uint64_t>::max(),
+    bool is_root = false) {
   std::vector<TestPolicy::BatchEdgePick> picks;
   int max_limit = std::numeric_limits<int>::max();
-  TestPolicy::PickEdgesForBatch(node, params, /*visits_to_distribute=*/1,
-                                max_limit, remaining_playouts, picks);
+  TestPolicy::PickEdgesForBatch(node, params, is_root,
+                                /*visits_to_distribute=*/1, max_limit,
+                                remaining_playouts, picks);
   EXPECT_EQ(picks.size(), 1u);
   return picks[0].edge_index;
 }
@@ -264,6 +266,12 @@ TEST(Lc5PuctTest, OptionDefaultsMatchParams) {
   EXPECT_EQ(params.cpuct_factor, defaults.cpuct_factor);
   EXPECT_EQ(params.fpu_strategy, FpuStrategy::kReduction);
   EXPECT_EQ(params.fpu_value, defaults.fpu_value);
+  EXPECT_EQ(params.root.cpuct, std::nullopt);
+  EXPECT_EQ(params.root.cpuct_base, std::nullopt);
+  EXPECT_EQ(params.root.cpuct_factor, std::nullopt);
+  EXPECT_EQ(params.root.fpu_strategy, std::nullopt);
+  EXPECT_EQ(params.root.fpu_value, defaults.root.fpu_value);
+  EXPECT_EQ(params.root.policy_temp_ratio, defaults.root.policy_temp_ratio);
   EXPECT_TRUE(params.moves_left.enabled);
   EXPECT_EQ(params.moves_left.max_effect, defaults.moves_left.max_effect);
   EXPECT_EQ(params.moves_left.threshold, defaults.moves_left.threshold);
@@ -285,7 +293,13 @@ TEST(Lc5PuctTest, OptionsReachParams) {
   OptionsParser parser;
   PopulatePolicyOptions(&parser);
   parser.SetUciOption("CPuct", "3");
+  parser.SetUciOption("CPuctAtRoot", "2.5");
+  parser.SetUciOption("CPuctBaseAtRoot", "12345");
+  parser.SetUciOption("CPuctFactorAtRoot", "1.5");
   parser.SetUciOption("FpuStrategy", "absolute");
+  parser.SetUciOption("FpuStrategyAtRoot", "reduction");
+  parser.SetUciOption("FpuValueAtRoot", "0.2");
+  parser.SetUciOption("RootPolicyTempRatio", "1.25");
   parser.SetUciOption("MovesLeft", "true");
   parser.SetUciOption("MovesLeftSlope", "0.01");
   parser.SetUciOption("StickyEndgames", "true");
@@ -296,7 +310,13 @@ TEST(Lc5PuctTest, OptionsReachParams) {
   parser.SetUciOption("PriorDampFloor", "0.1");
   const auto params = PuctParams::FromOptions(parser.GetOptionsDict(), kMlh);
   EXPECT_EQ(params.cpuct, 3.0f);
+  EXPECT_EQ(params.root.cpuct, 2.5f);
+  EXPECT_EQ(params.root.cpuct_base, 12345.0f);
+  EXPECT_EQ(params.root.cpuct_factor, 1.5f);
   EXPECT_EQ(params.fpu_strategy, FpuStrategy::kAbsolute);
+  EXPECT_EQ(params.root.fpu_strategy, FpuStrategy::kReduction);
+  EXPECT_EQ(params.root.fpu_value, 0.2f);
+  EXPECT_EQ(params.root.policy_temp_ratio, 1.25f);
   EXPECT_TRUE(params.moves_left.enabled);
   EXPECT_EQ(params.moves_left.slope, 0.01f);
   EXPECT_TRUE(params.sticky_endgames);
@@ -1662,9 +1682,9 @@ TEST(Lc5PuctTest, PickEdgesForBatchCapsUnvisitedInFlightAndUsesCompletedStats) {
   // siblings 1 or 2.
   std::vector<TestPolicy::BatchEdgePick> picks;
   int max_limit = 500;
-  TestPolicy::PickEdgesForBatch(node, params, /*visits_to_distribute=*/20,
-                                max_limit, std::numeric_limits<uint64_t>::max(),
-                                picks);
+  TestPolicy::PickEdgesForBatch(node, params, /*is_root=*/false,
+                                /*visits_to_distribute=*/20, max_limit,
+                                std::numeric_limits<uint64_t>::max(), picks);
   ASSERT_EQ(picks.size(), 1u);
   EXPECT_EQ(picks[0].edge_index, 0u);
   EXPECT_EQ(picks[0].visit_count, 20);
@@ -1683,9 +1703,9 @@ TEST(Lc5PuctTest, PickEdgesForBatchCapsUnvisitedInFlightAndUsesCompletedStats) {
   // become a pure collision (in_flight stays 1), and max_limit is restored to
   // parent_max_limit (500) so ancestor upsizing can jump past this branch.
   max_limit = 500;
-  TestPolicy::PickEdgesForBatch(node, params, /*visits_to_distribute=*/20,
-                                max_limit, std::numeric_limits<uint64_t>::max(),
-                                picks);
+  TestPolicy::PickEdgesForBatch(node, params, /*is_root=*/false,
+                                /*visits_to_distribute=*/20, max_limit,
+                                std::numeric_limits<uint64_t>::max(), picks);
   ASSERT_EQ(picks.size(), 1u);
   EXPECT_EQ(picks[0].edge_index, 0u);
   EXPECT_EQ(picks[0].visit_count, 20);
@@ -2870,8 +2890,8 @@ TEST(Lc5PuctTest, PriorDampingRenormalizesSiblingsAboveMinVisitsNotUntried) {
   baseline.prior_damping.beta = 0.0f;
   std::vector<TestPolicy::BatchEdgePick> baseline_picks;
   int baseline_limit = std::numeric_limits<int>::max();
-  TestPolicy::PickEdgesForBatch(node, baseline, /*visits_to_distribute=*/10,
-                                baseline_limit,
+  TestPolicy::PickEdgesForBatch(node, baseline, /*is_root=*/false,
+                                /*visits_to_distribute=*/10, baseline_limit,
                                 std::numeric_limits<uint64_t>::max(),
                                 baseline_picks);
   ASSERT_EQ(baseline_picks.size(), 1u);
@@ -2882,8 +2902,8 @@ TEST(Lc5PuctTest, PriorDampingRenormalizesSiblingsAboveMinVisitsNotUntried) {
   // via renormalization, while damped edge 0 and untried edge 3 receive none.
   std::vector<TestPolicy::BatchEdgePick> damped_picks;
   int damped_limit = std::numeric_limits<int>::max();
-  TestPolicy::PickEdgesForBatch(node, params, /*visits_to_distribute=*/10,
-                                damped_limit,
+  TestPolicy::PickEdgesForBatch(node, params, /*is_root=*/false,
+                                /*visits_to_distribute=*/10, damped_limit,
                                 std::numeric_limits<uint64_t>::max(),
                                 damped_picks);
   EXPECT_TRUE(absl::c_any_of(damped_picks, [](const auto& p) {
@@ -2961,6 +2981,334 @@ TEST(Lc5PuctTest, PriorDampingLeaderBreaksEqualVisitTiesByHigherStickyQ) {
   PuctParams enabled = disabled;
   enabled.prior_damping.beta = 8.0f;
   EXPECT_EQ(PickOneEdge(node, enabled), 1u);
+}
+
+TEST(Lc5PuctTest, RootParamsDefaultsMatchInteriorSelection) {
+  const Node node = MakeNode(
+      {.visits = 61, .q = 0.1f},
+      {MakeEdge(kFileA, 0.50f), MakeEdge(kFileB, 0.30f),
+       MakeEdge(kFileC, 0.15f), MakeEdge(kFileD, 0.05f)},
+      {{.visits = 35, .q = 0.15f}, {.visits = 25, .q = 0.05f}});
+
+  const auto expect_root_matches_interior = [&](const PuctParams& params) {
+    std::vector<TestPolicy::BatchEdgePick> interior_picks;
+    std::vector<TestPolicy::BatchEdgePick> root_picks;
+    int interior_limit = 1000;
+    int root_limit = 1000;
+    TestPolicy::PickEdgesForBatch(node, params, /*is_root=*/false,
+                                  /*visits_to_distribute=*/16, interior_limit,
+                                  std::numeric_limits<uint64_t>::max(),
+                                  interior_picks);
+    TestPolicy::PickEdgesForBatch(node, params, /*is_root=*/true,
+                                  /*visits_to_distribute=*/16, root_limit,
+                                  std::numeric_limits<uint64_t>::max(),
+                                  root_picks);
+    EXPECT_EQ(root_limit, interior_limit);
+    ASSERT_EQ(root_picks.size(), interior_picks.size());
+    for (size_t i = 0; i < root_picks.size(); ++i) {
+      EXPECT_EQ(root_picks[i].edge_index, interior_picks[i].edge_index);
+      EXPECT_EQ(root_picks[i].move, interior_picks[i].move);
+      EXPECT_EQ(root_picks[i].visit_count, interior_picks[i].visit_count);
+      EXPECT_EQ(root_picks[i].kind, interior_picks[i].kind);
+    }
+  };
+
+  // Default UCI options: root matches interior bit-for-bit.
+  {
+    OptionsParser parser = MakeOptionsParser();
+    expect_root_matches_interior(
+        PuctParams::FromOptions(parser.GetOptionsDict(), kMlh));
+  }
+  // Overriding interior CPuct/Fpu options without setting *AtRoot keeps root
+  // identical to interior.
+  {
+    OptionsParser parser = MakeOptionsParser({{"CPuct", "2.4"},
+                                              {"CPuctBase", "500"},
+                                              {"CPuctFactor", "1.2"},
+                                              {"FpuStrategy", "absolute"},
+                                              {"FpuValue", "-0.2"}});
+    expect_root_matches_interior(
+        PuctParams::FromOptions(parser.GetOptionsDict(), kMlh));
+  }
+}
+
+TEST(Lc5PuctTest, RootCpuctAndFpuOptionsAffectRootOnly) {
+  // Edge 0 has higher prior (0.70, n=10, Q=0.00); edge 1 has higher Q
+  // (0.20, n=1, Q=0.25).
+  // With sqrt(11) ≈ 3.317:
+  //   At cpuct=1.0: edge 0 = 0.00 + 3.317*0.70/11 = 0.211,
+  //                 edge 1 = 0.25 + 3.317*0.20/2  = 0.582 -> edge 1 wins.
+  //   At cpuct=0.2: edge 0 = 0.042, edge 1 = 0.316 -> edge 1 wins.
+  // Use edge 0 (0.80, n=5, Q=0.00) vs edge 1 (0.10, n=5, Q=0.20):
+  //   sqrt(10) ≈ 3.162:
+  //   At cpuct=0.5: edge 0 = 0.211, edge 1 = 0.226 -> edge 1 wins.
+  //   At cpuct=2.0: edge 0 = 0.843, edge 1 = 0.305 -> edge 0 wins.
+  const Node cpuct_node = MakeNode(
+      {.visits = 11, .q = 0.1f},
+      {MakeEdge(kFileA, 0.80f), MakeEdge(kFileB, 0.10f),
+       MakeEdge(kFileC, 0.10f)},
+      {{.visits = 5, .q = 0.0f}, {.visits = 5, .q = 0.2f}});
+
+  OptionsParser cpuct_parser =
+      MakeOptionsParser({{"CPuct", "0.5"},
+                         {"CPuctAtRoot", "2.0"},
+                         {"CPuctBase", "1000"},
+                         {"CPuctFactor", "0"},
+                         {"FpuStrategy", "absolute"},
+                         {"FpuValue", "-1.0"}});
+  const PuctParams cpuct_params =
+      PuctParams::FromOptions(cpuct_parser.GetOptionsDict(), kMlh);
+  EXPECT_EQ(PickOneEdge(cpuct_node, cpuct_params,
+                        std::numeric_limits<uint64_t>::max(),
+                        /*is_root=*/false),
+            1u);
+  EXPECT_EQ(PickOneEdge(cpuct_node, cpuct_params,
+                        std::numeric_limits<uint64_t>::max(),
+                        /*is_root=*/true),
+            0u);
+
+  // CPuctFactorAtRoot & CPuctBaseAtRoot affect root only at high visits.
+  const Node growth_node = MakeNode(
+      {.visits = 10000, .q = 0.025f},
+      {MakeEdge(kFileA, 0.80f), MakeEdge(kFileB, 0.20f)},
+      {{.visits = 5000, .q = 0.0f}, {.visits = 4999, .q = 0.05f}});
+  OptionsParser growth_parser =
+      MakeOptionsParser({{"CPuct", "0.5"},
+                         {"CPuctBase", "1000"},
+                         {"CPuctBaseAtRoot", "100"},
+                         {"CPuctFactor", "0"},
+                         {"CPuctFactorAtRoot", "4.0"},
+                         {"FpuStrategy", "absolute"},
+                         {"FpuValue", "-1.0"},
+                         {"PriorDampBeta", "0"}});
+  const PuctParams growth_params =
+      PuctParams::FromOptions(growth_parser.GetOptionsDict(), kMlh);
+  EXPECT_EQ(PickOneEdge(growth_node, growth_params,
+                        std::numeric_limits<uint64_t>::max(),
+                        /*is_root=*/false),
+            1u);
+  EXPECT_EQ(PickOneEdge(growth_node, growth_params,
+                        std::numeric_limits<uint64_t>::max(),
+                        /*is_root=*/true),
+            0u);
+  // Raising CPuctBaseAtRoot suppresses root growth and flips root back to 1.
+  growth_parser.SetUciOption("CPuctBaseAtRoot", "100000");
+  const PuctParams high_base_params =
+      PuctParams::FromOptions(growth_parser.GetOptionsDict(), kMlh);
+  EXPECT_EQ(PickOneEdge(growth_node, high_base_params,
+                        std::numeric_limits<uint64_t>::max(),
+                        /*is_root=*/true),
+            1u);
+
+  // FpuStrategyAtRoot & FpuValueAtRoot:
+  // Tried edge 0 (p=0.5, n=1, Q=0.1) vs untried edge 1 (p=0.3).
+  // With cpuct=1, sqrt(1)=1: edge 0 scores 0.1 + 0.25 = 0.35.
+  // Interior (reduction, 0.5, stats.q=0.0): fpu = -0.5*sqrt(0.5) ≈ -0.354 ->
+  //   edge 1 scores -0.054 -> edge 0 wins.
+  // Root (absolute, 0.2): edge 1 scores 0.2 + 0.3 = 0.50 -> edge 1 wins.
+  // Root (reduction, 0.0): fpu = 0.0 -> edge 1 scores 0.30, vs edge 0 (Q=0.0 ->
+  //   0.25) -> edge 1 wins.
+  const Node fpu_node = MakeNode(
+      {.visits = 2, .q = 0.0f},
+      {MakeEdge(kFileA, 0.50f), MakeEdge(kFileB, 0.30f),
+       MakeEdge(kFileC, 0.20f)},
+      {{.visits = 1, .q = 0.0f}});
+
+  // "same" ignores FpuValueAtRoot.
+  {
+    OptionsParser parser = MakeOptionsParser({{"CPuct", "1.0"},
+                                              {"CPuctFactor", "0"},
+                                              {"FpuStrategy", "reduction"},
+                                              {"FpuValue", "0.5"},
+                                              {"FpuStrategyAtRoot", "same"},
+                                              {"FpuValueAtRoot", "0.9"}});
+    const PuctParams params =
+        PuctParams::FromOptions(parser.GetOptionsDict(), kMlh);
+    EXPECT_EQ(PickOneEdge(fpu_node, params,
+                          std::numeric_limits<uint64_t>::max(),
+                          /*is_root=*/false),
+              0u);
+    EXPECT_EQ(PickOneEdge(fpu_node, params,
+                          std::numeric_limits<uint64_t>::max(),
+                          /*is_root=*/true),
+              0u);
+  }
+  // "absolute" affects root only.
+  {
+    OptionsParser parser = MakeOptionsParser({{"CPuct", "1.0"},
+                                              {"CPuctFactor", "0"},
+                                              {"FpuStrategy", "reduction"},
+                                              {"FpuValue", "0.5"},
+                                              {"FpuStrategyAtRoot", "absolute"},
+                                              {"FpuValueAtRoot", "0.2"}});
+    const PuctParams params =
+        PuctParams::FromOptions(parser.GetOptionsDict(), kMlh);
+    EXPECT_EQ(PickOneEdge(fpu_node, params,
+                          std::numeric_limits<uint64_t>::max(),
+                          /*is_root=*/false),
+              0u);
+    EXPECT_EQ(PickOneEdge(fpu_node, params,
+                          std::numeric_limits<uint64_t>::max(),
+                          /*is_root=*/true),
+              1u);
+  }
+  // "reduction" with smaller FpuValueAtRoot affects root only.
+  {
+    OptionsParser parser =
+        MakeOptionsParser({{"CPuct", "1.0"},
+                           {"CPuctFactor", "0"},
+                           {"FpuStrategy", "reduction"},
+                           {"FpuValue", "0.5"},
+                           {"FpuStrategyAtRoot", "reduction"},
+                           {"FpuValueAtRoot", "0.0"}});
+    const PuctParams params =
+        PuctParams::FromOptions(parser.GetOptionsDict(), kMlh);
+    EXPECT_EQ(PickOneEdge(fpu_node, params,
+                          std::numeric_limits<uint64_t>::max(),
+                          /*is_root=*/false),
+              0u);
+    EXPECT_EQ(PickOneEdge(fpu_node, params,
+                          std::numeric_limits<uint64_t>::max(),
+                          /*is_root=*/true),
+              1u);
+  }
+}
+
+TEST(Lc5PuctTest, RootPolicyTempRatioWidensAndSharpensRootOnly) {
+  // 4 visited edges with identical Q=0.0 and visits=1, descending priors.
+  const Node node = MakeNode(
+      {.visits = 5, .q = 0.0f},
+      {MakeEdge(kFileA, 0.70f), MakeEdge(kFileB, 0.20f),
+       MakeEdge(kFileC, 0.07f), MakeEdge(kFileD, 0.03f)},
+      {{.visits = 1, .q = 0.0f},
+       {.visits = 1, .q = 0.0f},
+       {.visits = 1, .q = 0.0f},
+       {.visits = 1, .q = 0.0f}});
+
+  const auto visits_for = [&](float ratio, bool is_root) {
+    PuctParams params = TestParams();
+    params.cpuct = 1.0f;
+    params.prior_damping.beta = 0.0f;
+    params.root.policy_temp_ratio = ratio;
+    std::vector<TestPolicy::BatchEdgePick> picks;
+    int max_limit = std::numeric_limits<int>::max();
+    TestPolicy::PickEdgesForBatch(node, params, is_root,
+                                  /*visits_to_distribute=*/100, max_limit,
+                                  std::numeric_limits<uint64_t>::max(), picks);
+    std::array<int, 4> counts = {0, 0, 0, 0};
+    for (const auto& pick : picks) {
+      counts[pick.edge_index] = pick.visit_count;
+    }
+    return counts;
+  };
+
+  const auto baseline = visits_for(1.0f, /*is_root=*/true);
+  const auto wider = visits_for(2.0f, /*is_root=*/true);
+  const auto sharper = visits_for(0.5f, /*is_root=*/true);
+
+  // Interior selection is completely untouched by RootPolicyTempRatio.
+  EXPECT_EQ(visits_for(2.0f, /*is_root=*/false), baseline);
+  EXPECT_EQ(visits_for(0.5f, /*is_root=*/false), baseline);
+
+  // Monotonicity: higher raw prior always receives >= visits.
+  for (const auto& counts : {baseline, wider, sharper}) {
+    EXPECT_EQ(counts[0] + counts[1] + counts[2] + counts[3], 100);
+    EXPECT_GE(counts[0], counts[1]);
+    EXPECT_GE(counts[1], counts[2]);
+    EXPECT_GE(counts[2], counts[3]);
+  }
+
+  // ratio > 1.0 widens exploration (fewer visits on top edge, more on tail);
+  // ratio < 1.0 sharpens exploration (more visits on top edge, fewer on tail).
+  EXPECT_LT(wider[0], baseline[0]);
+  EXPECT_GT(wider[2] + wider[3], baseline[2] + baseline[3]);
+  EXPECT_GT(sharper[0], baseline[0]);
+  EXPECT_LT(sharper[1] + sharper[2] + sharper[3],
+            baseline[1] + baseline[2] + baseline[3]);
+}
+
+TEST(Lc5PuctTest, RootPolicyTempRatioNormalizesToOneAndHandlesEdgeCases) {
+  // Normalization to 1.0: edges 0..2 are visited with positive priors and
+  // edge 3 is untried with prior 0.0. Under reduction FPU (value=1.0, node Q=0),
+  // edge 3 scores -sqrt(sum(p'_0..2)) = -1.0 iff transformed priors sum to 1.0.
+  for (const float ratio : {0.25f, 0.5f, 1.5f, 3.0f}) {
+    SCOPED_TRACE(ratio);
+    PuctParams params = TestParams();
+    params.cpuct = 0.0f;  // Isolate FPU comparison (U == 0 for all edges).
+    params.fpu_strategy = FpuStrategy::kReduction;
+    params.fpu_value = 1.0f;
+    params.prior_damping.beta = 0.0f;
+    params.root.policy_temp_ratio = ratio;
+
+    // Tried edges have Q = -0.999 > -1.0 -> edge 0 beats untried edge 3.
+    const Node above_neg_one = MakeNode(
+        {.visits = 4, .q = 0.0f},
+        {MakeEdge(kFileA, 0.60f), MakeEdge(kFileB, 0.30f),
+         MakeEdge(kFileC, 0.10f), MakeEdge(kFileD, 0.0f)},
+        {{.visits = 1, .q = -0.999f},
+         {.visits = 1, .q = -0.999f},
+         {.visits = 1, .q = -0.999f}});
+    EXPECT_EQ(PickOneEdge(above_neg_one, params,
+                          std::numeric_limits<uint64_t>::max(),
+                          /*is_root=*/true),
+              0u);
+
+    // Tried edges have Q = -1.001 < -1.0 -> untried edge 3 wins, proving
+    // sum(p'_0..2) == 1.0 within 2e-3.
+    const Node below_neg_one = MakeNode(
+        {.visits = 4, .q = 0.0f},
+        {MakeEdge(kFileA, 0.60f), MakeEdge(kFileB, 0.30f),
+         MakeEdge(kFileC, 0.10f), MakeEdge(kFileD, 0.0f)},
+        {{.visits = 1, .q = -1.001f},
+         {.visits = 1, .q = -1.001f},
+         {.visits = 1, .q = -1.001f}});
+    EXPECT_EQ(PickOneEdge(below_neg_one, params,
+                          std::numeric_limits<uint64_t>::max(),
+                          /*is_root=*/true),
+              3u);
+  }
+
+  // Tiny priors with very sharp ratio (0.01 -> exponent 100) must not underflow
+  // the sum to zero or produce NaN.
+  {
+    const Node tiny = MakeNode(
+        {.visits = 1, .q = 0.0f},
+        {MakeEdge(kFileA, 1e-6f), MakeEdge(kFileB, 5e-7f),
+         MakeEdge(kFileC, 0.0f)});
+    PuctParams params = TestParams();
+    params.root.policy_temp_ratio = 0.01f;
+    EXPECT_EQ(PickOneEdge(tiny, params, std::numeric_limits<uint64_t>::max(),
+                          /*is_root=*/true),
+              0u);
+  }
+
+  // All-zero priors must not divide by zero or produce NaN, and must preserve
+  // PreferOnTie (index 0).
+  {
+    const Node zeros = MakeNode(
+        {.visits = 1, .q = 0.0f},
+        {MakeEdge(kFileA, 0.0f), MakeEdge(kFileB, 0.0f)});
+    PuctParams params = TestParams();
+    params.root.policy_temp_ratio = 2.0f;
+    EXPECT_EQ(PickOneEdge(zeros, params, std::numeric_limits<uint64_t>::max(),
+                          /*is_root=*/true),
+              0u);
+  }
+
+  // Equal positive priors preserve PreferOnTie ordering and early-exit.
+  {
+    const Node tied = MakeNode(
+        {.visits = 1, .q = 0.0f},
+        {MakeEdge(kFileA, 0.25f), MakeEdge(kFileB, 0.25f),
+         MakeEdge(kFileC, 0.25f), MakeEdge(kFileD, 0.25f)});
+    for (const float ratio : {0.5f, 2.0f}) {
+      PuctParams params = TestParams();
+      params.root.policy_temp_ratio = ratio;
+      EXPECT_EQ(PickOneEdge(tied, params, std::numeric_limits<uint64_t>::max(),
+                            /*is_root=*/true),
+                0u);
+    }
+  }
 }
 
 }  // namespace

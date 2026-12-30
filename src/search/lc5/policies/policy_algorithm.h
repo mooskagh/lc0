@@ -487,8 +487,7 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
     ++state.local_metrics.selection_node_steps_count;
     int node_max_limit = frame.max_limit;
     auto selection = algorithm_.graph_.SelectEdgesForBatch(
-        node_key, algorithm_.params_, /*is_stop_at_proven=*/!is_root,
-        incoming_edge_stats,
+        node_key, algorithm_.params_, is_root, incoming_edge_stats,
         is_root ? state.config.remaining_playouts : kUnlimitedPlayouts,
         frame.visit_count, node_max_limit, picked_edges_);
 

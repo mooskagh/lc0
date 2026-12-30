@@ -63,6 +63,17 @@ struct PuctParams {
   float cpuct_factor = 3.894f;
   FpuStrategy fpu_strategy = FpuStrategy::kReduction;
   float fpu_value = 0.33f;
+  // Root-specific exploration overrides. Optional fields fall back to the
+  // corresponding interior parameter when unset (`std::nullopt`).
+  struct RootParams {
+    std::optional<float> cpuct = std::nullopt;
+    std::optional<float> cpuct_base = std::nullopt;
+    std::optional<float> cpuct_factor = std::nullopt;
+    std::optional<FpuStrategy> fpu_strategy = std::nullopt;
+    float fpu_value = 0.33f;
+    float policy_temp_ratio = 1.0f;
+  };
+  RootParams root = {};
   // Moves-left utility: in clearly decided nodes, prefer edges that shorten
   // a win or lengthen a loss. Needs a network with a moves-left head.
   struct MovesLeft {
@@ -193,8 +204,8 @@ struct PuctPolicy {
   // on a pure collision that consumes all visits). Populates `picks_out` sorted
   // by descending `visit_count`.
   static void PickEdgesForBatch(const Node<Self>& node, const Params& params,
-                                int visits_to_distribute, int& max_limit_io,
-                                uint64_t remaining_playouts,
+                                bool is_root, int visits_to_distribute,
+                                int& max_limit_io, uint64_t remaining_playouts,
                                 std::vector<BatchEdgePick>& picks_out);
   // The exact value of a proven node, which a visit backs up instead of
   // descending; nullopt if the node is not proven or StickyEndgames is off.
@@ -267,8 +278,8 @@ struct PuctPolicy {
 
 template <typename Self>
 void PuctPolicy<Self>::PickEdgesForBatch(
-    const Node<Self>& node, const Params& params, int visits_to_distribute,
-    int& max_limit_io, uint64_t remaining_playouts,
+    const Node<Self>& node, const Params& params, bool is_root,
+    int visits_to_distribute, int& max_limit_io, uint64_t remaining_playouts,
     std::vector<BatchEdgePick>& picks_out) {
   constexpr uint8_t kUnpicked = std::numeric_limits<uint8_t>::max();
   static_assert(kMaxEdges <= kUnpicked);
@@ -282,6 +293,46 @@ void PuctPolicy<Self>::PickEdgesForBatch(
   const auto tried = node.tried();
   const size_t tried_count = tried.size();
 
+  // Optional on-the-fly root policy temperature rescaling (p_i' ∝ p_i^(1/ratio)).
+  // Normalizing relative to `max_prior` prevents underflow for sharp ratios
+  // while preserving non-increasing PreferOnTie order and early-exit exactness.
+  std::array<float, kMaxEdges> root_priors;
+  const bool is_root_temp_active =
+      is_root && std::isfinite(params.root.policy_temp_ratio) &&
+      params.root.policy_temp_ratio > 0.0f &&
+      params.root.policy_temp_ratio != 1.0f;
+  if (is_root_temp_active) {
+    float max_prior = 0.0f;
+    for (size_t i = 0; i < edge_count; ++i) {
+      const float prior = static_cast<float>(edges[i].prior);
+      if (std::isfinite(prior) && prior > max_prior) max_prior = prior;
+    }
+    if (max_prior > 0.0f) {
+      const float inv_temp = 1.0f / params.root.policy_temp_ratio;
+      float prior_sum = 0.0f;
+      for (size_t i = 0; i < edge_count; ++i) {
+        const float prior = static_cast<float>(edges[i].prior);
+        if (std::isfinite(prior) && prior > 0.0f) {
+          const float scaled = std::pow(prior / max_prior, inv_temp);
+          root_priors[i] = scaled;
+          prior_sum += scaled;
+        } else {
+          root_priors[i] = 0.0f;
+        }
+      }
+      const float inv_sum = 1.0f / prior_sum;
+      for (size_t i = 0; i < edge_count; ++i) {
+        root_priors[i] *= inv_sum;
+      }
+    } else {
+      std::fill_n(root_priors.begin(), edge_count, 0.0f);
+    }
+  }
+  const auto base_prior = [&](size_t index) -> float {
+    return is_root_temp_active ? root_priors[index]
+                               : static_cast<float>(edges[index].prior);
+  };
+
   // Match dag_classic: use completed visits only for `puct_mult` and
   // `visited_policy`. Safe because unvisited edges cap `in_flight` at 1.
   uint64_t completed_children_visits = 0;
@@ -292,7 +343,7 @@ void PuctPolicy<Self>::PickEdgesForBatch(
     const uint32_t visits = tried[i].stats.visits;
     if (visits > 0) {
       completed_children_visits += visits;
-      visited_policy += static_cast<float>(edges[i].prior);
+      visited_policy += base_prior(i);
       if (!IsProvenLoss(tried[i].stats, params)) {
         const float q = StickyQ(tried[i].stats, params);
         if (visits > leader_visits_count ||
@@ -326,7 +377,7 @@ void PuctPolicy<Self>::PickEdgesForBatch(
             damp.floor +
             (1.0f - damp.floor) *
                 FastExp(std::max(-20.0f, -damp.beta * ramp * dq_eff));
-        damped_mass += static_cast<float>(edges[i].prior) * (1.0f - mult);
+        damped_mass += base_prior(i) * (1.0f - mult);
         if (!is_prior_damped) {
           std::fill_n(edge_prior_scale.begin(), tried_count, 1.0f);
           is_prior_damped = true;
@@ -345,17 +396,29 @@ void PuctPolicy<Self>::PickEdgesForBatch(
     }
   }
 
+  const float cpuct_init =
+      is_root ? params.root.cpuct.value_or(params.cpuct) : params.cpuct;
+  const float cpuct_base = is_root
+                               ? params.root.cpuct_base.value_or(
+                                     params.cpuct_base)
+                               : params.cpuct_base;
+  const float cpuct_factor = is_root
+                                 ? params.root.cpuct_factor.value_or(
+                                       params.cpuct_factor)
+                                 : params.cpuct_factor;
   const float cpuct =
-      params.cpuct +
-      params.cpuct_factor *
-          std::log((stats.visits + params.cpuct_base) / params.cpuct_base);
+      cpuct_init +
+      cpuct_factor * std::log((stats.visits + cpuct_base) / cpuct_base);
   const float puct_mult =
       cpuct * std::sqrt(static_cast<float>(
                   std::max<uint64_t>(1, completed_children_visits)));
-  const float fpu =
-      params.fpu_strategy == FpuStrategy::kAbsolute
-          ? params.fpu_value
-          : stats.Q() - params.fpu_value * std::sqrt(visited_policy);
+  const bool is_root_fpu = is_root && params.root.fpu_strategy.has_value();
+  const FpuStrategy fpu_strategy =
+      is_root_fpu ? *params.root.fpu_strategy : params.fpu_strategy;
+  const float fpu_value = is_root_fpu ? params.root.fpu_value : params.fpu_value;
+  const float fpu = fpu_strategy == FpuStrategy::kAbsolute
+                        ? fpu_value
+                        : stats.Q() - fpu_value * std::sqrt(visited_policy);
   const bool is_moves_left_active = params.moves_left.ActiveAt(stats.Q());
 
   const auto edge_utility = [&](const TriedEdge<Self>& edge) -> float {
@@ -391,7 +454,7 @@ void PuctPolicy<Self>::PickEdgesForBatch(
   std::array<uint8_t, kMaxEdges> edge_pick_index;
 
   const auto effective_prior = [&](size_t index) -> float {
-    const float prior = static_cast<float>(edges[index].prior);
+    const float prior = base_prior(index);
     return (is_prior_damped && index < tried_count)
                ? prior * edge_prior_scale[index]
                : prior;

@@ -38,13 +38,32 @@ namespace lczero::lc5 {
 namespace {
 
 const OptionId kCpuct{"cpuct", "CPuct", "Lc5 PUCT initial constant."};
+const OptionId kCpuctAtRoot{"cpuct-at-root", "CPuctAtRoot",
+                            "Lc5 PUCT initial constant at root."};
 const OptionId kCpuctBase{"cpuct-base", "CPuctBase", "Lc5 PUCT growth base."};
+const OptionId kCpuctBaseAtRoot{"cpuct-base-at-root", "CPuctBaseAtRoot",
+                                "Lc5 PUCT growth base at root."};
 const OptionId kCpuctFactor{"cpuct-factor", "CPuctFactor",
                             "Lc5 PUCT growth multiplier."};
+const OptionId kCpuctFactorAtRoot{"cpuct-factor-at-root", "CPuctFactorAtRoot",
+                                  "Lc5 PUCT growth multiplier at root."};
 const OptionId kFpuStrategy{"fpu-strategy", "FpuStrategy",
                             "Lc5 first-play urgency strategy."};
 const OptionId kFpuValue{"fpu-value", "FpuValue",
                          "Lc5 absolute FPU value or FPU reduction."};
+const OptionId kFpuStrategyAtRoot{
+    "fpu-strategy-at-root", "FpuStrategyAtRoot",
+    "Lc5 first-play urgency strategy at root (\"same\" inherits FpuStrategy "
+    "and FpuValue)."};
+const OptionId kFpuValueAtRoot{
+    "fpu-value-at-root", "FpuValueAtRoot",
+    "Lc5 absolute FPU value or FPU reduction at root. Ignored when "
+    "FpuStrategyAtRoot is \"same\"."};
+const OptionId kRootPolicyTempRatio{
+    "root-policy-temp-ratio", "RootPolicyTempRatio",
+    "Relative policy temperature multiplier applied on the fly to root priors "
+    "(p_i' ∝ p_i^(1 / ratio)). Values > 1 widen root exploration; values < 1 "
+    "sharpen it; 1.0 disables rescaling."};
 const OptionId kMovesLeft{
     "moves-left", "MovesLeft",
     "Use the network's moves-left estimate to prefer shorter wins and longer "
@@ -104,14 +123,26 @@ const OptionId kPriorDampFloor{
 void PuctParams::Populate(OptionsParser* options) {
   const PuctParams defaults;
   options->Add<FloatOption>(kCpuct, 0.0f, 100.0f) = defaults.cpuct;
+  options->Add<FloatOption>(kCpuctAtRoot, 0.0f, 100.0f) = defaults.cpuct;
   options->Add<FloatOption>(kCpuctBase, 1.0f, 1.0e9f) = defaults.cpuct_base;
+  options->Add<FloatOption>(kCpuctBaseAtRoot, 1.0f, 1.0e9f) =
+      defaults.cpuct_base;
   options->Add<FloatOption>(kCpuctFactor, 0.0f, 1000.0f) =
+      defaults.cpuct_factor;
+  options->Add<FloatOption>(kCpuctFactorAtRoot, 0.0f, 1000.0f) =
       defaults.cpuct_factor;
   options->Add<ChoiceOption>(
       kFpuStrategy, std::vector<std::string>{"absolute", "reduction"}) =
       defaults.fpu_strategy == FpuStrategy::kAbsolute ? "absolute"
                                                       : "reduction";
   options->Add<FloatOption>(kFpuValue, -100.0f, 100.0f) = defaults.fpu_value;
+  options->Add<ChoiceOption>(
+      kFpuStrategyAtRoot,
+      std::vector<std::string>{"same", "absolute", "reduction"}) = "same";
+  options->Add<FloatOption>(kFpuValueAtRoot, -100.0f, 100.0f) =
+      defaults.root.fpu_value;
+  options->Add<FloatOption>(kRootPolicyTempRatio, 0.01f, 10.0f) =
+      defaults.root.policy_temp_ratio;
   const auto& ml = defaults.moves_left;
   options->Add<BoolOption>(kMovesLeft) = ml.enabled;
   options->Add<FloatOption>(kMovesLeftMaxEffect, 0.0f, 1.0f) = ml.max_effect;
@@ -134,6 +165,13 @@ void PuctParams::Populate(OptionsParser* options) {
 
 PuctParams PuctParams::FromOptions(const OptionsDict& options,
                                    const BackendAttributes& backend) {
+  const std::string fpu_at_root = options.Get<std::string>(kFpuStrategyAtRoot);
+  std::optional<FpuStrategy> root_fpu_strategy;
+  if (fpu_at_root == "absolute") {
+    root_fpu_strategy = FpuStrategy::kAbsolute;
+  } else if (fpu_at_root == "reduction") {
+    root_fpu_strategy = FpuStrategy::kReduction;
+  }
   return {
       .cpuct = options.Get<float>(kCpuct),
       .cpuct_base = options.Get<float>(kCpuctBase),
@@ -142,6 +180,22 @@ PuctParams PuctParams::FromOptions(const OptionsDict& options,
                           ? FpuStrategy::kAbsolute
                           : FpuStrategy::kReduction,
       .fpu_value = options.Get<float>(kFpuValue),
+      .root =
+          {.cpuct = options.IsDefault<float>(kCpuctAtRoot)
+                        ? std::nullopt
+                        : std::optional<float>(
+                              options.Get<float>(kCpuctAtRoot)),
+           .cpuct_base = options.IsDefault<float>(kCpuctBaseAtRoot)
+                             ? std::nullopt
+                             : std::optional<float>(
+                                   options.Get<float>(kCpuctBaseAtRoot)),
+           .cpuct_factor = options.IsDefault<float>(kCpuctFactorAtRoot)
+                               ? std::nullopt
+                               : std::optional<float>(
+                                     options.Get<float>(kCpuctFactorAtRoot)),
+           .fpu_strategy = root_fpu_strategy,
+           .fpu_value = options.Get<float>(kFpuValueAtRoot),
+           .policy_temp_ratio = options.Get<float>(kRootPolicyTempRatio)},
       // Without a moves-left head, M is only the mean depth of the leaves
       // below.
       .moves_left =

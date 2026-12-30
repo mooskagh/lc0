@@ -119,7 +119,7 @@ concept GraphPolicy =
         const typename P::EdgeStats& const_edge_stats,
         typename P::EdgeStats& edge_stats, const typename P::Params& params,
         const typename P::BackupValue& backup, const NodeEval& eval,
-        int visits_to_distribute, int& max_limit_io,
+        bool is_root, int visits_to_distribute, int& max_limit_io,
         uint64_t remaining_playouts, std::vector<BatchEdgePick<P>>& picks_out) {
       { P::MakeNodeStats(eval) } -> std::same_as<typename P::NodeStats>;
       { P::BackupTerminal(node) } -> std::same_as<typename P::BackupValue>;
@@ -130,7 +130,7 @@ concept GraphPolicy =
         P::GetDivergentChildBackup(const_node, const_edge_stats, params)
       } -> std::same_as<std::optional<typename P::BackupValue>>;
       {
-        P::PickEdgesForBatch(const_node, params, visits_to_distribute,
+        P::PickEdgesForBatch(const_node, params, is_root, visits_to_distribute,
                              max_limit_io, remaining_playouts, picks_out)
       } -> std::same_as<void>;
       {
@@ -203,7 +203,7 @@ class GameGraph {
   // `P::PickEdgesForBatch` and applies `tried_` growth and `in_flight`
   // reservations.
   BatchSelectResult<P> SelectEdgesForBatch(
-      NodeKey key, const typename P::Params& params, bool is_stop_at_proven,
+      NodeKey key, const typename P::Params& params, bool is_root,
       const std::optional<typename P::EdgeStats>& incoming_edge_stats,
       uint64_t remaining_playouts, int visits_to_distribute, int& max_limit_io,
       std::vector<BatchEdgePick<P>>& picks_out);
@@ -303,7 +303,7 @@ bool GameGraph<P>::InsertNode(NodeKey key, const NodeEval& eval,
 
 template <GraphPolicy P>
 BatchSelectResult<P> GameGraph<P>::SelectEdgesForBatch(
-    NodeKey key, const typename P::Params& params, bool is_stop_at_proven,
+    NodeKey key, const typename P::Params& params, bool is_root,
     const std::optional<typename P::EdgeStats>& incoming_edge_stats,
     uint64_t remaining_playouts, int visits_to_distribute, int& max_limit_io,
     std::vector<BatchEdgePick<P>>& picks_out) {
@@ -315,7 +315,7 @@ BatchSelectResult<P> GameGraph<P>::SelectEdgesForBatch(
     return {.status = BatchSelectResult<P>::kNodeTerminal,
             .backup = P::BackupTerminal(*node)};
   }
-  if (is_stop_at_proven) {
+  if (!is_root) {
     if (auto backup = P::TryBackupProven(*node, params)) {
       return {.status = BatchSelectResult<P>::kNodeProven,
               .backup = std::move(*backup)};
@@ -328,8 +328,9 @@ BatchSelectResult<P> GameGraph<P>::SelectEdgesForBatch(
               .backup = std::move(*backup)};
     }
   }
-  P::PickEdgesForBatch(std::as_const(*node), params, visits_to_distribute,
-                       max_limit_io, remaining_playouts, picks_out);
+  P::PickEdgesForBatch(std::as_const(*node), params, is_root,
+                       visits_to_distribute, max_limit_io, remaining_playouts,
+                       picks_out);
   ApplyBatchReservationsLocked(*node, picks_out);
   return {.status = BatchSelectResult<P>::kEdgesPicked};
 }
