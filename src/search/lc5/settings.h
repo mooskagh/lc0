@@ -65,12 +65,14 @@ class Settings {
   int history_key_length() const { return history_key_length_; }
   int64_t move_overhead_ms() const { return move_overhead_ms_; }
   float smart_pruning_factor() const { return smart_pruning_factor_; }
+  bool is_abort_round_on_ooo() const { return is_abort_round_on_ooo_; }
 
  private:
   Resolved configured_;  // As set by the user; zero sizes are automatic.
   int history_key_length_;
   int64_t move_overhead_ms_;
   float smart_pruning_factor_;
+  bool is_abort_round_on_ooo_;
 };
 
 }  // namespace lczero::lc5

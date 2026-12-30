@@ -2963,6 +2963,297 @@ TEST(Lc5PuctTest, PriorDampingLeaderBreaksEqualVisitTiesByHigherStickyQ) {
   EXPECT_EQ(PickOneEdge(node, enabled), 1u);
 }
 
+class StopAfterFirstRoundSink final : public LeafSink {
+ public:
+  bool ShouldStopGathering() const override { return ++checks_count_ > 1; }
+  bool IsInFlight(NodeKey key) const override {
+    return inner_.IsInFlight(key);
+  }
+  LeafSubmitResult SubmitLeaf(const PendingLeaf& leaf,
+                              NodeEval& eval) override {
+    return inner_.SubmitLeaf(leaf, eval);
+  }
+  const std::vector<RecordedLeaf>& leaves() const { return inner_.leaves; }
+
+ private:
+  RecordingLeafSink inner_;
+  mutable int checks_count_ = 0;
+};
+
+TEST(Lc5PuctTest, AbortRoundOnOooStopsParentSiblingSprayOnTerminal) {
+  // White to move: Rg8# (g1g8) is checkmate; all other moves are non-terminal.
+  PositionHistory history;
+  history.Reset(Position::FromFen("k7/8/1K6/8/8/8/8/6R1 w - - 0 1"));
+  const VisitOrigin root{.key = MakeNodeKey(history, 0), .history = history};
+
+  const auto run_case = [&](bool is_abort_round_on_ooo, size_t& ooo_out,
+                            size_t& queued_out) {
+    OptionsParser parser = MakeOptionsParser(
+        {{"CPuct", "4"},
+         {"CPuctBase", "100"},
+         {"CPuctFactor", "0"},
+         {"FpuStrategy", "absolute"},
+         {"FpuValue", "0"},
+         {"MovesLeft", "false"},
+         {"StickyEndgames", "false"},
+         {"PriorDampBeta", "0"},
+         {"HistoryKeyLength", "0"},
+         {"AbortRoundOnOoo", is_abort_round_on_ooo ? "true" : "false"}});
+    auto engine = MakeSearchAlgorithm("puct-dag");
+    engine->Configure(parser.GetOptionsDict(), kMlh);
+
+    NodeEval root_eval;
+    root_eval.moves = history.Last().GetBoard().GenerateLegalMoves();
+    ASSERT_GE(root_eval.moves.size(), 2u);
+    root_eval.priors.assign(root_eval.moves.size(), 0.001f);
+    const Move mate_move =
+        Move::White(Square(kFileG, kRank1), Square(kFileG, kRank8));
+    size_t mate_index = root_eval.moves.size();
+    size_t sibling_index = root_eval.moves.size();
+    for (size_t i = 0; i < root_eval.moves.size(); ++i) {
+      if (root_eval.moves[i] == mate_move) {
+        mate_index = i;
+      } else if (sibling_index == root_eval.moves.size()) {
+        sibling_index = i;
+      }
+    }
+    ASSERT_LT(mate_index, root_eval.moves.size());
+    ASSERT_LT(sibling_index, root_eval.moves.size());
+    // With cpuct=4, fpu=0:
+    //   Before visit 1: mate prior 0.45 > sibling prior 0.42 -> picks mate.
+    //   After 1 mate visit (q=+1, n=1):
+    //     mate(n=1): 1.0 + 4*0.45/2 = 1.90 > sibling(n=0): 4*0.42 = 1.68
+    //     mate(n=2): 1.0 + 4*0.45/3 = 1.60 < sibling(n=0): 1.68
+    //   So a round with limit=2 picks mate (1) then sibling (1).
+    root_eval.priors[mate_index] = 0.45f;
+    root_eval.priors[sibling_index] = 0.42f;
+    ASSERT_TRUE(SeedNode(*engine, root.key, root_eval));
+
+    Metrics seed_metrics;
+    const RecordedBatch first = GatherOne(*engine, root, seed_metrics);
+    ASSERT_EQ(first.out_of_order_completed_count, 1u);
+    ASSERT_TRUE(first.leaves.empty());
+
+    StopAfterFirstRoundSink sink;
+    Metrics metrics;
+    const BatchGatherStats stats =
+        engine->CreateBatchGatherer(root)->GatherBatch(
+            {.target_batch_size = 2,
+             .max_out_of_order_count = 2,
+             .visit_budget_remaining = 2,
+             .max_collision_visits_count = 2},
+            sink, metrics);
+    ooo_out = stats.out_of_order_completed_count;
+    queued_out = sink.leaves().size();
+    for (const auto& leaf : sink.leaves()) {
+      engine->CancelPath(leaf.path);
+    }
+    engine->Clear();
+  };
+
+  size_t off_ooo = 0;
+  size_t off_queued = 0;
+  run_case(/*is_abort_round_on_ooo=*/false, off_ooo, off_queued);
+  EXPECT_EQ(off_ooo, 1u);
+  EXPECT_EQ(off_queued, 1u);
+
+  size_t on_ooo = 0;
+  size_t on_queued = 0;
+  run_case(/*is_abort_round_on_ooo=*/true, on_ooo, on_queued);
+  EXPECT_EQ(on_ooo, 1u);
+  EXPECT_EQ(on_queued, 0u);
+}
+
+TEST(Lc5PuctTest, AbortRoundOnOooStopsParentSiblingSprayOnProven) {
+  // White to move: Qf7-g7+ (f7g7) forces Black's sole legal reply Kh8xg7,
+  // leaving K vs K (terminal draw), proving the non-terminal child after f7g7.
+  PositionHistory history;
+  history.Reset(Position::FromFen("7k/5Q2/4K3/8/8/8/8/8 w - - 0 1"));
+  const VisitOrigin root{.key = MakeNodeKey(history, 0), .history = history};
+
+  const auto run_case = [&](bool is_abort_round_on_ooo, size_t& ooo_out,
+                            uint64_t& proven_out, size_t& queued_out) {
+    OptionsParser parser = MakeOptionsParser(
+        {{"CPuct", "4"},
+         {"CPuctBase", "100"},
+         {"CPuctFactor", "0"},
+         {"FpuStrategy", "absolute"},
+         {"FpuValue", "0"},
+         {"MovesLeft", "false"},
+         {"StickyEndgames", "true"},
+         {"PriorDampBeta", "0"},
+         {"HistoryKeyLength", "0"},
+         {"AbortRoundOnOoo", is_abort_round_on_ooo ? "true" : "false"}});
+    auto engine = MakeSearchAlgorithm("puct-dag");
+    engine->Configure(parser.GetOptionsDict(), kMlh);
+
+    NodeEval root_eval;
+    root_eval.moves = history.Last().GetBoard().GenerateLegalMoves();
+    ASSERT_GE(root_eval.moves.size(), 2u);
+    root_eval.priors.assign(root_eval.moves.size(), 0.001f);
+    const Move draw_force_move =
+        Move::White(Square(kFileF, kRank7), Square(kFileG, kRank7));
+    const Move sibling_move =
+        Move::White(Square(kFileF, kRank7), Square(kFileE, kRank7));
+    size_t proven_index = root_eval.moves.size();
+    size_t sibling_index = root_eval.moves.size();
+    for (size_t i = 0; i < root_eval.moves.size(); ++i) {
+      if (root_eval.moves[i] == draw_force_move) {
+        proven_index = i;
+      } else if (root_eval.moves[i] == sibling_move) {
+        sibling_index = i;
+      }
+    }
+    ASSERT_LT(proven_index, root_eval.moves.size());
+    ASSERT_LT(sibling_index, root_eval.moves.size());
+    // After 2 visits to f7g7 (q=0, n=2):
+    //   puct_mult = 4 * sqrt(2) = 5.657.
+    //   f7g7(n=2): 5.657*0.60/3 = 1.131 > sibling(n=0): 5.657*0.17 = 0.962
+    //   f7g7(n=3): 5.657*0.60/4 = 0.849 < sibling(n=0): 0.962
+    // So a round with limit=2 picks f7g7 (1) then sibling (1).
+    root_eval.priors[proven_index] = 0.60f;
+    root_eval.priors[sibling_index] = 0.17f;
+    ASSERT_TRUE(SeedNode(*engine, root.key, root_eval));
+
+    // Visit 1: materialize child after f7g7 (Black has sole reply Kh8xg7).
+    Metrics seed_metrics;
+    const RecordedBatch b1 = GatherOne(*engine, root, seed_metrics);
+    ASSERT_EQ(b1.leaves.size(), 1u);
+    ASSERT_TRUE(PublishLeafValue(*engine, b1.leaves[0],
+                                 {.q = 0.0f, .d = 1.0f, .m = 2.0f},
+                                 seed_metrics));
+    // Visit 2: descend through f7g7 into Kh8xg7 (terminal insufficient
+    // material), proving the non-terminal child after f7g7 as a draw.
+    const RecordedBatch b2 = GatherOne(*engine, root, seed_metrics);
+    ASSERT_EQ(b2.out_of_order_completed_count, 1u);
+    ASSERT_TRUE(b2.leaves.empty());
+
+    StopAfterFirstRoundSink sink;
+    Metrics metrics;
+    const BatchGatherStats stats =
+        engine->CreateBatchGatherer(root)->GatherBatch(
+            {.target_batch_size = 2,
+             .max_out_of_order_count = 2,
+             .visit_budget_remaining = 2,
+             .max_collision_visits_count = 2},
+            sink, metrics);
+    ooo_out = stats.out_of_order_completed_count;
+    proven_out = metrics.proven_visits_count.load();
+    queued_out = sink.leaves().size();
+    for (const auto& leaf : sink.leaves()) {
+      engine->CancelPath(leaf.path);
+    }
+    engine->Clear();
+  };
+
+  size_t off_ooo = 0;
+  uint64_t off_proven = 0;
+  size_t off_queued = 0;
+  run_case(/*is_abort_round_on_ooo=*/false, off_ooo, off_proven, off_queued);
+  EXPECT_EQ(off_ooo, 1u);
+  EXPECT_EQ(off_proven, 1u);
+  EXPECT_EQ(off_queued, 1u);
+
+  size_t on_ooo = 0;
+  uint64_t on_proven = 0;
+  size_t on_queued = 0;
+  run_case(/*is_abort_round_on_ooo=*/true, on_ooo, on_proven, on_queued);
+  EXPECT_EQ(on_ooo, 1u);
+  EXPECT_EQ(on_proven, 1u);
+  EXPECT_EQ(on_queued, 0u);
+}
+
+TEST(Lc5PuctTest, AbortRoundOnOooStopsParentSiblingSprayOnDiverged) {
+  const VisitOrigin root = StartOrigin(/*history_key_length=*/0);
+  const auto run_case = [&](bool is_abort_round_on_ooo, size_t& depth_out,
+                            bool& is_child0_out) {
+    OptionsParser parser = MakeOptionsParser(
+        {{"CPuct", "4"},
+         {"CPuctBase", "100"},
+         {"CPuctFactor", "0"},
+         {"FpuStrategy", "absolute"},
+         {"FpuValue", "0"},
+         {"MovesLeft", "false"},
+         {"StickyEndgames", "false"},
+         {"PriorDampBeta", "0"},
+         {"HistoryKeyLength", "0"},
+         {"AbortRoundOnOoo", is_abort_round_on_ooo ? "true" : "false"}});
+    auto engine = MakeSearchAlgorithm("puct-dag");
+    engine->Configure(parser.GetOptionsDict(), kMlh);
+
+    NodeEval root_eval;
+    root_eval.moves = root.history.Last().GetBoard().GenerateLegalMoves();
+    ASSERT_GE(root_eval.moves.size(), 2u);
+    root_eval.priors.assign(root_eval.moves.size(), 0.001f);
+    // Edge 0 (prior 0.45) vs edge 1 (prior 0.20):
+    //   After 1 visit to edge 0 (q=0, n=1):
+    //     edge 0 (n=1): 0.0 + 4*0.45/2 = 0.90 > edge 1 (n=0): 4*0.20 = 0.80
+    //     edge 0 (n=2): 0.0 + 4*0.45/3 = 0.60 < edge 1 (n=0): 0.80
+    //   So Round 1 with limit=2 picks edge 0 (1) then edge 1 (1).
+    root_eval.priors[0] = 0.45f;
+    root_eval.priors[1] = 0.20f;
+    ASSERT_TRUE(SeedNode(*engine, root.key, root_eval));
+
+    // Materialize edge 0's child with q=0.0.
+    Metrics seed_metrics;
+    const RecordedBatch b1 = GatherOne(*engine, root, seed_metrics);
+    ASSERT_EQ(b1.leaves.size(), 1u);
+    const Move child_move = b1.leaves[0].path[0].move;
+    ASSERT_TRUE(PublishLeafValue(*engine, b1.leaves[0],
+                                 {.q = 0.0f, .d = 0.0f, .m = 20.0f},
+                                 seed_metrics));
+
+    // Advance child's stats independently (as if via a transposition) so its
+    // parent-frame Q jumps from 0.0 to +0.45, triggering kNodeDiverged.
+    PositionHistory child_history = root.history;
+    child_history.Append(child_move);
+    const VisitOrigin child_origin{.key = MakeNodeKey(child_history, 0),
+                                   .history = child_history};
+    const RecordedBatch b2 = GatherOne(*engine, child_origin, seed_metrics);
+    ASSERT_EQ(b2.leaves.size(), 1u);
+    // Leaf is White-to-move (+0.90) -> Black child gets -0.90 (mean -0.45) ->
+    // root's edge 0 sees +0.45 on divergence refresh.
+    ASSERT_TRUE(PublishLeafValue(*engine, b2.leaves[0],
+                                 {.q = 0.90f, .d = 0.0f, .m = 19.0f},
+                                 seed_metrics));
+
+    // Gather a full batch of budget 2 without stopping early:
+    // - AbortRoundOnOoo=false: Round 1 hits kNodeDiverged on edge 0 AND sprays
+    //   edge 1 (depth 1 sibling leaf) in the same round.
+    // - AbortRoundOnOoo=true: Round 1 aborts edge 1; Round 2 sees edge 0's
+    //   refreshed Q (+0.45) and descends into edge 0's subtree (depth 2 leaf).
+    RecordingLeafSink sink;
+    Metrics metrics;
+    const BatchGatherStats stats =
+        engine->CreateBatchGatherer(root)->GatherBatch(
+            {.target_batch_size = 2,
+             .max_out_of_order_count = 2,
+             .visit_budget_remaining = 2,
+             .max_collision_visits_count = 2},
+            sink, metrics);
+    ASSERT_EQ(stats.out_of_order_completed_count, 1u);
+    ASSERT_EQ(sink.leaves.size(), 1u);
+    depth_out = sink.leaves[0].path.size();
+    is_child0_out = sink.leaves[0].path[0].move == child_move;
+    for (const auto& leaf : sink.leaves) {
+      engine->CancelPath(leaf.path);
+    }
+    engine->Clear();
+  };
+
+  size_t off_depth = 0;
+  bool off_went_to_child0 = false;
+  run_case(/*is_abort_round_on_ooo=*/false, off_depth, off_went_to_child0);
+  EXPECT_EQ(off_depth, 1u);
+  EXPECT_FALSE(off_went_to_child0);
+
+  size_t on_depth = 0;
+  bool on_went_to_child0 = false;
+  run_case(/*is_abort_round_on_ooo=*/true, on_depth, on_went_to_child0);
+  EXPECT_EQ(on_depth, 2u);
+  EXPECT_TRUE(on_went_to_child0);
+}
+
 }  // namespace
 }  // namespace lczero::lc5
 
