@@ -217,6 +217,9 @@ class SearchAlgorithm {
   virtual void FillThinkingInfo(const VisitOrigin& root,
                                 ThinkingInfo& info) const = 0;
   virtual NodeSummary GetNodeSummary(NodeKey key) const = 0;
+  // Returns the completed visit count of outgoing `move` from `key`, or 0 if
+  // `key` is absent or `move` has not been tried.
+  virtual uint64_t GetEdgeVisits(NodeKey key, Move move) const = 0;
 
   // Graph node lifecycle and eviction.
   virtual size_t GetGraphSize() const = 0;

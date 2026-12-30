@@ -56,17 +56,23 @@ namespace lczero::lc5 {
 // time management, and UCI output.
 class SearchSession {
  public:
-  SearchSession(SearchAlgorithm* algorithm, Backend* backend,
-                UciResponder* responder, Settings::Resolved settings,
-                TimeManager::MoveBudget time_budget, VisitOrigin root,
-                GoParams go_params,
-                std::chrono::steady_clock::time_point start_time);
+  SearchSession(
+      SearchAlgorithm* algorithm, Backend* backend, UciResponder* responder,
+      Settings::Resolved settings, TimeManager::MoveBudget time_budget,
+      VisitOrigin root, GoParams go_params,
+      std::chrono::steady_clock::time_point start_time,
+      std::optional<uint64_t> reused_root_visits_cap = std::nullopt);
   ~SearchSession();
 
   void Start();  // Spawns the threads and returns; later calls do nothing.
   void Stop();   // Non-blocking: output bestmove, then drain.
   void Abort();  // Non-blocking: drain with no bestmove, unless already sent.
   void Wait();   // Blocks until drained and all threads are joined.
+  // Total visits accounted to this search (reused root visits + completed).
+  uint64_t total_visits_count() const {
+    return root_visits_at_start_ +
+           metrics_.visits_completed_count.load(std::memory_order_acquire);
+  }
 
  private:
   static constexpr uint64_t kUnlimitedPlayouts =
@@ -127,6 +133,7 @@ class SearchSession {
   Move last_best_move_{};
 
   // Counters and gatherer state.
+  uint64_t root_graph_visits_at_start_ = 0;
   uint64_t root_visits_at_start_ = 0;
   bool is_root_early_stop_at_start_ = false;
   Metrics metrics_;

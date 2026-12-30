@@ -1392,6 +1392,9 @@ TEST(Lc5SearchTest, AbortDuringRespondBestMoveDoesNotMutateTimeManager) {
     NodeSummary GetNodeSummary(NodeKey key) const override {
       return inner_->GetNodeSummary(key);
     }
+    uint64_t GetEdgeVisits(NodeKey key, Move move) const override {
+      return inner_->GetEdgeVisits(key, move);
+    }
     size_t GetGraphSize() const override { return inner_->GetGraphSize(); }
     void PrepareRoot(NodeKey root) override { inner_->PrepareRoot(root); }
     EvictionResult EvictUnreachable(
@@ -1775,6 +1778,7 @@ TEST(Lc5SearchTest, EvictionWorkerSkipsEmptyAndDuplicateTargetsAndInvalidates) {
     void CancelPath(std::span<const PathStep>) override {}
     void FillThinkingInfo(const VisitOrigin&, ThinkingInfo&) const override {}
     NodeSummary GetNodeSummary(NodeKey) const override { return {}; }
+    uint64_t GetEdgeVisits(NodeKey, Move) const override { return 0; }
     size_t GetGraphSize() const override {
       return graph_size_.load(std::memory_order_relaxed);
     }
@@ -2472,6 +2476,81 @@ TEST(Lc5SearchTest, CollisionScalingMatchesDagClassicCurve) {
                                             .scaling_power = 1.0f};
   EXPECT_EQ(negative_start.MaxVisitsFor(0), 1);
   EXPECT_EQ(negative_start.MaxVisitsFor(50), 51);
+}
+
+TEST(Lc5SearchTest, Lc5EnginePlayedEdgeReuseBoundsUnEvictedGraphInflation) {
+  // Reversible K+R vs K+R endgame: two distinct 4-ply move orders transpose
+  // into the exact same non-repeating board key under HistoryKeyLength=0:
+  //   Path A: a1b1 b2a2 c1d1 a2b2
+  //   Path B: c1d1 b2a2 a1b1 a2b2
+  constexpr std::string_view kRookEndgameFen = "8/8/8/8/8/2k5/1r6/R1K5 w - - 0 40";
+  const Move w_rook = Move::White({kFileA, kRank1}, {kFileB, kRank1});
+  const Move w_king = Move::White({kFileC, kRank1}, {kFileD, kRank1});
+  Move b_out = Move::White({kFileB, kRank2}, {kFileA, kRank2});
+  b_out.Flip();
+  Move b_back = Move::White({kFileA, kRank2}, {kFileB, kRank2});
+  b_back.Flip();
+
+  const auto run_transposition = [&](bool played_edge_reuse) {
+    OptionsParser parser;
+    Settings::Populate(&parser);
+    PopulatePolicyOptions(&parser);
+    parser.SetUciOption("EvalThreads", "1");
+    parser.SetUciOption("MinibatchSize", "4");
+    parser.SetUciOption("HistoryKeyLength", "0");
+    parser.SetUciOption("PlayedEdgeReuse", played_edge_reuse ? "true" : "false");
+
+    ControlledBackend backend;
+    RecordingResponder responder;
+    Lc5Engine engine(&responder, &parser.GetOptionsDict());
+    engine.SetBackend(&backend);
+
+    // 1. Seed 120 visits at the shared transposition target via Path A.
+    GameState state{.startpos = Position::FromFen(kRookEndgameFen),
+                    .moves = {w_rook, b_out, w_king, b_back}};
+    engine.SetPosition(state);
+    engine.StartSearch(GoParams{.nodes = 120});
+    engine.WaitSearch();
+    EXPECT_EQ(responder.thinking.back().nodes, 120);
+
+    // 2. Search 20 nodes at the start position (pos0). Reversible moves keep
+    //    the 120-visit transposition target un-evicted in the graph.
+    state.moves.clear();
+    engine.SetPosition(state);
+    engine.StartSearch(GoParams{.nodes = 20});
+    engine.WaitSearch();
+    EXPECT_EQ(responder.thinking.back().nodes, 20);
+
+    // 3. Advance from pos0 along Path B into the same transposition target.
+    //    With PlayedEdgeReuse=true, reused visits are bounded by the played
+    //    edge path (<= 20, in fact tiny) instead of raw graph visits (>= 120).
+    state.moves = {w_king, b_out, w_rook, b_back};
+    engine.SetPosition(state);
+    engine.StartSearch(GoParams{.nodes = 10});
+    engine.WaitSearch();
+    const uint64_t after_transposition_nodes = responder.thinking.back().nodes;
+
+    // 4. Repeating the exact same move list preserves prior accounted total
+    //    visits cleanly.
+    engine.StartSearch(GoParams{.nodes = 5});
+    engine.WaitSearch();
+    EXPECT_EQ(responder.thinking.back().nodes, after_transposition_nodes + 5);
+
+    // 5. Jumping to Path A (not extending last_search_) falls back cleanly to
+    //    the graph node's total visits (>= 120 + 10 + 5 = 135).
+    state.moves = {w_rook, b_out, w_king, b_back};
+    engine.SetPosition(state);
+    engine.StartSearch(GoParams{.nodes = 5});
+    engine.WaitSearch();
+    EXPECT_GE(responder.thinking.back().nodes, 140);
+
+    return after_transposition_nodes;
+  };
+
+  const uint64_t legacy_nodes = run_transposition(/*played_edge_reuse=*/false);
+  const uint64_t fixed_nodes = run_transposition(/*played_edge_reuse=*/true);
+  EXPECT_GE(legacy_nodes, 130);
+  EXPECT_LE(fixed_nodes, 30);
 }
 
 }  // namespace

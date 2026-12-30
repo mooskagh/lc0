@@ -892,13 +892,58 @@ TEST(Lc5TimeManagerTest, CrossMoveLogPaceAdaptsAndNonClockOrAbortNeverMutate) {
   EXPECT_EQ(probe_target_ms(underspend_mgr), after_underspend);
 }
 
-TEST(Lc5TimeManagerTest, Survives200MoveStcAndLtcGamesWithoutFlagging) {
+TEST(Lc5TimeManagerTest,
+     VltcReusedRootVisitsInflationShrinksTargetAndRemainingVisits) {
+  // Simulate a VLTC (200s+2s, ply 72, SP=1.33, ema_nps=90k) adaptive move
+  // comparing true played-edge reuse (458k) vs 4.9x inflated un-evicted graph
+  // reuse (2,224k).
+  const GoParams vltc{.wtime = 200'000, .winc = 2'000};
+  const std::array<TimeManager::RootEdgeSummary, 2> edges = {{
+      {.visits = 350'000, .wl = 0.12f, .d = 0.55f},
+      {.visits = 100'000, .wl = 0.08f, .d = 0.55f},
+  }};
+  const auto probe_at_210ms = [&](uint64_t reused_root_visits_count) {
+    TimeManager manager;
+    // Complete first move at ~90k NPS (900k visits in 10s).
+    CompleteFirstMove(manager, /*elapsed_ms=*/10'000,
+                      /*visits_completed_count=*/900'000);
+    auto budget =
+        manager.StartMove(kConfig, vltc, /*is_black_to_move=*/false, 72, kStart);
+    // Latch first_visit_time_ at +5ms.
+    budget.Update({.reused_root_visits_count = reused_root_visits_count,
+                   .visits_completed_count = 500,
+                   .batches_completed_count = 1,
+                   .root_edges_count = 20,
+                   .tried_edges = edges},
+                  kStart + milliseconds(5));
+    // Query just past the 200ms smart-pruning tolerance (+210ms).
+    return budget.Update({.reused_root_visits_count = reused_root_visits_count,
+                          .visits_completed_count = 18'900,
+                          .batches_completed_count = 20,
+                          .root_edges_count = 20,
+                          .tried_edges = edges},
+                         kStart + milliseconds(210));
+  };
+
+  const auto true_reuse = probe_at_210ms(/*reused_root_visits_count=*/458'000);
+  const auto inflated = probe_at_210ms(/*reused_root_visits_count=*/2'224'000);
+  ASSERT_FALSE(true_reuse.is_time_up);
+  ASSERT_FALSE(inflated.is_time_up);
+  ASSERT_TRUE(true_reuse.remaining_visits_estimate.has_value());
+  ASSERT_TRUE(inflated.remaining_visits_estimate.has_value());
+  EXPECT_GT(DeadlineMs(true_reuse.next_deadline),
+            DeadlineMs(inflated.next_deadline));
+  EXPECT_GT(*true_reuse.remaining_visits_estimate,
+            *inflated.remaining_visits_estimate);
+}
+
+TEST(Lc5TimeManagerTest, Survives200MoveStcLtcAndVltcGamesWithoutFlagging) {
   struct Scenario {
     int64_t initial_time_ms;
     int64_t increment_ms;
   };
   for (const auto& [initial_time_ms, increment_ms] :
-       {Scenario{8000, 80}, Scenario{40000, 400}}) {
+       {Scenario{8000, 80}, Scenario{40000, 400}, Scenario{200000, 2000}}) {
     SCOPED_TRACE(initial_time_ms);
     // 1. Worst-case full hard-cap spend on every move for 200 moves.
     {

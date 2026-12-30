@@ -27,7 +27,11 @@
 
 #include "search/lc5/engine.h"
 
+#include <absl/algorithm/container.h>
+
+#include <algorithm>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <utility>
 
@@ -44,14 +48,52 @@ namespace lczero::lc5 {
 Lc5Engine::~Lc5Engine() = default;
 
 void Lc5Engine::StopSessionAndEviction() {
-  session_.reset();
+  if (session_) {
+    session_->Abort();
+    session_->Wait();
+    if (last_search_) {
+      last_search_->total_root_visits_count = session_->total_visits_count();
+    }
+    session_.reset();
+  }
   eviction_worker_.Pause();
 }
 
 void Lc5Engine::ClearGraph() {
   session_.reset();
   eviction_worker_.Reset();
+  last_search_.reset();
   if (algorithm_) algorithm_->Clear();
+}
+
+std::optional<uint64_t> Lc5Engine::ComputeReusedRootVisitsCap(
+    int history_key_length) const {
+  if (!algorithm_ || !game_start_ || !last_search_) return std::nullopt;
+  if (last_search_->startpos != *game_start_ ||
+      last_search_->history_key_length != history_key_length) {
+    return std::nullopt;
+  }
+  const size_t prev_moves_count = last_search_->moves.size();
+  if (root_moves_.size() < prev_moves_count) return std::nullopt;
+  if (!absl::c_equal(last_search_->moves,
+                     std::span(root_moves_).first(prev_moves_count))) {
+    return std::nullopt;
+  }
+
+  uint64_t cap = last_search_->total_root_visits_count;
+  if (root_moves_.size() == prev_moves_count || cap == 0) return cap;
+
+  PositionHistory step_history;
+  step_history.Reset(*game_start_);
+  for (Move move : last_search_->moves) step_history.Append(move);
+  for (size_t i = prev_moves_count; i < root_moves_.size(); ++i) {
+    const NodeKey step_key = MakeNodeKey(step_history, history_key_length);
+    const Move move = root_moves_[i];
+    cap = std::min(cap, algorithm_->GetEdgeVisits(step_key, move));
+    if (cap == 0) break;
+    step_history.Append(move);
+  }
+  return cap;
 }
 
 void Lc5Engine::SetBackend(Backend* backend) {
@@ -65,6 +107,7 @@ void Lc5Engine::SetPosition(const GameState& state) {
   // game.
   if (game_start_ != state.startpos) NewGame();
   game_start_ = state.startpos;
+  root_moves_ = state.moves;
   root_history_.emplace();
   root_history_->Reset(state.startpos);
   for (Move move : state.moves) root_history_->Append(move);
@@ -74,6 +117,7 @@ void Lc5Engine::NewGame() {
   ClearGraph();
   game_start_.reset();
   root_history_.reset();
+  root_moves_.clear();
   time_manager_.Reset();
 }
 
@@ -94,6 +138,7 @@ void Lc5Engine::StartSearch(const GoParams& params) {
   const std::string policy = PolicyName(*options_);
   if (!algorithm_ || algorithm_policy_ != policy) {
     eviction_worker_.Reset();
+    last_search_.reset();
     algorithm_ = MakeSearchAlgorithm(policy);
     algorithm_policy_ = policy;
   }
@@ -101,6 +146,10 @@ void Lc5Engine::StartSearch(const GoParams& params) {
   const Settings settings(*options_);
   const Settings::Resolved resolved =
       settings.Resolve(backend_->GetAttributes());
+  const std::optional<uint64_t> reused_root_visits_cap =
+      settings.is_played_edge_reuse_enabled()
+          ? ComputeReusedRootVisitsCap(settings.history_key_length())
+          : std::nullopt;
   VisitOrigin root{
       .key = MakeNodeKey(*root_history_, settings.history_key_length()),
       .history = *root_history_};
@@ -115,7 +164,14 @@ void Lc5Engine::StartSearch(const GoParams& params) {
   const NodeKey root_key = root.key;
   session_ = std::make_unique<SearchSession>(
       algorithm_.get(), backend_, uci_responder_, resolved,
-      std::move(time_budget), std::move(root), params, start);
+      std::move(time_budget), std::move(root), params, start,
+      reused_root_visits_cap);
+  last_search_ = LastSearchState{
+      .startpos = *game_start_,
+      .moves = root_moves_,
+      .history_key_length = settings.history_key_length(),
+      .total_root_visits_count = session_->total_visits_count(),
+  };
   eviction_worker_.SetTarget(
       {.algorithm = algorithm_.get(), .keep = root_key, .root_fp = root_fp});
   session_->Start();

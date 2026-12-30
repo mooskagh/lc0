@@ -183,7 +183,8 @@ SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
                              Settings::Resolved settings,
                              TimeManager::MoveBudget time_budget,
                              VisitOrigin root, GoParams go_params,
-                             steady_clock::time_point start_time)
+                             steady_clock::time_point start_time,
+                             std::optional<uint64_t> reused_root_visits_cap)
     : algorithm_(algorithm),
       backend_(backend),
       responder_(responder),
@@ -199,7 +200,11 @@ SearchSession::SearchSession(SearchAlgorithm* algorithm, Backend* backend,
                      .completed_batches = completed_batches_}) {
   algorithm_->PrepareRoot(root_.key);
   const NodeSummary root_summary = algorithm_->GetNodeSummary(root_.key);
-  root_visits_at_start_ = root_summary.visits;
+  root_graph_visits_at_start_ = root_summary.visits;
+  root_visits_at_start_ =
+      reused_root_visits_cap
+          ? std::min(root_summary.visits, *reused_root_visits_cap)
+          : root_summary.visits;
   is_root_early_stop_at_start_ =
       may_stop_early_ && root_summary.materialized &&
       (root_summary.decided || root_summary.edges == 1);
@@ -241,7 +246,7 @@ void SearchSession::CapNodeLimit(uint64_t cap) {
 
 void SearchSession::Stop() {
   is_stop_requested_.store(true, std::memory_order_release);
-  if ((root_visits_at_start_ > 0 ||
+  if ((root_graph_visits_at_start_ > 0 ||
        metrics_.visits_completed_count.load() > 0) &&
       algorithm_->GetNodeSummary(root_.key).materialized) {
     RequestStop();
@@ -336,7 +341,7 @@ bool SearchSession::ShouldStop(
     const NodeSummary& root, uint64_t visits_completed_count,
     const TimeManager::BudgetUpdate& budget_update) const {
   if (!root.materialized) return false;
-  if (root_visits_at_start_ == 0 && visits_completed_count == 0) {
+  if (root_graph_visits_at_start_ == 0 && visits_completed_count == 0) {
     return false;
   }
   if (is_stop_requested_.load(std::memory_order_acquire) ||

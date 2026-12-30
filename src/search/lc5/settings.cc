@@ -68,6 +68,10 @@ const OptionId kSmartPruningFactor{
     "smart-pruning-factor", "SmartPruningFactor",
     "Stop early once the best root move cannot be overtaken by the remaining "
     "visits divided by this factor. 0 disables it."};
+const OptionId kPlayedEdgeReuse{
+    "played-edge-reuse", "PlayedEdgeReuse",
+    "Bound reused root visits by the played edge path from the previous search "
+    "instead of raw un-evicted graph node visits."};
 
 }  // namespace
 
@@ -102,6 +106,7 @@ void Settings::Populate(OptionsParser* options) {
   options->Add<FloatOption>(kMaxOutOfOrderEvalsFactor, 0.0f, 100.0f) = 2.4f;
   options->Add<IntOption>(kMoveOverhead, 0, 100000000) = 200;
   options->Add<FloatOption>(kSmartPruningFactor, 0.0f, 10.0f) = 1.33f;
+  options->Add<BoolOption>(kPlayedEdgeReuse) = true;
 }
 
 Settings::Settings(const OptionsDict& options)
@@ -119,7 +124,8 @@ Settings::Settings(const OptionsDict& options)
               options.Get<float>(kMaxOutOfOrderEvalsFactor)},
       history_key_length_(options.Get<int>(kHistoryKeyLength)),
       move_overhead_ms_(options.Get<int>(kMoveOverhead)),
-      smart_pruning_factor_(options.Get<float>(kSmartPruningFactor)) {}
+      smart_pruning_factor_(options.Get<float>(kSmartPruningFactor)),
+      is_played_edge_reuse_enabled_(options.Get<bool>(kPlayedEdgeReuse)) {}
 
 Settings::Resolved Settings::Resolve(const BackendAttributes& backend) const {
   Resolved resolved = configured_;

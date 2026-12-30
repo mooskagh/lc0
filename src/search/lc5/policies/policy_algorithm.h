@@ -162,6 +162,20 @@ class PolicyAlgorithm final : public SearchAlgorithm {
         .value_or(NodeSummary{});
   }
 
+  uint64_t GetEdgeVisits(NodeKey key, Move move) const override {
+    return graph_
+        .ReadNode(key,
+                  [&](const Node<P>& node) -> uint64_t {
+                    const auto edges = node.edges();
+                    const auto tried = node.tried();
+                    for (size_t i = 0; i < tried.size(); ++i) {
+                      if (edges[i].move == move) return tried[i].stats.visits;
+                    }
+                    return 0;
+                  })
+        .value_or(0);
+  }
+
   size_t GetGraphSize() const override { return graph_.Size(); }
 
   void PrepareRoot(NodeKey root) override { graph_.EraseDrawByRuleNode(root); }

@@ -28,9 +28,11 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "chess/gamestate.h"
 #include "search/lc5/eviction_worker.h"
@@ -57,9 +59,18 @@ class Lc5Engine final : public SearchBase {
   void NewGame() override;
 
  private:
+  struct LastSearchState {
+    Position startpos;
+    std::vector<Move> moves;
+    int history_key_length = 0;
+    uint64_t total_root_visits_count = 0;
+  };
+
   void StopSessionAndEviction();
   // Drops the graph.
   void ClearGraph();
+  std::optional<uint64_t> ComputeReusedRootVisitsCap(
+      int history_key_length) const;
 
   // The UCI options.
   const OptionsDict* options_;
@@ -77,6 +88,9 @@ class Lc5Engine final : public SearchBase {
   std::optional<Position> game_start_;
   // The history up to the root of the next search.
   std::optional<PositionHistory> root_history_;
+  std::vector<Move> root_moves_;
+  // Previous search's root and accounted visit total for played-edge reuse.
+  std::optional<LastSearchState> last_search_;
   // When the clock for the next search started, if StartClock was called.
   std::optional<std::chrono::steady_clock::time_point> clock_start_;
 };
