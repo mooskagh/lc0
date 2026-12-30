@@ -2327,50 +2327,53 @@ TEST(Lc5SearchTest, Lc5EngineAdaptiveTimeManagementMultiMoveAndSmartPruning) {
     };
   };
 
-  OptionsParser parser;
-  Settings::Populate(&parser);
-  PopulatePolicyOptions(&parser);
-  parser.SetUciOption("EvalThreads", "1");
-  parser.SetUciOption("MinibatchSize", "8");
-  parser.SetUciOption("MoveOverheadMs", "0");
-  parser.SetUciOption("SmartPruningFactor", "4.0");
+  for (const char* tm_mode : {"adaptive", "smooth"}) {
+    SCOPED_TRACE(tm_mode);
+    OptionsParser parser;
+    Settings::Populate(&parser);
+    PopulatePolicyOptions(&parser);
+    parser.SetUciOption("EvalThreads", "1");
+    parser.SetUciOption("MinibatchSize", "8");
+    parser.SetUciOption("MoveOverheadMs", "0");
+    parser.SetUciOption("SmartPruningFactor", "4.0");
+    parser.SetUciOption("Lc5TimeManager", tm_mode);
 
-  SkewedPriorBackend backend;
-  RecordingResponder responder;
-  Lc5Engine engine(&responder, &parser.GetOptionsDict());
-  engine.SetBackend(&backend);
+    SkewedPriorBackend backend;
+    RecordingResponder responder;
+    Lc5Engine engine(&responder, &parser.GetOptionsDict());
+    engine.SetBackend(&backend);
 
-  // Move 1: timed game first move capped by nodes so TimeManager::Finish()
-  // commits cross-move state (clearing the first-move flag).
-  GameState state{.startpos = Position::FromFen(ChessBoard::kStartposFen),
-                  .moves = {}};
-  engine.SetPosition(state);
-  engine.StartClock();
-  engine.StartSearch(GoParams{.wtime = 5'000, .btime = 5'000, .nodes = 300});
-  engine.WaitSearch();
-  ASSERT_EQ(responder.bestmoves.size(), 1u);
+    // Move 1: timed game first move capped by nodes so TimeManager::Finish()
+    // commits cross-move state (clearing the first-move flag).
+    GameState state{.startpos = Position::FromFen(ChessBoard::kStartposFen),
+                    .moves = {}};
+    engine.SetPosition(state);
+    engine.StartClock();
+    engine.StartSearch(GoParams{.wtime = 5'000, .btime = 5'000, .nodes = 300});
+    engine.WaitSearch();
+    ASSERT_EQ(responder.bestmoves.size(), 1u);
 
-  // Move 2: adaptive TimeManager mode with no node cap; verify the search
-  // stops well below the 1750 ms hard cap (via smart pruning / adaptive
-  // target).
-  const Move move1 = responder.bestmoves[0].bestmove;
-  Move reply = Move::White({kFileE, kRank7}, {kFileE, kRank5});
-  reply.Flip();
-  state.moves = {move1, reply};
-  engine.SetPosition(state);
-  const auto move2_start = std::chrono::steady_clock::now();
-  engine.StartClock();
-  engine.StartSearch(GoParams{.wtime = 5'000, .btime = 5'000, .movestogo = 10});
-  engine.WaitSearch();
-  const auto move2_elapsed = std::chrono::steady_clock::now() - move2_start;
+    // Move 2: timed mode with no node cap; verify the search stops well below
+    // the hard cap via smart pruning.
+    const Move move1 = responder.bestmoves[0].bestmove;
+    Move reply = Move::White({kFileE, kRank7}, {kFileE, kRank5});
+    reply.Flip();
+    state.moves = {move1, reply};
+    engine.SetPosition(state);
+    const auto move2_start = std::chrono::steady_clock::now();
+    engine.StartClock();
+    engine.StartSearch(GoParams{.wtime = 5'000, .btime = 5'000, .movestogo = 10});
+    engine.WaitSearch();
+    const auto move2_elapsed = std::chrono::steady_clock::now() - move2_start;
 
-  ASSERT_EQ(responder.bestmoves.size(), 2u);
-  EXPECT_LT(move2_elapsed, std::chrono::milliseconds(1500));
-  ASSERT_FALSE(responder.thinking.empty());
-  const auto& final = responder.thinking.back();
-  EXPECT_GT(final.nodes, 256);
-  EXPECT_GT(CommentMetric(final, "completed_batches"), 0u);
-  EXPECT_TRUE(final.comment.ends_with(" final"));
+    ASSERT_EQ(responder.bestmoves.size(), 2u);
+    EXPECT_LT(move2_elapsed, std::chrono::milliseconds(1500));
+    ASSERT_FALSE(responder.thinking.empty());
+    const auto& final = responder.thinking.back();
+    EXPECT_GT(final.nodes, 256);
+    EXPECT_GT(CommentMetric(final, "completed_batches"), 0u);
+    EXPECT_TRUE(final.comment.ends_with(" final"));
+  }
 }
 
 TEST(Lc5SearchTest, Lc5EngineSetBackendClearsGraphEvenForSamePointer) {

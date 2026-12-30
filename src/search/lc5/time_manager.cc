@@ -27,6 +27,8 @@
 
 #include "search/lc5/time_manager.h"
 
+#include <absl/algorithm/container.h>
+
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -116,13 +118,84 @@ constexpr float kQShiftScale = 0.055f;
 constexpr float kQShiftMin = -0.25f;
 constexpr float kQShiftMax = 0.80f;
 
-double ComputeEstimatedMovesToGo(int game_ply) {
+// Classic smooth time manager parameters (matching classic/stoppers/smooth.cc).
+constexpr float kSmoothInitialTreeReuse = 0.52f;
+constexpr float kSmoothMaxTreeReuse = 0.73f;
+constexpr float kSmoothTreeReuseHalfupdateMoves = 3.39f;
+constexpr float kSmoothNpsUpdateSeconds = 20.0f;
+constexpr float kSmoothInitialNps = 20000.0f;
+constexpr float kSmoothInitialSmartpruningTimeuse = 0.70f;
+constexpr float kSmoothMinSmartpruningTimeuse = 0.34f;
+constexpr float kSmoothSmartpruningTimeuseHalfupdateMoves = 5.51f;
+constexpr float kSmoothMaxSingleMoveTimeFraction = 0.42f;
+constexpr float kSmoothInitialPiggybankFraction = 0.09f;
+constexpr float kSmoothPerMovePiggybankFraction = 0.12f;
+constexpr float kSmoothMaxPiggybankUse = 0.94f;
+constexpr float kSmoothMaxPiggybankMoves = 36.5f;
+constexpr int64_t kSmoothTrendNpsUpdatePeriodMs = 3000;
+constexpr float kSmoothBestmoveOptimism = 0.2f;
+constexpr float kSmoothOvertakerOptimism = 4.0f;
+constexpr int64_t kSmoothForcePiggybankMs = 1000;
+constexpr double kSmoothTimeCurveMidpoint = 45.2;
+constexpr double kSmoothTimeCurveSteepness = 5.93;
+
+double ComputeEstimatedMovesToGo(int game_ply,
+                                 double midpoint = kTimeCurveMidpoint,
+                                 double steepness = kTimeCurveSteepness) {
   const double move = std::max(0, game_ply) / 2.0;
-  return kTimeCurveMidpoint *
-             std::pow(1.0 + 2.0 * std::pow(move / kTimeCurveMidpoint,
-                                           kTimeCurveSteepness),
-                      1.0 / kTimeCurveSteepness) -
+  return midpoint *
+             std::pow(1.0 + 2.0 * std::pow(move / midpoint, steepness),
+                      1.0 / steepness) -
          move;
+}
+
+float ExponentialDecay(float from, float to, float step, float value) {
+  return to - (to - from) * std::pow(0.5f, value / step);
+}
+
+float LinearInterpolate(float a, float b, float theta) {
+  if (theta <= 0.0f) return a;
+  if (theta >= 1.0f) return b;
+  return a + (b - a) * theta;
+}
+
+float LinearDecay(float cur_value, float target_value,
+                  float time_since_reliable_ms, float time_since_last_update_ms,
+                  float window_size_ms) {
+  if (cur_value <= target_value) return target_value;
+  if (time_since_last_update_ms <= 0.0f) return cur_value;
+  if (time_since_reliable_ms >= window_size_ms) return target_value;
+  if (time_since_last_update_ms > time_since_reliable_ms) {
+    time_since_last_update_ms = time_since_reliable_ms;
+  }
+  const float prev_time_since_reliable_ms =
+      time_since_reliable_ms - time_since_last_update_ms;
+  const float prev_reliable_frac = prev_time_since_reliable_ms / window_size_ms;
+  const float reliable_value =
+      (prev_reliable_frac * target_value - cur_value) /
+      (prev_reliable_frac - 1.0f);
+  return LinearInterpolate(reliable_value, target_value,
+                           time_since_reliable_ms / window_size_ms);
+}
+
+// Mirrors classic's TimeUsageHint::kNeedMoreTime: true when a tried edge with
+// fewer visits than the visit leader currently has a strictly higher WL.
+bool HasHigherWlRival(std::span<const TimeManager::RootEdgeSummary> tried_edges) {
+  uint32_t max_visits = 0;
+  float max_wl = -std::numeric_limits<float>::infinity();
+  bool is_max_visits_has_max_wl = true;
+  for (const TimeManager::RootEdgeSummary& edge : tried_edges) {
+    if (edge.visits == 0) continue;
+    if (max_visits < edge.visits) {
+      max_visits = edge.visits;
+      is_max_visits_has_max_wl = false;
+    }
+    if (max_wl <= edge.wl) {
+      is_max_visits_has_max_wl = (max_visits == edge.visits);
+      max_wl = edge.wl;
+    }
+  }
+  return max_visits > 0 && !is_max_visits_has_max_wl;
 }
 
 }  // namespace
@@ -133,13 +206,22 @@ void TimeManager::Reset() {
   is_first_move_of_game_ = true;
   log_pace_ = kInitLogPace;
   ema_nps_ = 0.0;
+  smooth_ = SmoothState{
+      .tree_reuse = kSmoothInitialTreeReuse,
+      .nps = kSmoothInitialNps,
+      .is_nps_reliable = false,
+      .timeuse = kSmoothInitialSmartpruningTimeuse,
+      .avg_ms_per_move = 0.0f,
+      .last_move_final_nodes_count = 0,
+      .last_move_eval_time_ms = 0,
+      .piggybank_time_ms = 0,
+      .is_first_move = true,
+  };
 }
 
-TimeManager::MoveBudget TimeManager::StartMove(Config config,
-                                               const GoParams& params,
-                                               bool is_black_to_move,
-                                               int game_ply,
-                                               Clock::time_point start_time) {
+TimeManager::MoveBudget TimeManager::StartMove(
+    Config config, const GoParams& params, bool is_black_to_move, int game_ply,
+    Clock::time_point start_time, uint64_t reused_root_visits_count) {
   if (params.ponder) return MoveBudget();
   if (params.movetime) {
     const int64_t budget_ms =
@@ -159,6 +241,11 @@ TimeManager::MoveBudget TimeManager::StartMove(Config config,
   const int64_t remaining_ms = *remaining_clock_ms;
   const int64_t increment_ms = std::max<int64_t>(
       0, (is_black_to_move ? params.binc : params.winc).value_or(0));
+
+  if (config.algorithm == Algorithm::kSmooth) {
+    return StartSmoothMove(config, params, remaining_ms, increment_ms, game_ply,
+                           start_time, reused_root_visits_count);
+  }
 
   double moves_to_go = ComputeEstimatedMovesToGo(game_ply);
   if (params.movestogo && *params.movestogo > 0 &&
@@ -212,6 +299,125 @@ TimeManager::MoveBudget TimeManager::StartMove(Config config,
                     start_time + std::chrono::milliseconds(hard_cap_ms),
                     hard_cap_ms, fair_move_ms, nom_target_base_ms,
                     sp_tolerance_ms, config.smart_pruning_factor);
+}
+
+TimeManager::MoveBudget TimeManager::StartSmoothMove(
+    Config config, const GoParams& params, int64_t remaining_ms,
+    int64_t increment_ms, int game_ply, Clock::time_point start_time,
+    uint64_t reused_root_visits_count) {
+  int64_t piggybank_time_ms = smooth_.piggybank_time_ms;
+  if (smooth_.is_first_move) {
+    piggybank_time_ms = static_cast<int64_t>(
+        static_cast<float>(std::max<int64_t>(0, remaining_ms)) *
+        kSmoothInitialPiggybankFraction);
+  }
+
+  float tree_reuse = smooth_.tree_reuse;
+  if (smooth_.last_move_final_nodes_count > 0 &&
+      smooth_.last_move_eval_time_ms > 0 && smooth_.avg_ms_per_move >= 0.0f) {
+    const float this_move_time_fraction =
+        smooth_.avg_ms_per_move <= 0.0f
+            ? 0.0f
+            : static_cast<float>(smooth_.last_move_eval_time_ms) /
+                  smooth_.avg_ms_per_move;
+    const float this_move_tree_reuse =
+        static_cast<float>(reused_root_visits_count) /
+        static_cast<float>(smooth_.last_move_final_nodes_count);
+    tree_reuse = ExponentialDecay(tree_reuse, this_move_tree_reuse,
+                                  kSmoothTreeReuseHalfupdateMoves,
+                                  this_move_time_fraction);
+    tree_reuse = std::min(tree_reuse, kSmoothMaxTreeReuse);
+  }
+
+  float remaining_moves = static_cast<float>(ComputeEstimatedMovesToGo(
+      game_ply, kSmoothTimeCurveMidpoint, kSmoothTimeCurveSteepness));
+  if (params.movestogo && *params.movestogo > 0 &&
+      static_cast<float>(*params.movestogo) < remaining_moves) {
+    remaining_moves = static_cast<float>(*params.movestogo);
+  }
+  remaining_moves = std::max(1.0f, remaining_moves);
+
+  const float usable_with_inc_ms = std::max(
+      0.0f, static_cast<float>(remaining_ms) +
+                static_cast<float>(increment_ms) * (remaining_moves - 1.0f) -
+                static_cast<float>(config.move_overhead_ms));
+  const float max_piggybank_time_ms =
+      kSmoothMaxPiggybankMoves * usable_with_inc_ms / remaining_moves;
+  if (static_cast<float>(piggybank_time_ms) > max_piggybank_time_ms) {
+    piggybank_time_ms = static_cast<int64_t>(max_piggybank_time_ms);
+  }
+
+  const float total_remaining_ms = std::max(
+      0.0f, static_cast<float>(remaining_ms - piggybank_time_ms) +
+                static_cast<float>(increment_ms) * (remaining_moves - 1.0f) -
+                static_cast<float>(config.move_overhead_ms));
+  const float safe_nps = std::max(1.0f, smooth_.nps);
+  const float remaining_game_nodes = total_remaining_ms * safe_nps / 1000.0f;
+  const float avg_nodes_per_move = remaining_game_nodes / remaining_moves;
+  const float avg_ms_per_move = total_remaining_ms / remaining_moves;
+  const float nodes_per_move_including_reuse =
+      avg_nodes_per_move / (1.0f - tree_reuse);
+  const float move_estimate_nodes = std::max(
+      0.0f, nodes_per_move_including_reuse -
+                static_cast<float>(reused_root_visits_count));
+  const float expected_movetime_ms_brutto =
+      move_estimate_nodes / safe_nps * 1000.0f;
+  const float time_to_piggybank_ms = std::min(
+      std::max(0.0f,
+               max_piggybank_time_ms - static_cast<float>(piggybank_time_ms)),
+      expected_movetime_ms_brutto * kSmoothPerMovePiggybankFraction);
+  const float expected_movetime_ms =
+      expected_movetime_ms_brutto - time_to_piggybank_ms;
+
+  const int64_t max_safe_budget_ms = remaining_ms - config.move_overhead_ms;
+  float move_allocated_time_ms = expected_movetime_ms / smooth_.timeuse;
+  int64_t allowed_piggybank_ms = static_cast<int64_t>(
+      static_cast<float>(piggybank_time_ms) * kSmoothMaxPiggybankUse);
+
+  int64_t deadline_ms = 0;
+  if (max_safe_budget_ms <= 0) {
+    deadline_ms = max_safe_budget_ms;
+    move_allocated_time_ms = 0.0f;
+    allowed_piggybank_ms = 0;
+  } else {
+    const float max_single_move_ms =
+        static_cast<float>(remaining_ms) * kSmoothMaxSingleMoveTimeFraction;
+    if (move_allocated_time_ms > max_single_move_ms) {
+      move_allocated_time_ms = max_single_move_ms;
+    }
+    if (move_allocated_time_ms > static_cast<float>(max_safe_budget_ms)) {
+      move_allocated_time_ms = static_cast<float>(max_safe_budget_ms);
+    }
+    deadline_ms = static_cast<int64_t>(std::max(0.0f, move_allocated_time_ms));
+    const int64_t max_allowed_piggybank_ms =
+        std::max<int64_t>(0, max_safe_budget_ms - deadline_ms);
+    allowed_piggybank_ms =
+        std::clamp<int64_t>(allowed_piggybank_ms, 0, max_allowed_piggybank_ms);
+  }
+
+  MoveBudget::SmoothBudgetState smooth_budget{
+      .deadline_ms = deadline_ms,
+      .allowed_piggybank_ms = allowed_piggybank_ms,
+      .allocated_time_ms = move_allocated_time_ms,
+      .avg_ms_per_move = avg_ms_per_move,
+      .next_tree_reuse = tree_reuse,
+      .piggybank_after_tax_ms =
+          piggybank_time_ms + static_cast<int64_t>(time_to_piggybank_ms),
+      .nps = safe_nps,
+      .is_nps_reliable = smooth_.is_nps_reliable,
+      .has_nps_sample = false,
+      .last_eval_time_ms = 0,
+      .reused_root_visits_count = reused_root_visits_count,
+      .is_used_piggybank = false,
+      .visits_trend_watcher = MoveBudget::VisitsTrendWatcher(
+          kSmoothTrendNpsUpdatePeriodMs, kSmoothBestmoveOptimism,
+          kSmoothOvertakerOptimism),
+  };
+
+  return MoveBudget(
+      this, start_time,
+      start_time + std::chrono::milliseconds(deadline_ms + allowed_piggybank_ms),
+      config.smart_pruning_factor, std::move(smooth_budget));
 }
 
 void TimeManager::UpdateEmaNps(uint64_t visits_completed_count,
@@ -278,8 +484,189 @@ TimeManager::BudgetUpdate TimeManager::MoveBudget::Update(
                   progress, now, target_deadline, elapsed_ms, is_q_overturn),
               .next_deadline = target_deadline};
     }
+    case Mode::kSmooth:
+      return UpdateSmoothBudget(progress, now);
   }
   return {};
+}
+
+void TimeManager::MoveBudget::VisitsTrendWatcher::Update(
+    uint64_t timestamp_ms, std::span<const RootEdgeSummary> tried_edges) {
+  if (tried_edges.empty()) return;
+  if (prev_visits_.empty()) {
+    prev_visits_.resize(tried_edges.size());
+    for (size_t i = 0; i < tried_edges.size(); ++i) {
+      prev_visits_[i] = tried_edges[i].visits;
+    }
+    cur_visits_ = prev_visits_;
+    last_visits_ = prev_visits_;
+    prev_timestamp_ms_ = timestamp_ms;
+    cur_timestamp_ms_ = timestamp_ms;
+    last_timestamp_ms_ = timestamp_ms;
+    return;
+  }
+  if (timestamp_ms <= last_timestamp_ms_) return;
+  last_timestamp_ms_ = timestamp_ms;
+  last_visits_.resize(tried_edges.size());
+  for (size_t i = 0; i < tried_edges.size(); ++i) {
+    last_visits_[i] = tried_edges[i].visits;
+  }
+  if (cur_timestamp_ms_ + static_cast<uint64_t>(update_period_ms_) <=
+      timestamp_ms) {
+    prev_timestamp_ms_ = cur_timestamp_ms_;
+    prev_visits_ = std::move(cur_visits_);
+    cur_visits_ = last_visits_;
+    cur_timestamp_ms_ = last_timestamp_ms_;
+  }
+}
+
+bool TimeManager::MoveBudget::VisitsTrendWatcher::IsBestmoveBeingOvertaken(
+    uint64_t by_which_time_ms) const {
+  if (last_visits_.size() < 2) return false;
+  if (prev_timestamp_ms_ >= last_timestamp_ms_) return false;
+  if (by_which_time_ms <= last_timestamp_ms_) return false;
+
+  const float inv_dt =
+      1.0f / static_cast<float>(last_timestamp_ms_ - prev_timestamp_ms_);
+  const float remaining_ms =
+      static_cast<float>(by_which_time_ms - last_timestamp_ms_);
+  const auto edge_npms = [&](size_t edge_index) {
+    const uint32_t prev =
+        edge_index < prev_visits_.size() ? prev_visits_[edge_index] : 0;
+    const uint32_t cur = last_visits_[edge_index];
+    return cur > prev ? static_cast<float>(cur - prev) * inv_dt : 0.0f;
+  };
+
+  const size_t best_index = static_cast<size_t>(
+      absl::c_max_element(last_visits_) - last_visits_.begin());
+  const float planned_best_visits =
+      static_cast<float>(last_visits_[best_index]) +
+      bestmove_optimism_ * edge_npms(best_index) * remaining_ms;
+  for (size_t i = 0; i < last_visits_.size(); ++i) {
+    if (i == best_index) continue;
+    const float planned_visits =
+        static_cast<float>(last_visits_[i]) +
+        overtaker_optimism_ * edge_npms(i) * remaining_ms;
+    if (planned_visits > planned_best_visits) return true;
+  }
+  return false;
+}
+
+float TimeManager::MoveBudget::UpdateSmoothNps(
+    int64_t time_since_first_batch_ms, uint64_t visits_completed_count) {
+  if (time_since_first_batch_ms <= 0 || visits_completed_count == 0) {
+    return smooth_.nps;
+  }
+  const float raw_nps = 1000.0f * static_cast<float>(visits_completed_count) /
+                        static_cast<float>(time_since_first_batch_ms);
+  if (smooth_.is_nps_reliable) {
+    if (time_since_first_batch_ms > smooth_.last_eval_time_ms) {
+      smooth_.nps = std::max(
+          1.0f, LinearDecay(smooth_.nps, raw_nps,
+                            static_cast<float>(time_since_first_batch_ms),
+                            static_cast<float>(time_since_first_batch_ms -
+                                               smooth_.last_eval_time_ms),
+                            kSmoothNpsUpdateSeconds * 1000.0f));
+      smooth_.last_eval_time_ms = time_since_first_batch_ms;
+      smooth_.has_nps_sample = true;
+    }
+  } else {
+    smooth_.nps = std::max(1.0f, raw_nps);
+    smooth_.last_eval_time_ms = time_since_first_batch_ms;
+    smooth_.has_nps_sample = true;
+  }
+  return smooth_.nps;
+}
+
+TimeManager::BudgetUpdate TimeManager::MoveBudget::UpdateSmoothBudget(
+    const SearchProgress& progress, Clock::time_point now) {
+  if (now >= *hard_deadline_) {
+    const int64_t elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - start_time_)
+            .count();
+    if (smooth_.allowed_piggybank_ms > 0 && elapsed_ms >= smooth_.deadline_ms) {
+      smooth_.is_used_piggybank = true;
+    }
+    return {.is_time_up = true,
+            .remaining_visits_estimate = uint64_t{0},
+            .next_deadline = hard_deadline_};
+  }
+
+  const int64_t elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(now - start_time_)
+          .count();
+  if (!first_visit_time_ && progress.visits_completed_count > 0) {
+    first_visit_time_ = now;
+  }
+  const int64_t time_since_first_batch_ms =
+      first_visit_time_
+          ? std::max<int64_t>(
+                0, std::chrono::duration_cast<std::chrono::milliseconds>(
+                       now - *first_visit_time_)
+                       .count())
+          : 0;
+
+  UpdateSmoothNps(time_since_first_batch_ms, progress.visits_completed_count);
+  if (elapsed_ms >= 0) {
+    smooth_.visits_trend_watcher.Update(static_cast<uint64_t>(elapsed_ms),
+                                        progress.tried_edges);
+  }
+
+  const int64_t deadline_with_piggybank_ms =
+      smooth_.deadline_ms + smooth_.allowed_piggybank_ms;
+  const bool is_force_use_piggybank =
+      time_since_first_batch_ms <= kSmoothForcePiggybankMs;
+  const bool is_need_more_time = HasHigherWlRival(progress.tried_edges);
+  const bool is_bestmove_being_overtaken =
+      deadline_with_piggybank_ms > 0 &&
+      smooth_.visits_trend_watcher.IsBestmoveBeingOvertaken(
+          static_cast<uint64_t>(deadline_with_piggybank_ms));
+  const bool is_use_piggybank = is_need_more_time || is_force_use_piggybank ||
+                                is_bestmove_being_overtaken;
+  const int64_t time_limit_ms =
+      is_use_piggybank ? deadline_with_piggybank_ms : smooth_.deadline_ms;
+  const Clock::time_point target_deadline =
+      start_time_ + std::chrono::milliseconds(time_limit_ms);
+
+  if (is_use_piggybank && elapsed_ms >= smooth_.deadline_ms) {
+    smooth_.is_used_piggybank = true;
+  }
+  if (now >= target_deadline) {
+    return {.is_time_up = true,
+            .remaining_visits_estimate = uint64_t{0},
+            .next_deadline = target_deadline};
+  }
+  return {.is_time_up = false,
+          .remaining_visits_estimate = ComputeSmoothRemainingVisitsEstimate(
+              progress, now, target_deadline),
+          .next_deadline = target_deadline};
+}
+
+std::optional<uint64_t>
+TimeManager::MoveBudget::ComputeSmoothRemainingVisitsEstimate(
+    const SearchProgress& progress, Clock::time_point now,
+    Clock::time_point target_deadline) const {
+  if (smart_pruning_factor_ <= 0.0f || progress.root_edges_count == 0 ||
+      !first_visit_time_) {
+    return std::nullopt;
+  }
+  if (now - *first_visit_time_ <
+      std::chrono::milliseconds(kDefaultSmartPruningToleranceMs)) {
+    return std::nullopt;
+  }
+  assert(now < target_deadline);
+
+  const double remaining_time_s =
+      std::max(0.0, std::chrono::duration<double>(target_deadline - now).count());
+  const double nps = std::max(1.0, static_cast<double>(smooth_.nps));
+  const double remaining_visits =
+      remaining_time_s * nps / static_cast<double>(smart_pruning_factor_);
+  constexpr double kMaxEstimate =
+      static_cast<double>(std::numeric_limits<uint64_t>::max() / 2);
+  if (remaining_visits >= kMaxEstimate) {
+    return std::numeric_limits<uint64_t>::max() / 2;
+  }
+  return static_cast<uint64_t>(remaining_visits);
 }
 
 void TimeManager::MoveBudget::UpdateBatchEma(
@@ -504,6 +891,55 @@ void TimeManager::MoveBudget::Finish(Clock::time_point stop_time,
       0, std::chrono::duration_cast<std::chrono::milliseconds>(stop_time -
                                                                start_time_)
              .count());
+  if (mode_ == Mode::kSmooth) {
+    auto& state = manager->smooth_;
+    const bool is_instant_move =
+        elapsed_ms <= 0 || visits_completed_count == 0;
+    state.is_first_move = false;
+    state.tree_reuse = smooth_.next_tree_reuse;
+    state.avg_ms_per_move = smooth_.avg_ms_per_move;
+
+    int64_t piggybank_time_used_ms = 0;
+    if (smooth_.is_used_piggybank) {
+      piggybank_time_used_ms =
+          std::max<int64_t>(0, elapsed_ms - smooth_.deadline_ms);
+    }
+    state.piggybank_time_ms = std::max<int64_t>(
+        0, smooth_.piggybank_after_tax_ms - piggybank_time_used_ms);
+
+    if (!is_instant_move) {
+      if (!smooth_.has_nps_sample) {
+        UpdateSmoothNps(elapsed_ms, visits_completed_count);
+      }
+      if (smooth_.has_nps_sample) {
+        state.nps = std::max(1.0f, smooth_.nps);
+        state.is_nps_reliable = true;
+      }
+
+      const float this_move_time_fraction =
+          smooth_.avg_ms_per_move <= 0.0f
+              ? 0.0f
+              : static_cast<float>(elapsed_ms) / smooth_.avg_ms_per_move;
+      const float this_move_time_use =
+          smooth_.allocated_time_ms <= 0.0f
+              ? 1.0f
+              : static_cast<float>(elapsed_ms) / smooth_.allocated_time_ms;
+      state.timeuse = ExponentialDecay(
+          state.timeuse,
+          smooth_.is_used_piggybank ? 1.0f : this_move_time_use,
+          kSmoothSmartpruningTimeuseHalfupdateMoves, this_move_time_fraction);
+      state.timeuse = std::max(state.timeuse, kSmoothMinSmartpruningTimeuse);
+
+      state.last_move_final_nodes_count =
+          smooth_.reused_root_visits_count + visits_completed_count;
+      state.last_move_eval_time_ms =
+          smooth_.last_eval_time_ms > 0 ? smooth_.last_eval_time_ms : elapsed_ms;
+    } else {
+      state.last_move_eval_time_ms = 0;
+    }
+    return;
+  }
+
   if (mode_ == Mode::kFirstMove) {
     manager->is_first_move_of_game_ = false;
   } else if (mode_ == Mode::kAdaptive) {

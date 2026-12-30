@@ -47,6 +47,10 @@ using std::chrono::nanoseconds;
 
 constexpr TimeManager::Config kConfig{.move_overhead_ms = 200,
                                       .smart_pruning_factor = 1.33f};
+constexpr TimeManager::Config kSmoothConfig{
+    .move_overhead_ms = 200,
+    .smart_pruning_factor = 1.33f,
+    .algorithm = TimeManager::Algorithm::kSmooth};
 const Clock::time_point kStart{std::chrono::seconds(10)};
 
 int64_t DeadlineMs(const std::optional<Clock::time_point>& deadline,
@@ -938,6 +942,559 @@ TEST(Lc5TimeManagerTest, Survives200MoveStcAndLtcGamesWithoutFlagging) {
         *params.wtime += *params.winc - spent_ms;
         EXPECT_GT(*params.wtime, kConfig.move_overhead_ms);
       }
+    }
+  }
+}
+
+TEST(Lc5TimeManagerTest, SmoothGoParamsPrecedenceOverheadAndExtremeTimeTrouble) {
+  // Missing active clock, ponder, and infinite -> unbounded.
+  for (const GoParams& params : {GoParams{},
+                                 GoParams{.btime = 1000, .winc = 100},
+                                 GoParams{.wtime = 0,
+                                          .btime = 0,
+                                          .movetime = 500,
+                                          .infinite = true,
+                                          .ponder = true},
+                                 GoParams{.wtime = 10000, .infinite = true},
+                                 GoParams{.nodes = 100}}) {
+    TimeManager manager;
+    auto budget = manager.StartMove(kSmoothConfig, params,
+                                    /*is_black_to_move=*/false, 0, kStart);
+    EXPECT_FALSE(budget.ShouldStop(kStart + std::chrono::hours(1)));
+    const auto update = budget.Update({}, kStart + std::chrono::hours(1));
+    EXPECT_FALSE(update.is_time_up);
+    EXPECT_EQ(update.next_deadline, std::nullopt);
+    EXPECT_EQ(update.remaining_visits_estimate, std::nullopt);
+  }
+
+  // Explicit movetime wins over infinite and disables smart pruning.
+  {
+    TimeManager manager;
+    auto budget = manager.StartMove(
+        kSmoothConfig,
+        GoParams{.wtime = 0, .movetime = 700, .infinite = true}, false, 0,
+        kStart);
+    EXPECT_EQ(HardDeadlineMs(budget), 500);
+    const std::array<TimeManager::RootEdgeSummary, 2> edges = {{
+        {.visits = 500, .wl = 0.2f, .d = 0.4f},
+        {.visits = 10, .wl = 0.0f, .d = 0.4f},
+    }};
+    const TimeManager::SearchProgress progress{.visits_completed_count = 510,
+                                               .batches_completed_count = 5,
+                                               .root_edges_count = 20,
+                                               .tried_edges = edges};
+    budget.Update(progress, kStart + milliseconds(10));
+    EXPECT_EQ(budget.Update(progress, kStart + milliseconds(250))
+                  .remaining_visits_estimate,
+              std::nullopt);
+  }
+
+  // Extreme time trouble: remaining <= overhead stops immediately on move 1 and
+  // move 2+ (zero flagging).
+  constexpr TimeManager::Config config{
+      .move_overhead_ms = 100,
+      .smart_pruning_factor = 1.33f,
+      .algorithm = TimeManager::Algorithm::kSmooth};
+  for (int64_t remaining : {100, 50, 0, -100}) {
+    SCOPED_TRACE(remaining);
+    TimeManager manager1;
+    auto move1 = manager1.StartMove(config, GoParams{.wtime = remaining}, false,
+                                    0, kStart);
+    EXPECT_TRUE(move1.ShouldStop(kStart));
+    EXPECT_TRUE(move1.Update({}, kStart).is_time_up);
+
+    TimeManager manager2;
+    auto setup = manager2.StartMove(config, GoParams{.wtime = 40'000}, false, 0,
+                                    kStart);
+    setup.Finish(kStart + milliseconds(500), 10'000);
+    auto move2 = manager2.StartMove(
+        config, GoParams{.wtime = remaining, .winc = 500}, false, 20, kStart);
+    EXPECT_TRUE(move2.ShouldStop(kStart));
+    EXPECT_TRUE(move2.Update({}, kStart).is_time_up);
+  }
+
+  // Tiny positive usable time never exceeds remaining - overhead (including
+  // piggybank).
+  {
+    TimeManager manager;
+    auto setup = manager.StartMove(config, GoParams{.wtime = 40'000}, false, 0,
+                                   kStart);
+    setup.Finish(kStart + milliseconds(500), 10'000);
+    const auto tight = manager.StartMove(
+        config, GoParams{.wtime = 105, .winc = 1000, .movestogo = 1}, false, 20,
+        kStart);
+    EXPECT_EQ(HardDeadlineMs(tight), 5);
+  }
+
+  // Only active side's clock and increment affect allocation; movestogo caps
+  // remaining moves.
+  {
+    TimeManager w_inc_mgr;
+    TimeManager w_noinc_mgr;
+    TimeManager w_neginc_mgr;
+    const int64_t with_inc = HardDeadlineMs(w_inc_mgr.StartMove(
+        kSmoothConfig,
+        GoParams{.wtime = 40'200, .btime = 5'200, .winc = 400, .binc = 1000},
+        false, 0, kStart));
+    const int64_t no_inc = HardDeadlineMs(w_noinc_mgr.StartMove(
+        kSmoothConfig,
+        GoParams{.wtime = 40'200, .btime = 5'200, .binc = 1000}, false, 0,
+        kStart));
+    const int64_t neg_inc = HardDeadlineMs(w_neginc_mgr.StartMove(
+        kSmoothConfig,
+        GoParams{.wtime = 40'200, .btime = 5'200, .winc = -200}, false, 0,
+        kStart));
+    EXPECT_GT(with_inc, no_inc);
+    EXPECT_EQ(neg_inc, no_inc);
+
+    TimeManager mtg_small_mgr;
+    TimeManager mtg_large_mgr;
+    const int64_t small_mtg = HardDeadlineMs(mtg_small_mgr.StartMove(
+        kSmoothConfig, GoParams{.wtime = 40'200, .movestogo = 4}, false, 0,
+        kStart));
+    const int64_t large_mtg = HardDeadlineMs(mtg_large_mgr.StartMove(
+        kSmoothConfig, GoParams{.wtime = 40'200, .movestogo = 40}, false, 0,
+        kStart));
+    EXPECT_GT(small_mtg, large_mtg);
+  }
+}
+
+TEST(Lc5TimeManagerTest, SmoothPiggybankForceWindowConsumptionAndReset) {
+  const GoParams params{.wtime = 100'200, .winc = 1000};
+  const std::array<TimeManager::RootEdgeSummary, 2> calm_edges = {{
+      {.visits = 5000, .wl = 0.20f, .d = 0.45f},
+      {.visits = 100, .wl = 0.05f, .d = 0.45f},
+  }};
+  const TimeManager::SearchProgress calm_progress{
+      .visits_completed_count = 5100,
+      .batches_completed_count = 50,
+      .root_edges_count = 20,
+      .tried_edges = calm_edges,
+  };
+
+  TimeManager spent_piggy_mgr;
+  TimeManager saved_piggy_mgr;
+
+  auto b_spent =
+      spent_piggy_mgr.StartMove(kSmoothConfig, params, false, 0, kStart);
+  auto b_saved =
+      saved_piggy_mgr.StartMove(kSmoothConfig, params, false, 0, kStart);
+
+  // Inside force_piggybank_ms (<= 1000ms after first visit), target includes
+  // allowed piggybank time.
+  const auto early_update = b_spent.Update(calm_progress, kStart + milliseconds(10));
+  ASSERT_FALSE(early_update.is_time_up);
+  const int64_t with_piggy_ms = DeadlineMs(early_update.next_deadline);
+  EXPECT_EQ(with_piggy_ms, HardDeadlineMs(b_spent));
+
+  // Past force_piggybank_ms (> 1000ms after first visit) with calm root:
+  // target drops to base deadline without piggybank.
+  const auto calm_update =
+      b_spent.Update(calm_progress, kStart + milliseconds(1100));
+  ASSERT_FALSE(calm_update.is_time_up);
+  const int64_t base_deadline_ms = DeadlineMs(calm_update.next_deadline);
+  EXPECT_LT(base_deadline_ms, with_piggy_ms);
+
+  // Trigger piggybank entry past base_deadline_ms via a higher-WL rival, then
+  // finish 3000ms past base_deadline_ms.
+  const std::array<TimeManager::RootEdgeSummary, 2> rival_edges = {{
+      {.visits = 5000, .wl = 0.10f, .d = 0.45f},
+      {.visits = 1000, .wl = 0.25f, .d = 0.45f},
+  }};
+  const TimeManager::SearchProgress rival_progress{
+      .visits_completed_count = 6000,
+      .batches_completed_count = 60,
+      .root_edges_count = 20,
+      .tried_edges = rival_edges,
+  };
+  const int64_t piggy_finish_ms = base_deadline_ms + 3000;
+  ASSERT_LT(piggy_finish_ms, with_piggy_ms);
+  const auto in_piggy =
+      b_spent.Update(rival_progress, kStart + milliseconds(base_deadline_ms + 100));
+  EXPECT_FALSE(in_piggy.is_time_up);
+  EXPECT_EQ(DeadlineMs(in_piggy.next_deadline), with_piggy_ms);
+  b_spent.Finish(kStart + milliseconds(piggy_finish_ms), 60'000);
+
+  // Control manager finishes before base_deadline_ms (no piggybank consumed).
+  b_saved.Update(calm_progress, kStart + milliseconds(10));
+  b_saved.Finish(kStart + milliseconds(base_deadline_ms - 500), 60'000);
+
+  // Next move: the manager that spent piggybank has less total budget
+  // (base + piggybank) than the one that saved it.
+  const auto next_spent =
+      spent_piggy_mgr.StartMove(kSmoothConfig, params, false, 2, kStart);
+  const auto next_saved =
+      saved_piggy_mgr.StartMove(kSmoothConfig, params, false, 2, kStart);
+  EXPECT_LT(HardDeadlineMs(next_spent), HardDeadlineMs(next_saved));
+
+  // Non-clock searches and dropped/aborted budgets must not mutate state.
+  for (const GoParams& non_clock : {GoParams{.wtime = 100'200, .ponder = true},
+                                    GoParams{.wtime = 100'200, .infinite = true},
+                                    GoParams{.wtime = 100'200, .movetime = 500},
+                                    GoParams{.nodes = 100}, GoParams{}}) {
+    auto b = saved_piggy_mgr.StartMove(kSmoothConfig, non_clock, false, 2, kStart);
+    b.Finish(kStart + std::chrono::hours(1), 1'000'000);
+  }
+  {
+    auto aborted =
+        saved_piggy_mgr.StartMove(kSmoothConfig, params, false, 2, kStart);
+    aborted.Update(rival_progress, kStart + milliseconds(base_deadline_ms + 100));
+  }
+  EXPECT_EQ(HardDeadlineMs(saved_piggy_mgr.StartMove(kSmoothConfig, params,
+                                                     false, 2, kStart)),
+            HardDeadlineMs(next_saved));
+
+  // Reset restores move-1 behavior.
+  spent_piggy_mgr.Reset();
+  EXPECT_EQ(HardDeadlineMs(spent_piggy_mgr.StartMove(kSmoothConfig, params,
+                                                     false, 0, kStart)),
+            with_piggy_ms);
+}
+
+TEST(Lc5TimeManagerTest, SmoothTreeReuseTimeuseAndInstantMoveSafety) {
+  const GoParams params{.wtime = 100'200, .winc = 1000};
+
+  // 1. Reused root visits reduce the current move's base deadline.
+  {
+    TimeManager mgr_fresh;
+    TimeManager mgr_reused;
+    const auto base_deadline = [&](TimeManager& mgr, uint64_t reused) {
+      auto b = mgr.StartMove(kSmoothConfig, params, false, 10, kStart, reused);
+      const std::array<TimeManager::RootEdgeSummary, 2> calm = {{
+          {.visits = 1000, .wl = 0.2f, .d = 0.5f},
+          {.visits = 50, .wl = 0.0f, .d = 0.5f},
+      }};
+      const TimeManager::SearchProgress progress{
+          .reused_root_visits_count = reused,
+          .visits_completed_count = 1050,
+          .batches_completed_count = 10,
+          .root_edges_count = 20,
+          .tried_edges = calm,
+      };
+      b.Update(progress, kStart + milliseconds(10));
+      return DeadlineMs(b.Update(progress, kStart + milliseconds(1200)).next_deadline);
+    };
+    EXPECT_LT(base_deadline(mgr_reused, /*reused=*/40'000),
+              base_deadline(mgr_fresh, /*reused=*/0));
+  }
+
+  // 2. Repeated high tree reuse raises tree_reuse estimate (towards max 0.73),
+  //    giving a larger target on a subsequent fresh (0-reuse) move than a
+  //    manager that observed 0% reuse.
+  {
+    TimeManager high_reuse_mgr;
+    TimeManager zero_reuse_mgr;
+    for (int i = 0; i < 6; ++i) {
+      const uint64_t reused_high = (i == 0) ? 0 : 14'000;
+      auto bh = high_reuse_mgr.StartMove(kSmoothConfig, params, false, 2 * i,
+                                         kStart, reused_high);
+      bh.Finish(kStart + milliseconds(1000), 20'000 - reused_high);
+
+      auto bz = zero_reuse_mgr.StartMove(kSmoothConfig, params, false, 2 * i,
+                                         kStart, /*reused_root_visits_count=*/0);
+      bz.Finish(kStart + milliseconds(1000), 20'000);
+    }
+    const auto probe_base = [&](TimeManager& mgr) {
+      auto b = mgr.StartMove(kSmoothConfig, params, false, 12, kStart, 0);
+      const std::array<TimeManager::RootEdgeSummary, 2> calm = {{
+          {.visits = 1000, .wl = 0.2f, .d = 0.5f},
+          {.visits = 50, .wl = 0.0f, .d = 0.5f},
+      }};
+      const TimeManager::SearchProgress progress{
+          .visits_completed_count = 1050,
+          .batches_completed_count = 10,
+          .root_edges_count = 20,
+          .tried_edges = calm,
+      };
+      b.Update(progress, kStart + milliseconds(10));
+      return DeadlineMs(b.Update(progress, kStart + milliseconds(1200)).next_deadline);
+    };
+    EXPECT_GT(probe_base(high_reuse_mgr), probe_base(zero_reuse_mgr));
+  }
+
+  // 3. Repeated early smart-pruned stops lower timeuse, increasing allocated
+  //    base deadline on subsequent moves compared to full-deadline spends.
+  {
+    TimeManager early_stop_mgr;
+    TimeManager full_spend_mgr;
+    for (int i = 0; i < 6; ++i) {
+      auto be = early_stop_mgr.StartMove(kSmoothConfig, params, false, 2 * i,
+                                         kStart, 0);
+      be.Finish(kStart + milliseconds(600), 12'000);
+
+      auto bf = full_spend_mgr.StartMove(kSmoothConfig, params, false, 2 * i,
+                                         kStart, 0);
+      bf.Finish(kStart + milliseconds(5000), 100'000);
+    }
+    const auto probe_base = [&](TimeManager& mgr) {
+      auto b = mgr.StartMove(kSmoothConfig, params, false, 12, kStart, 0);
+      const std::array<TimeManager::RootEdgeSummary, 2> calm = {{
+          {.visits = 1000, .wl = 0.2f, .d = 0.5f},
+          {.visits = 50, .wl = 0.0f, .d = 0.5f},
+      }};
+      const TimeManager::SearchProgress progress{
+          .visits_completed_count = 1050,
+          .batches_completed_count = 10,
+          .root_edges_count = 20,
+          .tried_edges = calm,
+      };
+      b.Update(progress, kStart + milliseconds(10));
+      return DeadlineMs(b.Update(progress, kStart + milliseconds(1200)).next_deadline);
+    };
+    EXPECT_GT(probe_base(early_stop_mgr), probe_base(full_spend_mgr));
+  }
+
+  // 4. Instant move (0 visits) does not corrupt NPS or timeuse.
+  {
+    TimeManager mgr;
+    auto m1 = mgr.StartMove(kSmoothConfig, params, false, 0, kStart, 0);
+    m1.Finish(kStart + milliseconds(1000), 10'000);  // Establishes 10k NPS.
+
+    auto instant = mgr.StartMove(kSmoothConfig, params, false, 2, kStart, 5000);
+    instant.Finish(kStart + milliseconds(2), /*visits_completed_count=*/0);
+
+    // Next move should still have a finite, healthy NPS estimate (~10k) and
+    // positive deadline.
+    auto m3 = mgr.StartMove(kSmoothConfig, params, false, 4, kStart, 0);
+    const std::array<TimeManager::RootEdgeSummary, 2> calm = {{
+        {.visits = 1000, .wl = 0.2f, .d = 0.5f},
+        {.visits = 50, .wl = 0.0f, .d = 0.5f},
+    }};
+    const TimeManager::SearchProgress progress{
+        .visits_completed_count = 1050,
+        .batches_completed_count = 10,
+        .root_edges_count = 20,
+        .tried_edges = calm,
+    };
+    EXPECT_EQ(m3.Update(progress, kStart + milliseconds(10))
+                  .remaining_visits_estimate,
+              std::nullopt);
+    const auto after_tol = m3.Update(progress, kStart + milliseconds(210));
+    ASSERT_TRUE(after_tol.remaining_visits_estimate.has_value());
+    EXPECT_GT(*after_tol.remaining_visits_estimate, 1000u);
+  }
+}
+
+TEST(Lc5TimeManagerTest, SmoothVisitsTrendWatcherAndSmartPruningTolerance) {
+  const GoParams params{.wtime = 200'200, .winc = 2000};
+  TimeManager manager;
+  auto budget = manager.StartMove(kSmoothConfig, params, false, 0, kStart, 0);
+  const int64_t piggy_deadline_ms = HardDeadlineMs(budget);
+
+  // Start with a single tried edge at t=10ms, then grow tried_edges at t=1200ms
+  // (past force_piggybank_ms=1000ms) with a quiet rival.
+  const std::array<TimeManager::RootEdgeSummary, 1> single_edge = {
+      {{.visits = 1000, .wl = 0.20f, .d = 0.45f}}};
+  const auto u0 = budget.Update({.visits_completed_count = 1000,
+                                 .batches_completed_count = 10,
+                                 .root_edges_count = 20,
+                                 .tried_edges = single_edge},
+                                kStart + milliseconds(10));
+  EXPECT_EQ(u0.remaining_visits_estimate, std::nullopt);  // Tolerance gate.
+  EXPECT_EQ(DeadlineMs(u0.next_deadline), piggy_deadline_ms);
+
+  // At t=209ms (199ms after first visit): still gated by 200ms tolerance.
+  EXPECT_EQ(budget
+                .Update({.visits_completed_count = 2000,
+                         .batches_completed_count = 20,
+                         .root_edges_count = 20,
+                         .tried_edges = single_edge},
+                        kStart + milliseconds(209))
+                .remaining_visits_estimate,
+            std::nullopt);
+  // At t=210ms (200ms after first visit): smart pruning estimate is active.
+  EXPECT_NE(budget
+                .Update({.visits_completed_count = 2000,
+                         .batches_completed_count = 20,
+                         .root_edges_count = 20,
+                         .tried_edges = single_edge},
+                        kStart + milliseconds(210))
+                .remaining_visits_estimate,
+            std::nullopt);
+
+  // At t=1200ms (past force_piggybank_ms): dominant leader with no rival trend
+  // drops deadline back to base_deadline_ms.
+  const std::array<TimeManager::RootEdgeSummary, 2> quiet_rival = {{
+      {.visits = 20'000, .wl = 0.20f, .d = 0.45f},
+      {.visits = 10, .wl = 0.05f, .d = 0.45f},
+  }};
+  const auto u_quiet = budget.Update({.visits_completed_count = 20'010,
+                                      .batches_completed_count = 100,
+                                      .root_edges_count = 20,
+                                      .tried_edges = quiet_rival},
+                                     kStart + milliseconds(1200));
+  ASSERT_FALSE(u_quiet.is_time_up);
+  const int64_t base_deadline_ms = DeadlineMs(u_quiet.next_deadline);
+  EXPECT_LT(base_deadline_ms, piggy_deadline_ms);
+
+  // Advance past trend_nps_update_period_ms (3000ms) so the watcher rotates its
+  // window, then give rival edge 1 a strong visit surge (while keeping its WL
+  // below edge 0 so kNeedMoreTime is false — isolating VisitsTrendWatcher!).
+  const std::array<TimeManager::RootEdgeSummary, 2> surging_rival = {{
+      {.visits = 21'000, .wl = 0.20f, .d = 0.45f},
+      {.visits = 8'000, .wl = 0.15f, .d = 0.45f},
+  }};
+  const auto u_surge = budget.Update({.visits_completed_count = 29'000,
+                                      .batches_completed_count = 200,
+                                      .root_edges_count = 20,
+                                      .tried_edges = surging_rival},
+                                     kStart + milliseconds(3500));
+  ASSERT_FALSE(u_surge.is_time_up);
+  EXPECT_EQ(DeadlineMs(u_surge.next_deadline), piggy_deadline_ms);
+
+  // Verify smart_pruning_factor == 0 disables remaining_visits_estimate.
+  TimeManager::Config no_sp = kSmoothConfig;
+  no_sp.smart_pruning_factor = 0.0f;
+  TimeManager no_sp_mgr;
+  auto no_sp_budget = no_sp_mgr.StartMove(no_sp, params, false, 0, kStart, 0);
+  no_sp_budget.Update({.visits_completed_count = 1000,
+                       .batches_completed_count = 10,
+                       .root_edges_count = 20,
+                       .tried_edges = quiet_rival},
+                      kStart + milliseconds(10));
+  EXPECT_EQ(no_sp_budget
+                .Update({.visits_completed_count = 5000,
+                         .batches_completed_count = 50,
+                         .root_edges_count = 20,
+                         .tried_edges = quiet_rival},
+                        kStart + milliseconds(300))
+                .remaining_visits_estimate,
+            std::nullopt);
+}
+
+TEST(Lc5TimeManagerTest, SmoothFullGameSimulationsStcLtcAndVltcWithoutFlagging) {
+  struct Scenario {
+    const char* name;
+    int64_t initial_time_ms;
+    int64_t increment_ms;
+    int64_t nps;
+  };
+  const std::array<Scenario, 3> scenarios = {{
+      {.name = "STC_8000+80",
+       .initial_time_ms = 8'000,
+       .increment_ms = 80,
+       .nps = 10'000},
+      {.name = "LTC_40000+400",
+       .initial_time_ms = 40'000,
+       .increment_ms = 400,
+       .nps = 15'000},
+      {.name = "VLTC_200000+2000",
+       .initial_time_ms = 200'000,
+       .increment_ms = 2'000,
+       .nps = 25'000},
+  }};
+
+  for (const Scenario& tc : scenarios) {
+    SCOPED_TRACE(tc.name);
+
+    // 1. Worst-case full hard-cap (deadline + piggybank) spend every move for
+    //    200 moves: must never flag.
+    {
+      TimeManager manager;
+      GoParams params{.wtime = tc.initial_time_ms, .winc = tc.increment_ms};
+      uint64_t prev_total_nodes = 0;
+      for (int move = 0; move < 200; ++move) {
+        SCOPED_TRACE(move);
+        const uint64_t reused = prev_total_nodes / 3;
+        auto budget = manager.StartMove(kSmoothConfig, params, false,
+                                        /*game_ply=*/2 * move, kStart, reused);
+        ASSERT_FALSE(budget.ShouldStop(kStart));
+        const int64_t hard_cap_ms = HardDeadlineMs(budget);
+        EXPECT_GT(hard_cap_ms, 0);
+        EXPECT_LE(hard_cap_ms, *params.wtime - kSmoothConfig.move_overhead_ms);
+        const uint64_t new_visits =
+            static_cast<uint64_t>(std::max<int64_t>(1, hard_cap_ms * tc.nps / 1000));
+        budget.Update({.reused_root_visits_count = reused,
+                       .visits_completed_count = new_visits,
+                       .batches_completed_count = 10,
+                       .root_edges_count = 20},
+                      kStart + milliseconds(hard_cap_ms));
+        budget.Finish(kStart + milliseconds(hard_cap_ms), new_visits);
+        prev_total_nodes = reused + new_visits;
+        *params.wtime += *params.winc - hard_cap_ms;
+        EXPECT_GT(*params.wtime, kSmoothConfig.move_overhead_ms);
+      }
+    }
+
+    // 2. Realistic play from UHO book exit (ply 16): ~45% tree reuse, early
+    //    smart-pruned stops, periodic piggybank long thinks, and occasional
+    //    instant forced moves.
+    {
+      TimeManager manager;
+      GoParams params{.wtime = tc.initial_time_ms, .winc = tc.increment_ms};
+      uint64_t prev_total_nodes = 0;
+      int64_t total_spent_first_10_ms = 0;
+      for (int move = 0; move < 200; ++move) {
+        SCOPED_TRACE(move);
+        const uint64_t reused = (move == 0) ? 0 : (prev_total_nodes * 45) / 100;
+        auto budget = manager.StartMove(kSmoothConfig, params, false,
+                                        /*game_ply=*/16 + 2 * move, kStart,
+                                        reused);
+        ASSERT_FALSE(budget.ShouldStop(kStart));
+        const int64_t hard_cap_ms = HardDeadlineMs(budget);
+        EXPECT_GT(hard_cap_ms, 0);
+        EXPECT_LE(hard_cap_ms, *params.wtime - kSmoothConfig.move_overhead_ms);
+
+        int64_t spent_ms = 0;
+        uint64_t new_visits = 0;
+        if (move > 0 && move % 20 == 0) {
+          // Instant forced move (single legal move).
+          spent_ms = 1;
+          new_visits = 0;
+        } else if (move % 7 == 6) {
+          // Tactical spike using piggybank up to 80% of hard_cap.
+          spent_ms = std::max<int64_t>(1, (hard_cap_ms * 4) / 5);
+          new_visits = static_cast<uint64_t>(
+              std::max<int64_t>(1, spent_ms * tc.nps / 1000));
+          const std::array<TimeManager::RootEdgeSummary, 2> tactical_edges = {{
+              {.visits = static_cast<uint32_t>(new_visits / 2 + 1),
+               .wl = 0.10f,
+               .d = 0.30f},
+              {.visits = static_cast<uint32_t>(new_visits / 3 + 1),
+               .wl = 0.18f,
+               .d = 0.30f},
+          }};
+          budget.Update({.reused_root_visits_count = reused,
+                         .visits_completed_count = std::max<uint64_t>(1, new_visits / 2),
+                         .batches_completed_count = 10,
+                         .root_edges_count = 25,
+                         .tried_edges = tactical_edges},
+                        kStart + milliseconds(std::max<int64_t>(1, spent_ms / 2)));
+          budget.Update({.reused_root_visits_count = reused,
+                         .visits_completed_count = new_visits,
+                         .batches_completed_count = 20,
+                         .root_edges_count = 25,
+                         .tried_edges = tactical_edges},
+                        kStart + milliseconds(spent_ms));
+        } else {
+          // Typical smart-pruned move (~35% of hard_cap).
+          spent_ms = std::max<int64_t>(1, (hard_cap_ms * 35) / 100);
+          new_visits = static_cast<uint64_t>(
+              std::max<int64_t>(1, spent_ms * tc.nps / 1000));
+          const std::array<TimeManager::RootEdgeSummary, 2> calm_edges = {{
+              {.visits = static_cast<uint32_t>(new_visits),
+               .wl = 0.15f,
+               .d = 0.45f},
+              {.visits = 10, .wl = 0.02f, .d = 0.45f},
+          }};
+          budget.Update({.reused_root_visits_count = reused,
+                         .visits_completed_count = new_visits,
+                         .batches_completed_count = 10,
+                         .root_edges_count = 25,
+                         .tried_edges = calm_edges},
+                        kStart + milliseconds(spent_ms));
+        }
+        budget.Finish(kStart + milliseconds(spent_ms), new_visits);
+        if (new_visits > 0) prev_total_nodes = reused + new_visits;
+        if (move < 10) total_spent_first_10_ms += spent_ms;
+        *params.wtime += *params.winc - spent_ms;
+        EXPECT_GT(*params.wtime, kSmoothConfig.move_overhead_ms);
+      }
+      // Sanity check pacing: first 10 moves shouldn't burn >90% of initial time
+      // + 10 increments, and should spend meaningful time (>5% of initial).
+      EXPECT_LT(total_spent_first_10_ms,
+                (tc.initial_time_ms + 10 * tc.increment_ms) * 9 / 10);
+      EXPECT_GT(total_spent_first_10_ms, tc.initial_time_ms / 20);
     }
   }
 }

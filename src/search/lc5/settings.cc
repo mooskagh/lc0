@@ -30,6 +30,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <string>
+#include <vector>
 
 #include "utils/exception.h"
 
@@ -68,6 +70,14 @@ const OptionId kSmartPruningFactor{
     "smart-pruning-factor", "SmartPruningFactor",
     "Stop early once the best root move cannot be overtaken by the remaining "
     "visits divided by this factor. 0 disables it."};
+const OptionId kTimeManager{
+    "lc5-time-manager", "Lc5TimeManager",
+    "Lc5 time management algorithm ('adaptive' or 'smooth')."};
+
+TimeManager::Algorithm ParseTimeManagerAlgorithm(const std::string& name) {
+  if (name == "smooth") return TimeManager::Algorithm::kSmooth;
+  return TimeManager::Algorithm::kAdaptive;
+}
 
 }  // namespace
 
@@ -102,6 +112,8 @@ void Settings::Populate(OptionsParser* options) {
   options->Add<FloatOption>(kMaxOutOfOrderEvalsFactor, 0.0f, 100.0f) = 2.4f;
   options->Add<IntOption>(kMoveOverhead, 0, 100000000) = 200;
   options->Add<FloatOption>(kSmartPruningFactor, 0.0f, 10.0f) = 1.33f;
+  options->Add<ChoiceOption>(
+      kTimeManager, std::vector<std::string>{"adaptive", "smooth"}) = "smooth";
 }
 
 Settings::Settings(const OptionsDict& options)
@@ -119,7 +131,9 @@ Settings::Settings(const OptionsDict& options)
               options.Get<float>(kMaxOutOfOrderEvalsFactor)},
       history_key_length_(options.Get<int>(kHistoryKeyLength)),
       move_overhead_ms_(options.Get<int>(kMoveOverhead)),
-      smart_pruning_factor_(options.Get<float>(kSmartPruningFactor)) {}
+      smart_pruning_factor_(options.Get<float>(kSmartPruningFactor)),
+      time_manager_algorithm_(
+          ParseTimeManagerAlgorithm(options.Get<std::string>(kTimeManager))) {}
 
 Settings::Resolved Settings::Resolve(const BackendAttributes& backend) const {
   Resolved resolved = configured_;

@@ -53,11 +53,17 @@ class TimeManager {
     float d = 0.0f;  // Draw probability in [0, 1].
   };
 
+  enum class Algorithm : uint8_t {
+    kAdaptive,
+    kSmooth,
+  };
+
   struct Config {
     int64_t move_overhead_ms = 200;
     // Remaining visits are divided by this when deciding whether the best
     // root move can still be overtaken; 0 disables smart pruning.
     float smart_pruning_factor = 1.33f;
+    Algorithm algorithm = Algorithm::kAdaptive;
   };
   using Clock = std::chrono::steady_clock;
 
@@ -113,6 +119,7 @@ class TimeManager {
       kFixedMovetime,
       kFirstMove,
       kAdaptive,
+      kSmooth,
     };
 
     struct ManagerRef {
@@ -137,6 +144,48 @@ class TimeManager {
       bool is_initialized = false;
     };
 
+    class VisitsTrendWatcher {
+     public:
+      VisitsTrendWatcher() = default;
+      VisitsTrendWatcher(int64_t update_period_ms, float bestmove_optimism,
+                         float overtaker_optimism)
+          : update_period_ms_(update_period_ms),
+            bestmove_optimism_(bestmove_optimism),
+            overtaker_optimism_(overtaker_optimism) {}
+
+      void Update(uint64_t timestamp_ms,
+                  std::span<const RootEdgeSummary> tried_edges);
+      bool IsBestmoveBeingOvertaken(uint64_t by_which_time_ms) const;
+
+     private:
+      int64_t update_period_ms_ = 3000;
+      float bestmove_optimism_ = 0.2f;
+      float overtaker_optimism_ = 4.0f;
+
+      uint64_t prev_timestamp_ms_ = 0;
+      std::vector<uint32_t> prev_visits_;
+      uint64_t cur_timestamp_ms_ = 0;
+      std::vector<uint32_t> cur_visits_;
+      uint64_t last_timestamp_ms_ = 0;
+      std::vector<uint32_t> last_visits_;
+    };
+
+    struct SmoothBudgetState {
+      int64_t deadline_ms = 0;
+      int64_t allowed_piggybank_ms = 0;
+      float allocated_time_ms = 0.0f;
+      float avg_ms_per_move = 0.0f;
+      float next_tree_reuse = 0.52f;
+      int64_t piggybank_after_tax_ms = 0;
+      float nps = 20000.0f;
+      bool is_nps_reliable = false;
+      bool has_nps_sample = false;
+      int64_t last_eval_time_ms = 0;
+      uint64_t reused_root_visits_count = 0;
+      bool is_used_piggybank = false;
+      VisitsTrendWatcher visits_trend_watcher;
+    };
+
     MoveBudget(Mode mode, TimeManager* manager, Clock::time_point start_time,
                Clock::time_point hard_deadline, int64_t hard_cap_ms,
                double fair_move_ms, double nom_target_base_ms,
@@ -151,6 +200,16 @@ class TimeManager {
           sp_tolerance_ms_(sp_tolerance_ms),
           smart_pruning_factor_(smart_pruning_factor) {}
 
+    MoveBudget(TimeManager* manager, Clock::time_point start_time,
+               Clock::time_point hard_deadline, float smart_pruning_factor,
+               SmoothBudgetState smooth_state)
+        : mode_(Mode::kSmooth),
+          manager_(manager),
+          start_time_(start_time),
+          hard_deadline_(hard_deadline),
+          smart_pruning_factor_(smart_pruning_factor),
+          smooth_(std::move(smooth_state)) {}
+
     void UpdateBatchEma(std::span<const RootEdgeSummary> tried_edges);
     double ComputeDifficultyMultiplier(const SearchProgress& progress,
                                        int64_t elapsed_ms,
@@ -159,6 +218,13 @@ class TimeManager {
         const SearchProgress& progress, Clock::time_point now,
         Clock::time_point target_deadline, int64_t elapsed_ms,
         bool is_q_overturn);
+    float UpdateSmoothNps(int64_t time_since_first_batch_ms,
+                          uint64_t visits_completed_count);
+    BudgetUpdate UpdateSmoothBudget(const SearchProgress& progress,
+                                    Clock::time_point now);
+    std::optional<uint64_t> ComputeSmoothRemainingVisitsEstimate(
+        const SearchProgress& progress, Clock::time_point now,
+        Clock::time_point target_deadline) const;
 
     Mode mode_ = Mode::kUnbounded;
     // Non-null only for an unfinished timed-game budget (kFirstMove or
@@ -177,6 +243,7 @@ class TimeManager {
     std::vector<EdgeEmaState> edge_states_;
     std::optional<size_t> initial_best_edge_index_;
     bool is_leader_flipped_ = false;
+    SmoothBudgetState smooth_;
   };
 
   TimeManager();
@@ -189,14 +256,32 @@ class TimeManager {
   // `game_ply`: 0-based ply of the root position.
   MoveBudget StartMove(Config config, const GoParams& params,
                        bool is_black_to_move, int game_ply,
-                       Clock::time_point start_time);
+                       Clock::time_point start_time,
+                       uint64_t reused_root_visits_count = 0);
 
  private:
+  struct SmoothState {
+    float tree_reuse = 0.52f;
+    float nps = 20000.0f;
+    bool is_nps_reliable = false;
+    float timeuse = 0.70f;
+    float avg_ms_per_move = 0.0f;
+    uint64_t last_move_final_nodes_count = 0;
+    int64_t last_move_eval_time_ms = 0;
+    int64_t piggybank_time_ms = 0;
+    bool is_first_move = true;
+  };
+
+  MoveBudget StartSmoothMove(Config config, const GoParams& params,
+                             int64_t remaining_ms, int64_t increment_ms,
+                             int game_ply, Clock::time_point start_time,
+                             uint64_t reused_root_visits_count);
   void UpdateEmaNps(uint64_t visits_completed_count, int64_t elapsed_ms);
 
   bool is_first_move_of_game_ = true;
   double log_pace_ = 0.0;
   double ema_nps_ = 0.0;
+  SmoothState smooth_;
 };
 
 }  // namespace lc5

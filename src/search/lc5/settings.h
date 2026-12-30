@@ -30,6 +30,7 @@
 #include <cstdint>
 
 #include "neural/backend.h"
+#include "search/lc5/time_manager.h"
 #include "utils/optionsdict.h"
 #include "utils/optionsparser.h"
 
@@ -65,12 +66,16 @@ class Settings {
   int history_key_length() const { return history_key_length_; }
   int64_t move_overhead_ms() const { return move_overhead_ms_; }
   float smart_pruning_factor() const { return smart_pruning_factor_; }
+  TimeManager::Algorithm time_manager_algorithm() const {
+    return time_manager_algorithm_;
+  }
 
  private:
   Resolved configured_;  // As set by the user; zero sizes are automatic.
   int history_key_length_;
   int64_t move_overhead_ms_;
   float smart_pruning_factor_;
+  TimeManager::Algorithm time_manager_algorithm_;
 };
 
 }  // namespace lczero::lc5
