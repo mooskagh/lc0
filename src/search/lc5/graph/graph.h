@@ -64,6 +64,7 @@ struct BatchEdgePick {
   Move move{};
   int visit_count = 0;
   BatchPickKind kind = BatchPickKind::kDescend;
+  bool is_forcing_sweep = false;
   // Edge stats prior to this reservation, populated by
   // `GameGraph::SelectEdgesForBatch` when this edge had `in_flight == 0`
   // before being reserved (enables DAG divergence refresh).
@@ -206,7 +207,8 @@ class GameGraph {
       NodeKey key, const typename P::Params& params, bool is_stop_at_proven,
       const std::optional<typename P::EdgeStats>& incoming_edge_stats,
       uint64_t remaining_playouts, int visits_to_distribute, int& max_limit_io,
-      std::vector<BatchEdgePick<P>>& picks_out);
+      std::vector<BatchEdgePick<P>>& picks_out,
+      bool is_opponent_to_move = false, const ChessBoard* board = nullptr);
 
   // O(1) indexed in-flight and backup operations along a gathered path.
   void AddEdgeInFlight(NodeKey key, uint16_t edge_index, uint32_t delta);
@@ -306,7 +308,8 @@ BatchSelectResult<P> GameGraph<P>::SelectEdgesForBatch(
     NodeKey key, const typename P::Params& params, bool is_stop_at_proven,
     const std::optional<typename P::EdgeStats>& incoming_edge_stats,
     uint64_t remaining_playouts, int visits_to_distribute, int& max_limit_io,
-    std::vector<BatchEdgePick<P>>& picks_out) {
+    std::vector<BatchEdgePick<P>>& picks_out, bool is_opponent_to_move,
+    const ChessBoard* board) {
   auto& shard = ShardFor(key);
   absl::MutexLock lock(shard.mutex);
   Node* node = FindOrNull(shard.nodes, key);
@@ -328,8 +331,33 @@ BatchSelectResult<P> GameGraph<P>::SelectEdgesForBatch(
               .backup = std::move(*backup)};
     }
   }
-  P::PickEdgesForBatch(std::as_const(*node), params, visits_to_distribute,
-                       max_limit_io, remaining_playouts, picks_out);
+  if constexpr (requires(const Node& const_node, const typename P::Params& p,
+                         bool is_opp) {
+                  {
+                    P::ShouldMarkForcingEdges(const_node, p, is_opp)
+                  } -> std::same_as<bool>;
+                }) {
+    if (board != nullptr &&
+        P::ShouldMarkForcingEdges(std::as_const(*node), params,
+                                  is_opponent_to_move)) {
+      node->MarkForcingEdges(*board);
+    }
+  }
+  if constexpr (requires(const Node& const_node, const typename P::Params& p,
+                         int visits, int& max_limit, uint64_t remaining,
+                         std::vector<BatchEdgePick<P>>& picks, bool is_opp) {
+                  {
+                    P::PickEdgesForBatch(const_node, p, visits, max_limit,
+                                         remaining, picks, is_opp)
+                  } -> std::same_as<void>;
+                }) {
+    P::PickEdgesForBatch(std::as_const(*node), params, visits_to_distribute,
+                         max_limit_io, remaining_playouts, picks_out,
+                         is_opponent_to_move);
+  } else {
+    P::PickEdgesForBatch(std::as_const(*node), params, visits_to_distribute,
+                         max_limit_io, remaining_playouts, picks_out);
+  }
   ApplyBatchReservationsLocked(*node, picks_out);
   return {.status = BatchSelectResult<P>::kEdgesPicked};
 }

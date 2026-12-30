@@ -35,13 +35,26 @@ namespace lczero::lc5 {
 
 // A prior stored as IEEE fp16. It keeps about three significant digits and
 // orders non-negative values like float, with subnormals down to about 6e-8.
+// The always-zero sign bit (bit 15) stores an orthogonal `is_forcing` flag for
+// tactical moves (captures, promotions, checks), masked out on all prior reads.
 // Converts implicitly from and to float.
 struct PackedPrior {
+  static constexpr uint16_t kForcingFlag = 0x8000;
+  static constexpr uint16_t kPriorMask = 0x7fff;
+
   uint16_t bits = 0;
 
   PackedPrior() = default;
-  PackedPrior(float prior) : bits(FP32toFP16(prior)) {}
-  operator float() const { return FP16toFP32(bits); }
+  PackedPrior(float prior)
+      : bits(static_cast<uint16_t>(FP32toFP16(prior) & kPriorMask)) {}
+  operator float() const { return FP16toFP32(bits & kPriorMask); }
+
+  bool is_forcing() const { return (bits & kForcingFlag) != 0; }
+  void set_forcing(bool is_forcing) {
+    bits = is_forcing ? static_cast<uint16_t>(bits | kForcingFlag)
+                      : static_cast<uint16_t>(bits & kPriorMask);
+  }
 };
+static_assert(sizeof(PackedPrior) == 2);
 
 }  // namespace lczero::lc5

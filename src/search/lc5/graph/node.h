@@ -83,6 +83,19 @@ inline bool PreferOnTie(const LegalEdge& a, const LegalEdge& b) {
   return a.move.raw_data() < b.move.raw_data();
 }
 
+// Returns whether legal `move` on `board` is tactically forcing (capture,
+// promotion, or gives check).
+inline bool IsForcingMove(const ChessBoard& board, Move move) {
+  if (move.is_promotion() || move.is_en_passant() ||
+      (!move.is_castling() && board.theirs().get(move.to()))) {
+    return true;
+  }
+  ChessBoard next = board;
+  next.ApplyMove(move);
+  next.Mirror();
+  return next.IsUnderCheck();
+}
+
 // Compact 56-byte node so `pair<const NodeKey, Node<P>>` fits in 64 bytes.
 // Policy `P` owns `stats`; structural fields (`terminal`, `reachability_fp`,
 // sorted `edges`) are immutable after construction, and reservation fields are
@@ -120,6 +133,7 @@ struct Node {
         edges_count_(std::exchange(other.edges_count_, 0)),
         tried_count_(std::exchange(other.tried_count_, 0)),
         tried_capacity_(std::exchange(other.tried_capacity_, 0)),
+        is_forcing_marked_(std::exchange(other.is_forcing_marked_, false)),
         edges_data_(std::move(other.edges_data_)),
         tried_data_(std::move(other.tried_data_)) {}
   Node& operator=(Node&& other) noexcept(
@@ -132,6 +146,7 @@ struct Node {
     edges_count_ = std::exchange(other.edges_count_, 0);
     tried_count_ = std::exchange(other.tried_count_, 0);
     tried_capacity_ = std::exchange(other.tried_capacity_, 0);
+    is_forcing_marked_ = std::exchange(other.is_forcing_marked_, false);
     edges_data_ = std::move(other.edges_data_);
     tried_data_ = std::move(other.tried_data_);
     return *this;
@@ -140,6 +155,18 @@ struct Node {
   uint32_t in_flight() const { return in_flight_; }
   uint64_t reachability_fp() const { return reachability_fp_; }
   TerminalKind terminal() const { return terminal_; }
+  bool is_forcing_marked() const { return is_forcing_marked_; }
+
+  // Lazily marks forcing legal moves (captures, promotions, checks) into the
+  // unused sign bit of each edge's PackedPrior. Idempotent once marked.
+  void MarkForcingEdges(const ChessBoard& board) {
+    if (is_forcing_marked_) return;
+    for (size_t i = 0; i < edges_count_; ++i) {
+      edges_data_[i].prior.set_forcing(
+          IsForcingMove(board, edges_data_[i].move));
+    }
+    is_forcing_marked_ = true;
+  }
 
   std::span<const LegalEdge> edges() const {
     return {edges_data_.get(), edges_count_};
@@ -201,6 +228,7 @@ struct Node {
   uint8_t edges_count_ = 0;
   uint8_t tried_count_ = 0;
   uint8_t tried_capacity_ = 0;
+  bool is_forcing_marked_ = false;
   std::unique_ptr<LegalEdge[]> edges_data_;     // Sorted by PreferOnTie.
   std::unique_ptr<TriedEdge<P>[]> tried_data_;  // Prefix tried at least once.
 };

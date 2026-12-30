@@ -98,6 +98,39 @@ const OptionId kPriorDampFloor{
     "prior-damp-floor", "PriorDampFloor",
     "Minimum multiplier applied to a damped child prior so exploration is "
     "never hard-zeroed."};
+const OptionId kForcingSweepMode{
+    "forcing-sweep-mode", "ForcingSweepMode",
+    "Which sides apply hot-node forcing-reply sweep: off, opponent, or both."};
+const OptionId kForcingSweepVisits{
+    "forcing-sweep-visits", "ForcingSweepVisits",
+    "Minimum node visits before lazily marking and sweeping untried forcing "
+    "moves (captures, promotions, checks). Set to 0 to disable."};
+const OptionId kForcingSweepMaxPerBatch{
+    "forcing-sweep-max-per-batch", "ForcingSweepMaxPerBatch",
+    "Maximum number of untried forcing moves swept per batch gather pass at a "
+    "single hot node."};
+const OptionId kForcingSweepExemptPriorDamp{
+    "forcing-sweep-exempt-prior-damp", "ForcingSweepExemptPriorDamp",
+    "Exempt flagged forcing edges at marked hot nodes from exponential prior "
+    "damping."};
+
+ForcingSweepMode ParseForcingSweepMode(const std::string& mode) {
+  if (mode == "opponent") return ForcingSweepMode::kOpponent;
+  if (mode == "both") return ForcingSweepMode::kBoth;
+  return ForcingSweepMode::kOff;
+}
+
+std::string ForcingSweepModeName(ForcingSweepMode mode) {
+  switch (mode) {
+    case ForcingSweepMode::kOff:
+      return "off";
+    case ForcingSweepMode::kOpponent:
+      return "opponent";
+    case ForcingSweepMode::kBoth:
+      return "both";
+  }
+  return "off";
+}
 
 }  // namespace
 
@@ -130,6 +163,14 @@ void PuctParams::Populate(OptionsParser* options) {
   options->Add<IntOption>(kPriorDampMinVisits, 1, 10000) = pd.min_visits;
   options->Add<FloatOption>(kPriorDampRampK, 0.0f, 10000.0f) = pd.ramp_k;
   options->Add<FloatOption>(kPriorDampFloor, 0.0f, 1.0f) = pd.floor;
+  const auto& fs = defaults.forcing_sweep;
+  options->Add<ChoiceOption>(
+      kForcingSweepMode, std::vector<std::string>{"off", "opponent", "both"}) =
+      ForcingSweepModeName(fs.mode);
+  options->Add<IntOption>(kForcingSweepVisits, 0, 100'000'000) = fs.min_visits;
+  options->Add<IntOption>(kForcingSweepMaxPerBatch, 1, 64) = fs.max_per_batch;
+  options->Add<BoolOption>(kForcingSweepExemptPriorDamp) =
+      fs.is_exempt_prior_damp;
 }
 
 PuctParams PuctParams::FromOptions(const OptionsDict& options,
@@ -153,12 +194,19 @@ PuctParams PuctParams::FromOptions(const OptionsDict& options,
            .scaled_factor = options.Get<float>(kMovesLeftScaledFactor),
            .quadratic_factor = options.Get<float>(kMovesLeftQuadraticFactor)},
       .sticky_endgames = options.Get<bool>(kStickyEndgames),
-      .prior_damping = {
-          .beta = options.Get<float>(kPriorDampBeta),
-          .margin = options.Get<float>(kPriorDampMargin),
-          .min_visits = options.Get<int>(kPriorDampMinVisits),
-          .ramp_k = options.Get<float>(kPriorDampRampK),
-          .floor = options.Get<float>(kPriorDampFloor)}};
+      .prior_damping =
+          {.beta = options.Get<float>(kPriorDampBeta),
+           .margin = options.Get<float>(kPriorDampMargin),
+           .min_visits = options.Get<int>(kPriorDampMinVisits),
+           .ramp_k = options.Get<float>(kPriorDampRampK),
+           .floor = options.Get<float>(kPriorDampFloor)},
+      .forcing_sweep = {
+          .mode = ParseForcingSweepMode(
+              options.Get<std::string>(kForcingSweepMode)),
+          .min_visits = options.Get<int>(kForcingSweepVisits),
+          .max_per_batch = options.Get<int>(kForcingSweepMaxPerBatch),
+          .is_exempt_prior_damp =
+              options.Get<bool>(kForcingSweepExemptPriorDamp)}};
 }
 
 float PuctParams::MovesLeft::Utility(float child_m, float node_m,

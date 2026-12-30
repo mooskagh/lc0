@@ -1701,6 +1701,77 @@ TEST(Lc5GraphTest, NodeMoveConstructsDirectlyWithoutDefaultOrMoveAssignStats) {
   EXPECT_TRUE(src.tried().empty());
 }
 
+TEST(Lc5GraphTest, PackedPriorForcingFlagPreservesPriorAndOrder) {
+  for (const float v : {0.0f, 1e-6f, 0.001f, 0.05f, 0.25f, 0.5f, 0.999f, 1.0f}) {
+    PackedPrior p(v);
+    EXPECT_FALSE(p.is_forcing());
+    const float base = static_cast<float>(p);
+    EXPECT_GE(base, 0.0f);
+    EXPECT_FALSE(std::isnan(base));
+
+    p.set_forcing(true);
+    EXPECT_TRUE(p.is_forcing());
+    EXPECT_EQ(static_cast<float>(p), base);
+
+    p.set_forcing(false);
+    EXPECT_FALSE(p.is_forcing());
+    EXPECT_EQ(static_cast<float>(p), base);
+  }
+
+  // PreferOnTie order is invariant to the forcing flag.
+  LegalEdge hi{.move = M(kFileA, kFileA), .prior = 0.5f};
+  LegalEdge lo{.move = M(kFileB, kFileB), .prior = 0.1f};
+  LegalEdge tie_a{.move = M(kFileA, kFileA), .prior = 0.25f};
+  LegalEdge tie_b{.move = M(kFileB, kFileB), .prior = 0.25f};
+  lo.prior.set_forcing(true);
+  tie_b.prior.set_forcing(true);
+  EXPECT_TRUE(PreferOnTie(hi, lo));
+  EXPECT_FALSE(PreferOnTie(lo, hi));
+  EXPECT_TRUE(PreferOnTie(tie_a, tie_b));
+  EXPECT_FALSE(PreferOnTie(tie_b, tie_a));
+}
+
+TEST(Lc5GraphTest, NodeMarkForcingEdgesDetectsCapturesPromotionsEnPassantChecks) {
+  // White to move:
+  // - e5d6 is en passant capture
+  // - a7a8q is promotion
+  // - d1d7 is capture (Qxd7+) and check
+  // - b1c3 is quiet
+  // - d1h5 is non-capture check (Qh5+)
+  const Position pos = Position::FromFen(
+      "4k3/P2p4/8/3pP3/8/8/8/1N1QK3 w - d6 0 1");
+  const ChessBoard& board = pos.GetBoard();
+  const MoveList legal = board.GenerateLegalMoves();
+  NodeEval eval;
+  eval.moves = legal;
+  eval.priors.assign(legal.size(), 1.0f / static_cast<float>(legal.size()));
+
+  Node<TestPolicy> node(eval);
+  EXPECT_FALSE(node.is_forcing_marked());
+  node.MarkForcingEdges(board);
+  EXPECT_TRUE(node.is_forcing_marked());
+
+  const auto is_flagged = [&](std::string_view uci) -> bool {
+    const Move target = board.ParseMove(uci);
+    for (const LegalEdge& edge : node.edges()) {
+      if (edge.move == target) return edge.prior.is_forcing();
+    }
+    ADD_FAILURE() << "Move not found: " << uci;
+    return false;
+  };
+  EXPECT_TRUE(is_flagged("e5d6"));   // en passant
+  EXPECT_TRUE(is_flagged("a7a8q"));  // promotion
+  EXPECT_TRUE(is_flagged("d1d5"));   // capture
+  EXPECT_TRUE(is_flagged("d1h5"));   // non-capture check
+  EXPECT_FALSE(is_flagged("b1c3"));  // quiet
+  EXPECT_FALSE(is_flagged("e1f1"));  // quiet king move
+
+  // Move construction preserves is_forcing_marked.
+  Node<TestPolicy> moved(std::move(node));
+  EXPECT_TRUE(moved.is_forcing_marked());
+  EXPECT_FALSE(node.is_forcing_marked());
+}
+
 }  // namespace
 }  // namespace lczero::lc5
 

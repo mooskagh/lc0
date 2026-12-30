@@ -279,6 +279,12 @@ TEST(Lc5PuctTest, OptionDefaultsMatchParams) {
   EXPECT_EQ(params.prior_damping.min_visits, defaults.prior_damping.min_visits);
   EXPECT_EQ(params.prior_damping.ramp_k, defaults.prior_damping.ramp_k);
   EXPECT_EQ(params.prior_damping.floor, defaults.prior_damping.floor);
+  EXPECT_EQ(params.forcing_sweep.mode, defaults.forcing_sweep.mode);
+  EXPECT_EQ(params.forcing_sweep.min_visits, defaults.forcing_sweep.min_visits);
+  EXPECT_EQ(params.forcing_sweep.max_per_batch,
+            defaults.forcing_sweep.max_per_batch);
+  EXPECT_EQ(params.forcing_sweep.is_exempt_prior_damp,
+            defaults.forcing_sweep.is_exempt_prior_damp);
 }
 
 TEST(Lc5PuctTest, OptionsReachParams) {
@@ -294,6 +300,10 @@ TEST(Lc5PuctTest, OptionsReachParams) {
   parser.SetUciOption("PriorDampMinVisits", "16");
   parser.SetUciOption("PriorDampRampK", "32");
   parser.SetUciOption("PriorDampFloor", "0.1");
+  parser.SetUciOption("ForcingSweepMode", "both");
+  parser.SetUciOption("ForcingSweepVisits", "4096");
+  parser.SetUciOption("ForcingSweepMaxPerBatch", "3");
+  parser.SetUciOption("ForcingSweepExemptPriorDamp", "true");
   const auto params = PuctParams::FromOptions(parser.GetOptionsDict(), kMlh);
   EXPECT_EQ(params.cpuct, 3.0f);
   EXPECT_EQ(params.fpu_strategy, FpuStrategy::kAbsolute);
@@ -305,6 +315,10 @@ TEST(Lc5PuctTest, OptionsReachParams) {
   EXPECT_EQ(params.prior_damping.min_visits, 16);
   EXPECT_EQ(params.prior_damping.ramp_k, 32.0f);
   EXPECT_EQ(params.prior_damping.floor, 0.1f);
+  EXPECT_EQ(params.forcing_sweep.mode, ForcingSweepMode::kBoth);
+  EXPECT_EQ(params.forcing_sweep.min_visits, 4096);
+  EXPECT_EQ(params.forcing_sweep.max_per_batch, 3);
+  EXPECT_TRUE(params.forcing_sweep.is_exempt_prior_damp);
   // Without a moves-left head the option has no effect.
   EXPECT_FALSE(
       PuctParams::FromOptions(parser.GetOptionsDict(), MakeAttributes(false))
@@ -2961,6 +2975,212 @@ TEST(Lc5PuctTest, PriorDampingLeaderBreaksEqualVisitTiesByHigherStickyQ) {
   PuctParams enabled = disabled;
   enabled.prior_damping.beta = 8.0f;
   EXPECT_EQ(PickOneEdge(node, enabled), 1u);
+}
+
+TEST(Lc5PuctTest, ForcingSweepPicksLowPriorForcingRepliesAndSkipsQuiets) {
+  // Position with quiet moves (e1f1, b1c3) and forcing moves:
+  // - d1h5 (check), d1d5 (capture), a7a8q (promotion).
+  const Position pos = Position::FromFen(
+      "4k3/P7/8/3p4/8/8/8/1N1QK3 w - - 0 1");
+  const ChessBoard& board = pos.GetBoard();
+  const Move quiet_hi = board.ParseMove("b1c3");
+  const Move quiet_lo = board.ParseMove("e1f1");
+  const Move check_mv = board.ParseMove("d1h5");
+  const Move cap_mv = board.ParseMove("d1d5");
+  const Move promo_mv = board.ParseMove("a7a8q");
+
+  NodeEval eval;
+  eval.moves = {quiet_hi, quiet_lo, check_mv, cap_mv, promo_mv};
+  eval.priors = {0.992f, 0.003f, 0.002f, 0.0015f, 0.001f};
+  Node node(eval);
+  node.stats = {.visits = 2048, .q = 0.2f};
+  node.GrowTried(1);
+  node.tried_stats(0) = {.visits = 2047, .q = 0.2f};
+  node.MarkForcingEdges(board);
+
+  PuctParams params = TestParams();
+  params.cpuct = 1.745f;
+  params.fpu_strategy = FpuStrategy::kReduction;
+  params.fpu_value = 0.33f;
+  params.forcing_sweep.mode = ForcingSweepMode::kOpponent;
+  params.forcing_sweep.min_visits = 2048;
+  params.forcing_sweep.max_per_batch = 2;
+
+  std::vector<TestPolicy::BatchEdgePick> picks;
+  int max_limit = std::numeric_limits<int>::max();
+
+  // Opponent-only mode skips own-to-move nodes.
+  TestPolicy::PickEdgesForBatch(node, params, /*visits_to_distribute=*/4,
+                                max_limit, std::numeric_limits<uint64_t>::max(),
+                                picks, /*is_opponent_to_move=*/false);
+  ASSERT_EQ(picks.size(), 1u);
+  EXPECT_EQ(picks[0].move, quiet_hi);
+  EXPECT_FALSE(picks[0].is_forcing_sweep);
+
+  // At an opponent-to-move hot node, sweeps top-2 untried forcing moves (1
+  // visit each) and distributes remaining 2 visits via normal PUCT, skipping
+  // the higher-prior untried quiet move `quiet_lo`.
+  max_limit = std::numeric_limits<int>::max();
+  TestPolicy::PickEdgesForBatch(node, params, /*visits_to_distribute=*/4,
+                                max_limit, std::numeric_limits<uint64_t>::max(),
+                                picks, /*is_opponent_to_move=*/true);
+  ASSERT_EQ(picks.size(), 3u);
+  EXPECT_EQ(picks[0].move, quiet_hi);
+  EXPECT_EQ(picks[0].visit_count, 2);
+  EXPECT_FALSE(picks[0].is_forcing_sweep);
+  EXPECT_EQ(picks[1].move, check_mv);
+  EXPECT_EQ(picks[1].visit_count, 1);
+  EXPECT_EQ(picks[1].kind, BatchPickKind::kVisitUnvisited);
+  EXPECT_TRUE(picks[1].is_forcing_sweep);
+  EXPECT_EQ(picks[2].move, cap_mv);
+  EXPECT_EQ(picks[2].visit_count, 1);
+  EXPECT_EQ(picks[2].kind, BatchPickKind::kVisitUnvisited);
+  EXPECT_TRUE(picks[2].is_forcing_sweep);
+
+  // Mode=off disables sweep completely.
+  PuctParams off_params = params;
+  off_params.forcing_sweep.mode = ForcingSweepMode::kOff;
+  max_limit = std::numeric_limits<int>::max();
+  TestPolicy::PickEdgesForBatch(node, off_params, /*visits_to_distribute=*/4,
+                                max_limit, std::numeric_limits<uint64_t>::max(),
+                                picks, /*is_opponent_to_move=*/true);
+  ASSERT_EQ(picks.size(), 1u);
+  EXPECT_EQ(picks[0].move, quiet_hi);
+  EXPECT_FALSE(picks[0].is_forcing_sweep);
+
+  // Mode=both also sweeps own-to-move nodes.
+  PuctParams both_params = params;
+  both_params.forcing_sweep.mode = ForcingSweepMode::kBoth;
+  max_limit = std::numeric_limits<int>::max();
+  TestPolicy::PickEdgesForBatch(node, both_params, /*visits_to_distribute=*/4,
+                                max_limit, std::numeric_limits<uint64_t>::max(),
+                                picks, /*is_opponent_to_move=*/false);
+  ASSERT_EQ(picks.size(), 3u);
+  EXPECT_TRUE(picks[1].is_forcing_sweep);
+  EXPECT_TRUE(picks[2].is_forcing_sweep);
+}
+
+TEST(Lc5PuctTest, ForcingSweepExemptPriorDampProtectsForcingEdgesOnly) {
+  const Position pos = Position::FromFen(
+      "4k3/8/8/3p4/8/8/8/1N1QK3 w - - 0 1");
+  const ChessBoard& board = pos.GetBoard();
+  const Move capture_mv = board.ParseMove("d1d5");
+  const Move leader_mv = board.ParseMove("b1c3");
+
+  NodeEval eval;
+  eval.moves = {capture_mv, leader_mv};
+  eval.priors = {0.80f, 0.20f};
+  Node node(eval);
+  node.stats = {.visits = 81, .q = 0.0f};
+  node.GrowTried(2);
+  node.tried_stats(0) = {.visits = 20, .q = -0.30f};
+  node.tried_stats(1) = {.visits = 60, .q = 0.20f};
+  node.MarkForcingEdges(board);
+
+  PuctParams params = TestParams();
+  params.cpuct = 2.0f;
+  params.fpu_value = -1.0f;
+  params.prior_damping.beta = 8.0f;
+  params.forcing_sweep.mode = ForcingSweepMode::kOff;
+
+  // Without exemption, capture_mv is damped and leader_mv is picked.
+  params.forcing_sweep.is_exempt_prior_damp = false;
+  EXPECT_EQ(PickOneEdge(node, params), 1u);
+
+  // With exemption, flagged capture_mv is spared from damping and picked.
+  params.forcing_sweep.is_exempt_prior_damp = true;
+  EXPECT_EQ(PickOneEdge(node, params), 0u);
+}
+
+TEST(Lc5PuctTest, ForcingSweepEndToEndLazilyMarksOpponentHotNodeOnly) {
+  const auto run_with_mode = [](std::string_view mode) {
+    OptionsParser parser = MakeOptionsParser(
+        {{"CPuct", "1.745"},
+         {"CPuctBase", "38739"},
+         {"CPuctFactor", "3.894"},
+         {"FpuStrategy", "reduction"},
+         {"FpuValue", "0.33"},
+         {"MovesLeft", "false"},
+         {"ForcingSweepMode", mode},
+         {"ForcingSweepVisits", "4"},
+         {"ForcingSweepMaxPerBatch", "2"}});
+    auto engine = MakeSearchAlgorithm("puct-dag");
+    engine->Configure(parser.GetOptionsDict(), kMlh);
+
+    // Root (White to move): after f2f3, Black (opponent) has legal check d8h4+.
+    PositionHistory root_hist;
+    root_hist.Reset(Position::FromFen(
+        "rnbqkbnr/pppp1ppp/8/4p3/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"));
+    const VisitOrigin origin{.key = MakeNodeKey(root_hist, 0),
+                             .history = root_hist};
+
+    const ChessBoard& root_board = root_hist.Last().GetBoard();
+    const Move f2f3 = root_board.ParseMove("f2f3");
+    const Move a2a3 = root_board.ParseMove("a2a3");
+    EXPECT_TRUE(SeedNode(*engine, origin.key,
+                         {.leaf = {.q = 0.0f},
+                          .moves = {f2f3, a2a3},
+                          .priors = {0.999f, 0.001f}}));
+
+    PositionHistory opp_hist = root_hist;
+    opp_hist.Append(f2f3);
+    const NodeKey opp_key = MakeNodeKey(opp_hist, 0);
+    const ChessBoard& opp_board = opp_hist.Last().GetBoard();
+    const Move e7e5 = opp_board.ParseMove("g8f6");
+    const Move a7a6 = opp_board.ParseMove("a7a6");
+    const Move d8h4 = opp_board.ParseMove("d8h4");  // check!
+    EXPECT_TRUE(SeedNode(*engine, opp_key,
+                         {.leaf = {.q = 0.0f},
+                          .moves = {e7e5, a7a6, d8h4},
+                          .priors = {0.95f, 0.049f, 0.001f}}));
+
+    // Seed e7e5's child so visits can flow through opp_key without terminal
+    // stop, raising opp_key visits past 4.
+    PositionHistory e5_hist = opp_hist;
+    e5_hist.Append(e7e5);
+    const NodeKey e5_key = MakeNodeKey(e5_hist, 0);
+    const Move e5_reply = e5_hist.Last().GetBoard().ParseMove("a2a3");
+    EXPECT_TRUE(SeedNode(*engine, e5_key,
+                         {.leaf = {.q = 0.0f},
+                          .moves = {e5_reply},
+                          .priors = {1.0f}}));
+
+    Metrics metrics;
+    bool saw_check_sweep = false;
+    bool saw_quiet_a7a6 = false;
+    for (int step = 0; step < 8; ++step) {
+      RecordingLeafSink sink;
+      const BatchGatherConfig config{
+          .target_batch_size = 2,
+          .max_out_of_order_count = 2,
+          .visit_budget_remaining = 2,
+      };
+      engine->CreateBatchGatherer(origin)->GatherBatch(config, sink, metrics);
+      for (const RecordedLeaf& leaf : sink.leaves) {
+        if (leaf.path.size() == 2 && leaf.path[1].move == d8h4) {
+          saw_check_sweep = true;
+        }
+        if (leaf.path.size() == 2 && leaf.path[1].move == a7a6) {
+          saw_quiet_a7a6 = true;
+        }
+        PublishLeafValue(*engine, leaf, {.q = 0.0f}, metrics);
+      }
+    }
+    return std::tuple(saw_check_sweep, saw_quiet_a7a6,
+                      metrics.forcing_sweep_visits_count.load());
+  };
+
+  const auto [opp_swept_check, opp_swept_quiet, opp_sweep_count] =
+      run_with_mode("opponent");
+  EXPECT_TRUE(opp_swept_check);
+  EXPECT_FALSE(opp_swept_quiet);
+  EXPECT_GE(opp_sweep_count, 1u);
+
+  const auto [off_swept_check, off_swept_quiet, off_sweep_count] =
+      run_with_mode("off");
+  EXPECT_FALSE(off_swept_check);
+  EXPECT_FALSE(off_swept_quiet);
+  EXPECT_EQ(off_sweep_count, 0u);
 }
 
 }  // namespace

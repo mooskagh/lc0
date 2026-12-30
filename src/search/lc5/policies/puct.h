@@ -54,6 +54,7 @@
 namespace lczero::lc5 {
 
 enum class FpuStrategy { kAbsolute, kReduction };
+enum class ForcingSweepMode : uint8_t { kOff, kOpponent, kBoth };
 
 // The parameters of PUCT selection, shared by all PUCT policies (which
 // therefore share their options).
@@ -96,6 +97,29 @@ struct PuctParams {
     float floor = 0.05f;
   };
   PriorDamping prior_damping = {};
+  // Hot-node forcing-reply sweep: once a node crosses `min_visits`, lazily
+  // mark captures/promotions/checks and grant each untried forcing edge 1 visit
+  // (in prior order, capped at `max_per_batch` per gather pass at a node).
+  struct ForcingSweep {
+    ForcingSweepMode mode = ForcingSweepMode::kOpponent;
+    int min_visits = 2048;
+    int max_per_batch = 2;
+    bool is_exempt_prior_damp = false;
+
+    bool IsEnabledForSide(bool is_opponent_to_move) const {
+      if (min_visits <= 0) return false;
+      switch (mode) {
+        case ForcingSweepMode::kOff:
+          return false;
+        case ForcingSweepMode::kOpponent:
+          return is_opponent_to_move;
+        case ForcingSweepMode::kBoth:
+          return true;
+      }
+      return false;
+    }
+  };
+  ForcingSweep forcing_sweep = {};
 
   static void Populate(OptionsParser* options);
   // Moves-left stays off if the backend has no moves-left head.
@@ -184,6 +208,17 @@ struct PuctPolicy {
 
   using BatchEdgePick = lc5::BatchEdgePick<Self>;
 
+  // Returns whether `node` should have its forcing edges lazily marked before
+  // edge selection.
+  static bool ShouldMarkForcingEdges(const Node<Self>& node,
+                                     const Params& params,
+                                     bool is_opponent_to_move) {
+    return !node.is_forcing_marked() &&
+           params.forcing_sweep.IsEnabledForSide(is_opponent_to_move) &&
+           node.stats.visits >=
+               static_cast<uint32_t>(params.forcing_sweep.min_visits);
+  }
+
   // Pure read-only edge selection: distributes `visits_to_distribute` visits
   // across `node`'s edges using completed visits only for `puct_mult` and
   // `visited_policy` (matching dag_classic). `GameGraph` applies `tried_`
@@ -195,7 +230,8 @@ struct PuctPolicy {
   static void PickEdgesForBatch(const Node<Self>& node, const Params& params,
                                 int visits_to_distribute, int& max_limit_io,
                                 uint64_t remaining_playouts,
-                                std::vector<BatchEdgePick>& picks_out);
+                                std::vector<BatchEdgePick>& picks_out,
+                                bool is_opponent_to_move = false);
   // The exact value of a proven node, which a visit backs up instead of
   // descending; nullopt if the node is not proven or StickyEndgames is off.
   static std::optional<VisitValue> GetProvenNodeValue(const Node<Self>& node,
@@ -269,7 +305,7 @@ template <typename Self>
 void PuctPolicy<Self>::PickEdgesForBatch(
     const Node<Self>& node, const Params& params, int visits_to_distribute,
     int& max_limit_io, uint64_t remaining_playouts,
-    std::vector<BatchEdgePick>& picks_out) {
+    std::vector<BatchEdgePick>& picks_out, bool is_opponent_to_move) {
   constexpr uint8_t kUnpicked = std::numeric_limits<uint8_t>::max();
   static_assert(kMaxEdges <= kUnpicked);
   const auto edges = node.edges();
@@ -312,6 +348,10 @@ void PuctPolicy<Self>::PickEdgesForBatch(
       leader_visits_count > damp_min_visits) {
     float damped_mass = 0.0f;
     for (size_t i = 0; i < tried_count; ++i) {
+      if (params.forcing_sweep.is_exempt_prior_damp &&
+          edges[i].prior.is_forcing()) {
+        continue;
+      }
       const uint32_t child_visits = tried[i].stats.visits;
       if (child_visits <= damp_min_visits) continue;
       const float dq_eff =
@@ -420,6 +460,38 @@ void PuctPolicy<Self>::PickEdgesForBatch(
   const int parent_max_limit = max_limit_io;
   int cur_limit = visits_to_distribute;
 
+  // Hot-node forcing-reply sweep: grant up to `max_sweep_picks` untried forcing
+  // edges 1 visit each in descending prior order, reserving at least 1 visit
+  // for normal PUCT when `visits_to_distribute > 1`.
+  const auto& sweep = params.forcing_sweep;
+  if (min_visits_required == 0 && node.is_forcing_marked() &&
+      sweep.IsEnabledForSide(is_opponent_to_move) &&
+      stats.visits >= static_cast<uint32_t>(sweep.min_visits)) {
+    const int max_sweep_picks =
+        visits_to_distribute > 1
+            ? std::min(sweep.max_per_batch, visits_to_distribute - 1)
+            : std::min(sweep.max_per_batch, 1);
+    for (size_t i = 0;
+         i < edge_count &&
+         picks_out.size() < static_cast<size_t>(max_sweep_picks);
+         ++i) {
+      if (!edges[i].prior.is_forcing()) continue;
+      if (i < tried_count &&
+          (tried[i].stats.visits > 0 || tried[i].in_flight() > 0)) {
+        continue;
+      }
+      picks_out.push_back(BatchEdgePick{
+          .edge_index = static_cast<uint16_t>(i),
+          .move = edges[i].move,
+          .visit_count = 1,
+          .kind = BatchPickKind::kVisitUnvisited,
+          .is_forcing_sweep = true,
+      });
+      --cur_limit;
+    }
+  }
+  const size_t sweep_picks_count = picks_out.size();
+
   while (cur_limit > 0) {
     float best_score = -std::numeric_limits<float>::infinity();
     size_t best_index = edge_count;
@@ -437,7 +509,17 @@ void PuctPolicy<Self>::PickEdgesForBatch(
       }
 
       if (i >= cached_edge_count) {
-        if (i < tried_count) {
+        uint8_t existing_pick_index = kUnpicked;
+        for (size_t s = 0; s < sweep_picks_count; ++s) {
+          if (picks_out[s].edge_index == i) {
+            existing_pick_index = static_cast<uint8_t>(s);
+            break;
+          }
+        }
+        if (existing_pick_index != kUnpicked) {
+          edge_util[i] = fpu;
+          edge_started_count[i] = 1;
+        } else if (i < tried_count) {
           edge_util[i] = edge_utility(tried[i]);
           edge_started_count[i] = visits_started(tried[i]);
         } else {
@@ -445,7 +527,7 @@ void PuctPolicy<Self>::PickEdgesForBatch(
           edge_started_count[i] = 0;
         }
         edge_score[i] = compute_score(i);
-        edge_pick_index[i] = kUnpicked;
+        edge_pick_index[i] = existing_pick_index;
         cached_edge_count = i + 1;
       }
 

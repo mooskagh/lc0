@@ -486,11 +486,14 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
 
     ++state.local_metrics.selection_node_steps_count;
     int node_max_limit = frame.max_limit;
+    const bool is_opponent_to_move = (full_path_.size() % 2) == 1;
+    const ChessBoard& board = scratch_history_.Last().GetBoard();
     auto selection = algorithm_.graph_.SelectEdgesForBatch(
         node_key, algorithm_.params_, /*is_stop_at_proven=*/!is_root,
         incoming_edge_stats,
         is_root ? state.config.remaining_playouts : kUnlimitedPlayouts,
-        frame.visit_count, node_max_limit, picked_edges_);
+        frame.visit_count, node_max_limit, picked_edges_, is_opponent_to_move,
+        &board);
 
     switch (selection.status) {
       case BatchSelectResult<P>::kNodeMissing:
@@ -595,6 +598,9 @@ class PolicyAlgorithm<P>::PolicyBatchGatherer final : public BatchGatherer {
               UpsizeLimit(pick.visit_count, node_max_limit, state.round_limit));
           continue;
         case BatchPickKind::kVisitUnvisited:
+          if (pick.is_forcing_sweep) {
+            ++state.local_metrics.forcing_sweep_visits_count;
+          }
           // Unvisited edge: GameGraph reserved only 1 in_flight on
           // `pick.edge_index`. Peel extra visits onto `full_path_` and cap
           // `max_limit` at 1 so this edge can never be upsized above 1.

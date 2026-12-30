@@ -60,7 +60,8 @@ std::string Metrics::Format(size_t graph_nodes_count,
       << collision_visits_count.load(std::memory_order_relaxed) << " sel_steps="
       << selection_node_steps_count.load(std::memory_order_relaxed)
       << " bak_steps="
-      << backup_node_steps_count.load(std::memory_order_relaxed);
+      << backup_node_steps_count.load(std::memory_order_relaxed) << " sweep="
+      << forcing_sweep_visits_count.load(std::memory_order_relaxed);
   return out.str();
 }
 
