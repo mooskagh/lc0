@@ -113,6 +113,7 @@ class SearchSession {
   const std::chrono::steady_clock::time_point start_time_;
   TimeManager::MoveBudget time_budget_;
   const bool may_stop_early_;
+  const bool is_ponder_;
 
   // Lifecycle, limits, and controller wakeups.
   std::atomic<bool> is_started_{false};

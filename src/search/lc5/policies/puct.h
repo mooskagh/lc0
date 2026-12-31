@@ -96,6 +96,9 @@ struct PuctParams {
     float floor = 0.05f;
   };
   PriorDamping prior_damping = {};
+  // Side-asymmetric exploration applied at opponent-to-move nodes only.
+  float opponent_cpuct_scale = 1.0f;
+  float opponent_policy_temp_ratio = 1.0f;
 
   static void Populate(OptionsParser* options);
   // Moves-left stays off if the backend has no moves-left head.
@@ -195,6 +198,7 @@ struct PuctPolicy {
   static void PickEdgesForBatch(const Node<Self>& node, const Params& params,
                                 int visits_to_distribute, int& max_limit_io,
                                 uint64_t remaining_playouts,
+                                bool is_opponent_turn,
                                 std::vector<BatchEdgePick>& picks_out);
   // The exact value of a proven node, which a visit backs up instead of
   // descending; nullopt if the node is not proven or StickyEndgames is off.
@@ -268,7 +272,7 @@ struct PuctPolicy {
 template <typename Self>
 void PuctPolicy<Self>::PickEdgesForBatch(
     const Node<Self>& node, const Params& params, int visits_to_distribute,
-    int& max_limit_io, uint64_t remaining_playouts,
+    int& max_limit_io, uint64_t remaining_playouts, bool is_opponent_turn,
     std::vector<BatchEdgePick>& picks_out) {
   constexpr uint8_t kUnpicked = std::numeric_limits<uint8_t>::max();
   static_assert(kMaxEdges <= kUnpicked);
@@ -282,6 +286,55 @@ void PuctPolicy<Self>::PickEdgesForBatch(
   const auto tried = node.tried();
   const size_t tried_count = tried.size();
 
+  // Optional on-the-fly prior re-tempering at opponent-to-move nodes only:
+  // p_i' = (p_i / max_p)^(1 / ratio), normalized to sum to 1.0. Leaves stored
+  // graph priors and MemCache untouched and preserves monotonic PreferOnTie
+  // order so untried early exit stays exact.
+  std::array<float, kMaxEdges> retempered_priors;
+  bool is_prior_retempered =
+      is_opponent_turn && params.opponent_policy_temp_ratio != 1.0f &&
+      params.opponent_policy_temp_ratio > 0.0f &&
+      std::isfinite(params.opponent_policy_temp_ratio);
+  if (is_prior_retempered) {
+    float max_prior = 0.0f;
+    for (size_t i = 0; i < edge_count; ++i) {
+      const float p = static_cast<float>(edges[i].prior);
+      if (std::isfinite(p) && p > max_prior) max_prior = p;
+    }
+    if (max_prior > 0.0f) {
+      const float inv_temp = 1.0f / params.opponent_policy_temp_ratio;
+      float prior_sum = 0.0f;
+      for (size_t i = 0; i < edge_count; ++i) {
+        const float p = static_cast<float>(edges[i].prior);
+        if (std::isfinite(p) && p > 0.0f) {
+          const float scaled = p / max_prior;
+          const float powered =
+              scaled >= 1.0f ? 1.0f : std::pow(scaled, inv_temp);
+          const float safe_powered =
+              std::isfinite(powered) && powered > 0.0f ? powered : 0.0f;
+          retempered_priors[i] = safe_powered;
+          prior_sum += safe_powered;
+        } else {
+          retempered_priors[i] = 0.0f;
+        }
+      }
+      if (std::isfinite(prior_sum) && prior_sum > 0.0f) {
+        const float inv_sum = 1.0f / prior_sum;
+        for (size_t i = 0; i < edge_count; ++i) {
+          retempered_priors[i] *= inv_sum;
+        }
+      } else {
+        is_prior_retempered = false;
+      }
+    } else {
+      is_prior_retempered = false;
+    }
+  }
+  const auto base_prior = [&](size_t index) -> float {
+    return is_prior_retempered ? retempered_priors[index]
+                               : static_cast<float>(edges[index].prior);
+  };
+
   // Match dag_classic: use completed visits only for `puct_mult` and
   // `visited_policy`. Safe because unvisited edges cap `in_flight` at 1.
   uint64_t completed_children_visits = 0;
@@ -292,7 +345,7 @@ void PuctPolicy<Self>::PickEdgesForBatch(
     const uint32_t visits = tried[i].stats.visits;
     if (visits > 0) {
       completed_children_visits += visits;
-      visited_policy += static_cast<float>(edges[i].prior);
+      visited_policy += base_prior(i);
       if (!IsProvenLoss(tried[i].stats, params)) {
         const float q = StickyQ(tried[i].stats, params);
         if (visits > leader_visits_count ||
@@ -326,7 +379,7 @@ void PuctPolicy<Self>::PickEdgesForBatch(
             damp.floor +
             (1.0f - damp.floor) *
                 FastExp(std::max(-20.0f, -damp.beta * ramp * dq_eff));
-        damped_mass += static_cast<float>(edges[i].prior) * (1.0f - mult);
+        damped_mass += base_prior(i) * (1.0f - mult);
         if (!is_prior_damped) {
           std::fill_n(edge_prior_scale.begin(), tried_count, 1.0f);
           is_prior_damped = true;
@@ -345,10 +398,13 @@ void PuctPolicy<Self>::PickEdgesForBatch(
     }
   }
 
-  const float cpuct =
+  float cpuct =
       params.cpuct +
       params.cpuct_factor *
           std::log((stats.visits + params.cpuct_base) / params.cpuct_base);
+  if (is_opponent_turn && params.opponent_cpuct_scale != 1.0f) {
+    cpuct *= params.opponent_cpuct_scale;
+  }
   const float puct_mult =
       cpuct * std::sqrt(static_cast<float>(
                   std::max<uint64_t>(1, completed_children_visits)));
@@ -391,7 +447,7 @@ void PuctPolicy<Self>::PickEdgesForBatch(
   std::array<uint8_t, kMaxEdges> edge_pick_index;
 
   const auto effective_prior = [&](size_t index) -> float {
-    const float prior = static_cast<float>(edges[index].prior);
+    const float prior = base_prior(index);
     return (is_prior_damped && index < tried_count)
                ? prior * edge_prior_scale[index]
                : prior;

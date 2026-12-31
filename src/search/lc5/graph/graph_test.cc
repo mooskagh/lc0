@@ -97,7 +97,8 @@ BatchSelectResult SelectForBatch(Graph& graph, NodeKey key,
   int max_limit = std::numeric_limits<int>::max();
   return graph.SelectEdgesForBatch(key, params, is_stop_at_proven,
                                    /*incoming_edge_stats=*/std::nullopt,
-                                   std::numeric_limits<uint64_t>::max(), visits,
+                                   std::numeric_limits<uint64_t>::max(),
+                                   /*is_opponent_turn=*/false, visits,
                                    max_limit, picks);
 }
 
@@ -1056,7 +1057,7 @@ TEST(Lc5GraphTest, NonPrefixEdgeReservationExpandsTriedCleanly) {
     static void PickEdgesForBatch(
         const Node<NonPrefixPolicy>& node, const Params& /*params*/,
         int /*visits_to_distribute*/, int& /*max_limit_io*/,
-        uint64_t /*remaining_playouts*/,
+        uint64_t /*remaining_playouts*/, bool /*is_opponent_turn*/,
         std::vector<lc5::BatchEdgePick<NonPrefixPolicy>>& picks_out) {
       picks_out.clear();
       picks_out.push_back({.edge_index = 2,
@@ -1090,6 +1091,7 @@ TEST(Lc5GraphTest, NonPrefixEdgeReservationExpandsTriedCleanly) {
       graph.SelectEdgesForBatch(key, TestParams(), /*is_stop_at_proven=*/false,
                                 /*incoming_edge_stats=*/std::nullopt,
                                 std::numeric_limits<uint64_t>::max(),
+                                /*is_opponent_turn=*/false,
                                 /*visits_to_distribute=*/1, max_limit, picks);
   ASSERT_EQ(sel.status, lc5::BatchSelectResult<NonPrefixPolicy>::kEdgesPicked);
   ASSERT_EQ(picks.size(), 1u);
@@ -1155,7 +1157,7 @@ TEST(Lc5GraphTest, CustomNonValueStatsPolicyWorksWithGameGraph) {
     static void PickEdgesForBatch(
         const Node<CustomPolicy>& node, const Params& /*params*/,
         int visits_to_distribute, int& /*max_limit_io*/,
-        uint64_t /*remaining_playouts*/,
+        uint64_t /*remaining_playouts*/, bool /*is_opponent_turn*/,
         std::vector<lc5::BatchEdgePick<CustomPolicy>>& picks_out) {
       picks_out.clear();
       const auto tried = node.tried();
@@ -1203,7 +1205,7 @@ TEST(Lc5GraphTest, CustomNonValueStatsPolicyWorksWithGameGraph) {
   int max_limit = 10;
   ASSERT_EQ(graph
                 .SelectEdgesForBatch(pinned_key, {}, false, std::nullopt, 100,
-                                     3, max_limit, picks)
+                                     false, 3, max_limit, picks)
                 .status,
             lc5::BatchSelectResult<CustomPolicy>::kEdgesPicked);
   ASSERT_EQ(picks.size(), 1u);
@@ -1216,7 +1218,7 @@ TEST(Lc5GraphTest, CustomNonValueStatsPolicyWorksWithGameGraph) {
   // collision without changing `in_flight`.
   ASSERT_EQ(graph
                 .SelectEdgesForBatch(pinned_key, {}, false, std::nullopt, 100,
-                                     3, max_limit, picks)
+                                     false, 3, max_limit, picks)
                 .status,
             lc5::BatchSelectResult<CustomPolicy>::kEdgesPicked);
   ASSERT_EQ(picks.size(), 1u);
@@ -1226,7 +1228,7 @@ TEST(Lc5GraphTest, CustomNonValueStatsPolicyWorksWithGameGraph) {
 
   // Terminal selection updates the leaf in place and returns its custom backup.
   const auto term_sel = graph.SelectEdgesForBatch(
-      terminal_key, {}, false, std::nullopt, 100, 1, max_limit, picks);
+      terminal_key, {}, false, std::nullopt, 100, false, 1, max_limit, picks);
   EXPECT_EQ(term_sel.status,
             lc5::BatchSelectResult<CustomPolicy>::kNodeTerminal);
   EXPECT_TRUE(term_sel.backup.is_pin);
@@ -1287,7 +1289,7 @@ TEST(Lc5GraphTest, SelectEdgesForBatchReturnsDivergedWithoutReserving) {
   ASSERT_EQ(graph
                 .SelectEdgesForBatch(key, TestParams(),
                                      /*is_stop_at_proven=*/false, std::nullopt,
-                                     100, 1, max_limit, picks)
+                                     100, false, 1, max_limit, picks)
                 .status,
             lc5::BatchSelectResult<DivergingPolicy>::kEdgesPicked);
   graph.BackupThroughEdgeByIndex(
@@ -1295,8 +1297,8 @@ TEST(Lc5GraphTest, SelectEdgesForBatchReturnsDivergedWithoutReserving) {
 
   // No incoming edge stats -> skips divergence check and reserves normally.
   const auto without_incoming = graph.SelectEdgesForBatch(
-      key, TestParams(), /*is_stop_at_proven=*/false, std::nullopt, 100, 1,
-      max_limit, picks);
+      key, TestParams(), /*is_stop_at_proven=*/false, std::nullopt, 100, false,
+      1, max_limit, picks);
   ASSERT_EQ(without_incoming.status,
             lc5::BatchSelectResult<DivergingPolicy>::kEdgesPicked);
   graph.ReleaseEdgeInFlight(key, picks[0].edge_index, 1);
@@ -1304,7 +1306,7 @@ TEST(Lc5GraphTest, SelectEdgesForBatchReturnsDivergedWithoutReserving) {
   // Matching incoming edge stats -> not diverged, reserves normally.
   const ValueStats matching{.visits = 2, .q = 0.6f, .d = 0.2f, .m = 10.0f};
   const auto matched = graph.SelectEdgesForBatch(
-      key, TestParams(), /*is_stop_at_proven=*/false, matching, 100, 1,
+      key, TestParams(), /*is_stop_at_proven=*/false, matching, 100, false, 1,
       max_limit, picks);
   ASSERT_EQ(matched.status,
             lc5::BatchSelectResult<DivergingPolicy>::kEdgesPicked);
@@ -1314,8 +1316,8 @@ TEST(Lc5GraphTest, SelectEdgesForBatchReturnsDivergedWithoutReserving) {
   // leaves reservations untouched.
   const ValueStats stale{.visits = 1, .q = 0.0f, .d = 0.0f, .m = 5.0f};
   const auto diverged = graph.SelectEdgesForBatch(
-      key, TestParams(), /*is_stop_at_proven=*/false, stale, 100, 1, max_limit,
-      picks);
+      key, TestParams(), /*is_stop_at_proven=*/false, stale, 100, false, 1,
+      max_limit, picks);
   EXPECT_EQ(diverged.status,
             lc5::BatchSelectResult<DivergingPolicy>::kNodeDiverged);
   EXPECT_FLOAT_EQ(diverged.backup.value.q, -0.6f);
@@ -1330,7 +1332,7 @@ TEST(Lc5GraphTest, SelectEdgesForBatchAppliesMixedMultiEdgeReservations) {
     static void PickEdgesForBatch(
         const Node<MixedPicksPolicy>& node, const Params& /*params*/,
         int visits_to_distribute, int& /*max_limit_io*/,
-        uint64_t /*remaining_playouts*/,
+        uint64_t /*remaining_playouts*/, bool /*is_opponent_turn*/,
         std::vector<lc5::BatchEdgePick<MixedPicksPolicy>>& picks_out) {
       picks_out.clear();
       if (visits_to_distribute == 1) {
@@ -1391,7 +1393,7 @@ TEST(Lc5GraphTest, SelectEdgesForBatchAppliesMixedMultiEdgeReservations) {
   for (int i = 0; i < 3; ++i) {
     ASSERT_EQ(graph
                   .SelectEdgesForBatch(key, TestParams(), false, std::nullopt,
-                                       100, 1, max_limit, picks)
+                                       100, false, 1, max_limit, picks)
                   .status,
               lc5::BatchSelectResult<MixedPicksPolicy>::kEdgesPicked);
   }
@@ -1402,7 +1404,7 @@ TEST(Lc5GraphTest, SelectEdgesForBatchAppliesMixedMultiEdgeReservations) {
   // Trigger the mixed 4-edge batch pick.
   ASSERT_EQ(graph
                 .SelectEdgesForBatch(key, TestParams(), false, std::nullopt,
-                                     100, 14, max_limit, picks)
+                                     100, false, 14, max_limit, picks)
                 .status,
             lc5::BatchSelectResult<MixedPicksPolicy>::kEdgesPicked);
   ASSERT_EQ(picks.size(), 4u);

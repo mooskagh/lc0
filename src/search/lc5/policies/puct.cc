@@ -98,6 +98,15 @@ const OptionId kPriorDampFloor{
     "prior-damp-floor", "PriorDampFloor",
     "Minimum multiplier applied to a damped child prior so exploration is "
     "never hard-zeroed."};
+const OptionId kOpponentCpuctScale{
+    "opponent-cpuct-scale", "OpponentCPuctScale",
+    "Multiplier applied to PUCT cpuct at opponent-to-move nodes only. "
+    "Set to 1.0 for symmetric exploration."};
+const OptionId kOpponentPolicyTempRatio{
+    "opponent-policy-temp-ratio", "OpponentPolicyTempRatio",
+    "Relative policy softmax temperature applied on the fly at "
+    "opponent-to-move nodes only (>1 flattens opponent priors, <1 sharpens "
+    "them). Set to 1.0 for symmetric priors."};
 
 }  // namespace
 
@@ -130,6 +139,10 @@ void PuctParams::Populate(OptionsParser* options) {
   options->Add<IntOption>(kPriorDampMinVisits, 1, 10000) = pd.min_visits;
   options->Add<FloatOption>(kPriorDampRampK, 0.0f, 10000.0f) = pd.ramp_k;
   options->Add<FloatOption>(kPriorDampFloor, 0.0f, 1.0f) = pd.floor;
+  options->Add<FloatOption>(kOpponentCpuctScale, 0.1f, 10.0f) =
+      defaults.opponent_cpuct_scale;
+  options->Add<FloatOption>(kOpponentPolicyTempRatio, 0.1f, 10.0f) =
+      defaults.opponent_policy_temp_ratio;
 }
 
 PuctParams PuctParams::FromOptions(const OptionsDict& options,
@@ -158,7 +171,10 @@ PuctParams PuctParams::FromOptions(const OptionsDict& options,
           .margin = options.Get<float>(kPriorDampMargin),
           .min_visits = options.Get<int>(kPriorDampMinVisits),
           .ramp_k = options.Get<float>(kPriorDampRampK),
-          .floor = options.Get<float>(kPriorDampFloor)}};
+          .floor = options.Get<float>(kPriorDampFloor)},
+      .opponent_cpuct_scale = options.Get<float>(kOpponentCpuctScale),
+      .opponent_policy_temp_ratio =
+          options.Get<float>(kOpponentPolicyTempRatio)};
 }
 
 float PuctParams::MovesLeft::Utility(float child_m, float node_m,

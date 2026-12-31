@@ -145,11 +145,13 @@ VisitOrigin StartOrigin(int history_key_length = 7) {
 
 size_t PickOneEdge(
     const Node& node, const PuctParams& params,
-    uint64_t remaining_playouts = std::numeric_limits<uint64_t>::max()) {
+    uint64_t remaining_playouts = std::numeric_limits<uint64_t>::max(),
+    bool is_opponent_turn = false) {
   std::vector<TestPolicy::BatchEdgePick> picks;
   int max_limit = std::numeric_limits<int>::max();
   TestPolicy::PickEdgesForBatch(node, params, /*visits_to_distribute=*/1,
-                                max_limit, remaining_playouts, picks);
+                                max_limit, remaining_playouts, is_opponent_turn,
+                                picks);
   EXPECT_EQ(picks.size(), 1u);
   return picks[0].edge_index;
 }
@@ -279,6 +281,8 @@ TEST(Lc5PuctTest, OptionDefaultsMatchParams) {
   EXPECT_EQ(params.prior_damping.min_visits, defaults.prior_damping.min_visits);
   EXPECT_EQ(params.prior_damping.ramp_k, defaults.prior_damping.ramp_k);
   EXPECT_EQ(params.prior_damping.floor, defaults.prior_damping.floor);
+  EXPECT_EQ(params.opponent_cpuct_scale, 1.0f);
+  EXPECT_EQ(params.opponent_policy_temp_ratio, 1.0f);
 }
 
 TEST(Lc5PuctTest, OptionsReachParams) {
@@ -294,6 +298,8 @@ TEST(Lc5PuctTest, OptionsReachParams) {
   parser.SetUciOption("PriorDampMinVisits", "16");
   parser.SetUciOption("PriorDampRampK", "32");
   parser.SetUciOption("PriorDampFloor", "0.1");
+  parser.SetUciOption("OpponentCPuctScale", "1.35");
+  parser.SetUciOption("OpponentPolicyTempRatio", "1.25");
   const auto params = PuctParams::FromOptions(parser.GetOptionsDict(), kMlh);
   EXPECT_EQ(params.cpuct, 3.0f);
   EXPECT_EQ(params.fpu_strategy, FpuStrategy::kAbsolute);
@@ -305,6 +311,8 @@ TEST(Lc5PuctTest, OptionsReachParams) {
   EXPECT_EQ(params.prior_damping.min_visits, 16);
   EXPECT_EQ(params.prior_damping.ramp_k, 32.0f);
   EXPECT_EQ(params.prior_damping.floor, 0.1f);
+  EXPECT_FLOAT_EQ(params.opponent_cpuct_scale, 1.35f);
+  EXPECT_FLOAT_EQ(params.opponent_policy_temp_ratio, 1.25f);
   // Without a moves-left head the option has no effect.
   EXPECT_FALSE(
       PuctParams::FromOptions(parser.GetOptionsDict(), MakeAttributes(false))
@@ -1664,7 +1672,7 @@ TEST(Lc5PuctTest, PickEdgesForBatchCapsUnvisitedInFlightAndUsesCompletedStats) {
   int max_limit = 500;
   TestPolicy::PickEdgesForBatch(node, params, /*visits_to_distribute=*/20,
                                 max_limit, std::numeric_limits<uint64_t>::max(),
-                                picks);
+                                /*is_opponent_turn=*/false, picks);
   ASSERT_EQ(picks.size(), 1u);
   EXPECT_EQ(picks[0].edge_index, 0u);
   EXPECT_EQ(picks[0].visit_count, 20);
@@ -1685,7 +1693,7 @@ TEST(Lc5PuctTest, PickEdgesForBatchCapsUnvisitedInFlightAndUsesCompletedStats) {
   max_limit = 500;
   TestPolicy::PickEdgesForBatch(node, params, /*visits_to_distribute=*/20,
                                 max_limit, std::numeric_limits<uint64_t>::max(),
-                                picks);
+                                /*is_opponent_turn=*/false, picks);
   ASSERT_EQ(picks.size(), 1u);
   EXPECT_EQ(picks[0].edge_index, 0u);
   EXPECT_EQ(picks[0].visit_count, 20);
@@ -2873,7 +2881,7 @@ TEST(Lc5PuctTest, PriorDampingRenormalizesSiblingsAboveMinVisitsNotUntried) {
   TestPolicy::PickEdgesForBatch(node, baseline, /*visits_to_distribute=*/10,
                                 baseline_limit,
                                 std::numeric_limits<uint64_t>::max(),
-                                baseline_picks);
+                                /*is_opponent_turn=*/false, baseline_picks);
   ASSERT_EQ(baseline_picks.size(), 1u);
   EXPECT_EQ(baseline_picks[0].edge_index, 1u);
   EXPECT_EQ(baseline_picks[0].visit_count, 10);
@@ -2885,7 +2893,7 @@ TEST(Lc5PuctTest, PriorDampingRenormalizesSiblingsAboveMinVisitsNotUntried) {
   TestPolicy::PickEdgesForBatch(node, params, /*visits_to_distribute=*/10,
                                 damped_limit,
                                 std::numeric_limits<uint64_t>::max(),
-                                damped_picks);
+                                /*is_opponent_turn=*/false, damped_picks);
   EXPECT_TRUE(absl::c_any_of(damped_picks, [](const auto& p) {
     return p.edge_index == 1u && p.visit_count > 0;
   }));
@@ -2961,6 +2969,277 @@ TEST(Lc5PuctTest, PriorDampingLeaderBreaksEqualVisitTiesByHigherStickyQ) {
   PuctParams enabled = disabled;
   enabled.prior_damping.beta = 8.0f;
   EXPECT_EQ(PickOneEdge(node, enabled), 1u);
+}
+
+TEST(Lc5PuctTest, OpponentCPuctScaleAffectsOpponentNodesOnly) {
+  // Edge 0 (p=0.5, n=1, Q=0.40) vs untried edge 1 (p=0.4, fpu=0.0).
+  // With cpuct=1.0, sqrt(1)=1: edge 0 scores 0.40 + 0.5/2 = 0.65,
+  // edge 1 scores 0.0 + 0.4 = 0.40 -> picks 0.
+  // With cpuct=3.0: edge 0 scores 0.40 + 1.5/2 = 1.15,
+  // edge 1 scores 0.0 + 1.2 = 1.20 -> flips to 1.
+  const Node node = MakeNode(
+      {.visits = 2, .q = 0.0f},
+      {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.4f), MakeEdge(kFileC, 0.1f)},
+      {{.visits = 1, .q = 0.40f}});
+
+  PuctParams base = TestParams();
+  base.cpuct = 1.0f;
+  base.prior_damping.beta = 0.0f;
+
+  // Defaults (1.0 / 1.0) are identical for own and opponent turns.
+  EXPECT_EQ(PickOneEdge(node, base, std::numeric_limits<uint64_t>::max(),
+                        /*is_opponent_turn=*/false),
+            0u);
+  EXPECT_EQ(PickOneEdge(node, base, std::numeric_limits<uint64_t>::max(),
+                        /*is_opponent_turn=*/true),
+            0u);
+
+  PuctParams scaled = base;
+  scaled.opponent_cpuct_scale = 3.0f;
+  // Own-to-move node is completely untouched.
+  EXPECT_EQ(PickOneEdge(node, scaled, std::numeric_limits<uint64_t>::max(),
+                        /*is_opponent_turn=*/false),
+            0u);
+  // Opponent-to-move node uses 3x cpuct and flips to edge 1.
+  EXPECT_EQ(PickOneEdge(node, scaled, std::numeric_limits<uint64_t>::max(),
+                        /*is_opponent_turn=*/true),
+            1u);
+}
+
+TEST(Lc5PuctTest, OpponentPolicyTempRatioAffectsOpponentNodesAndNormalizes) {
+  // Edge 0 has high prior (0.90) and low Q (-0.05) with 1 visit;
+  // Edge 1 has low prior (0.05) and is untried (fpu = 0.0).
+  // At ratio=1.0: edge 0 scores -0.05 + 0.90/2 = 0.40; edge 1 scores 0.05 -> 0.
+  // At ratio=3.0 (flattening): p0' ~ 0.654, p1' ~ 0.244, p2' ~ 0.102?
+  // With p={0.90, 0.05, 0.05} and ratio=4.0:
+  //   (0.90/0.90)^0.25 = 1.0, (0.05/0.90)^0.25 = 0.4855 -> sum = 1.971
+  //   p0' = 0.507, p1' = 0.246, p2' = 0.246 (sum = 1.0).
+  //   edge 0 scores -0.05 + 0.507/2 = 0.2035 < edge 1 score 0.246 -> flips to 1!
+  const Node node = MakeNode({.visits = 2, .q = 0.0f},
+                             {MakeEdge(kFileA, 0.90f), MakeEdge(kFileB, 0.05f),
+                              MakeEdge(kFileC, 0.05f)},
+                             {{.visits = 1, .q = -0.05f}});
+
+  PuctParams base = TestParams();
+  base.cpuct = 1.0f;
+  base.prior_damping.beta = 0.0f;
+
+  PuctParams flattened = base;
+  flattened.opponent_policy_temp_ratio = 4.0f;
+
+  // Own-to-move node is completely untouched.
+  EXPECT_EQ(PickOneEdge(node, flattened, std::numeric_limits<uint64_t>::max(),
+                        /*is_opponent_turn=*/false),
+            0u);
+  // Opponent-to-move node flattens priors and flips to edge 1.
+  EXPECT_EQ(PickOneEdge(node, flattened, std::numeric_limits<uint64_t>::max(),
+                        /*is_opponent_turn=*/true),
+            1u);
+
+  // Verify exact equivalence (including sum == 1.0 and visited_policy under FPU
+  // reduction) against a node whose priors are manually pre-retempered.
+  const float ratio = 2.0f;
+  const float inv_temp = 1.0f / ratio;
+  const float raw0 = static_cast<float>(node.edges()[0].prior);
+  const float raw1 = static_cast<float>(node.edges()[1].prior);
+  const float raw2 = static_cast<float>(node.edges()[2].prior);
+  const float w0 = 1.0f;
+  const float w1 = std::pow(raw1 / raw0, inv_temp);
+  const float w2 = std::pow(raw2 / raw0, inv_temp);
+  const float sum = w0 + w1 + w2;
+  EXPECT_NEAR(w0 / sum + w1 / sum + w2 / sum, 1.0f, 1e-6f);
+
+  const Node pre_retempered = MakeNode(
+      {.visits = 2, .q = 0.2f},
+      {MakeEdge(kFileA, w0 / sum), MakeEdge(kFileB, w1 / sum),
+       MakeEdge(kFileC, w2 / sum)},
+      {{.visits = 1, .q = 0.1f}});
+  const Node raw_node = MakeNode(
+      {.visits = 2, .q = 0.2f},
+      {MakeEdge(kFileA, 0.90f), MakeEdge(kFileB, 0.05f),
+       MakeEdge(kFileC, 0.05f)},
+      {{.visits = 1, .q = 0.1f}});
+
+  PuctParams fpu_red = TestParams();
+  fpu_red.cpuct = 1.5f;
+  fpu_red.fpu_strategy = FpuStrategy::kReduction;
+  fpu_red.fpu_value = 0.33f;
+  fpu_red.prior_damping.beta = 0.0f;
+
+  PuctParams fpu_red_opp = fpu_red;
+  fpu_red_opp.opponent_policy_temp_ratio = ratio;
+
+  std::vector<TestPolicy::BatchEdgePick> expected_picks;
+  std::vector<TestPolicy::BatchEdgePick> actual_picks;
+  int expected_limit = std::numeric_limits<int>::max();
+  int actual_limit = std::numeric_limits<int>::max();
+  TestPolicy::PickEdgesForBatch(pre_retempered, fpu_red,
+                                /*visits_to_distribute=*/16, expected_limit,
+                                std::numeric_limits<uint64_t>::max(),
+                                /*is_opponent_turn=*/false, expected_picks);
+  TestPolicy::PickEdgesForBatch(raw_node, fpu_red_opp,
+                                /*visits_to_distribute=*/16, actual_limit,
+                                std::numeric_limits<uint64_t>::max(),
+                                /*is_opponent_turn=*/true, actual_picks);
+  ASSERT_EQ(actual_picks.size(), expected_picks.size());
+  for (size_t i = 0; i < actual_picks.size(); ++i) {
+    EXPECT_EQ(actual_picks[i].edge_index, expected_picks[i].edge_index);
+    EXPECT_EQ(actual_picks[i].visit_count, expected_picks[i].visit_count);
+    EXPECT_EQ(actual_picks[i].kind, expected_picks[i].kind);
+  }
+}
+
+TEST(Lc5PuctTest,
+     OpponentPolicyTempRatioPreservesMonotonicityAndHandlesZeroTinyPriors) {
+  for (const float ratio : {0.5f, 1.5f, 2.0f}) {
+    SCOPED_TRACE(ratio);
+    PuctParams params = TestParams();
+    params.opponent_policy_temp_ratio = ratio;
+
+    // Monotonicity & PreferOnTie across untried edges (including equal priors,
+    // tiny fp16 priors, and zero priors): reserving each picked edge in turn
+    // must walk indices 0, 1, 2, 3, 4 in exact order.
+    Node node = MakeNode({.visits = 1, .q = 0.0f},
+                         {MakeEdge(kFileA, 0.50f), MakeEdge(kFileB, 0.30f),
+                          MakeEdge(kFileC, 0.30f), MakeEdge(kFileD, 1e-6f),
+                          MakeEdge(kFileE, 0.0f)});
+    for (size_t expected = 0; expected < 5; ++expected) {
+      const size_t picked =
+          PickOneEdge(node, params, std::numeric_limits<uint64_t>::max(),
+                      /*is_opponent_turn=*/true);
+      EXPECT_EQ(picked, expected);
+      node.GrowTried(expected + 1);
+      node.ReserveEdge(expected, 1);
+      node.tried_stats(expected) = {.visits = 1, .q = -1.0f};
+    }
+
+    // All-zero priors must fall back safely without NaN/Inf.
+    const Node all_zero = MakeNode(
+        {.visits = 1, .q = 0.0f},
+        {MakeEdge(kFileA, 0.0f), MakeEdge(kFileB, 0.0f),
+         MakeEdge(kFileC, 0.0f)});
+    EXPECT_EQ(PickOneEdge(all_zero, params,
+                          std::numeric_limits<uint64_t>::max(),
+                          /*is_opponent_turn=*/true),
+              0u);
+  }
+}
+
+TEST(Lc5PuctTest, OpponentParanoidPlyParityAndPonderFlip) {
+  // Build a 2-ply chain from startpos:
+  //   ply 0 (root): edge 0 (high Q=0.40, p=0.50, n=1) vs untried edge 1 (p=0.40)
+  //   ply 1 (child of root's edge 0): same setup (edge 0 Q=0.40, p=0.50, n=1;
+  //                                   untried edge 1 p=0.40)
+  // With CPuct=1, FpuStrategy=absolute, FpuValue=0:
+  //   - Own turn (scale 1.0): picks edge 0 (0.40 + 0.25 = 0.65 > 0.40)
+  //   - Opponent turn (scale 3.0): flips to edge 1 (0.40 + 0.75 = 1.15 < 1.20)
+  const auto build_engine = [&](std::string_view opp_cpuct_scale) {
+    OptionsParser parser = MakeOptionsParser(
+        {{"CPuct", "1"},
+         {"CPuctBase", "100"},
+         {"CPuctFactor", "0"},
+         {"FpuStrategy", "absolute"},
+         {"FpuValue", "0"},
+         {"MovesLeft", "false"},
+         {"StickyEndgames", "false"},
+         {"PriorDampBeta", "0"},
+         {"OpponentCPuctScale", opp_cpuct_scale},
+         {"OpponentPolicyTempRatio", "1"},
+         {"HistoryKeyLength", "7"}});
+    auto engine = MakeSearchAlgorithm("puct-dag");
+    engine->Configure(parser.GetOptionsDict(), kMlh);
+    return engine;
+  };
+
+  const auto run_and_get_picked_path = [&](std::string_view opp_cpuct_scale,
+                                           bool is_ponder,
+                                           float root_p0,
+                                           float root_p1) {
+    auto engine = build_engine(opp_cpuct_scale);
+    const VisitOrigin root = StartOrigin();
+    const MoveList root_moves =
+        root.history.Last().GetBoard().GenerateLegalMoves();
+    EXPECT_GE(root_moves.size(), 3u);
+    std::vector<float> root_priors(root_moves.size(), 0.0f);
+    root_priors[0] = root_p0;
+    root_priors[1] = root_p1;
+    root_priors[2] = std::max(0.0f, 1.0f - root_p0 - root_p1);
+    EXPECT_TRUE(SeedNode(*engine, root.key,
+                         {.leaf = {.q = 0.0f},
+                          .moves = root_moves,
+                          .priors = root_priors}));
+
+    // Materialize ply-1 child along root edge 0 with leaf.q = -0.90 (so root
+    // edge 0 gets Q = +0.90).
+    Metrics metrics;
+    const RecordedBatch b0 = GatherOne(*engine, root, metrics);
+    EXPECT_EQ(b0.leaves.size(), 1u);
+    EXPECT_EQ(b0.leaves[0].path.size(), 1u);
+    EXPECT_EQ(b0.leaves[0].path[0].edge_index, 0u);
+    const MoveList ply1_moves = b0.leaves[0].eval.moves;
+    EXPECT_GE(ply1_moves.size(), 3u);
+    std::vector<float> ply1_priors(ply1_moves.size(), 0.0f);
+    ply1_priors[0] = 0.50f;
+    ply1_priors[1] = 0.40f;
+    ply1_priors[2] = 0.10f;
+    EXPECT_TRUE(PublishLeaf(*engine, b0.leaves[0],
+                            {.leaf = {.q = -0.99f},
+                             .moves = ply1_moves,
+                             .priors = ply1_priors},
+                            metrics));
+
+    // Materialize ply-2 child along ply-1 edge 0 with leaf.q = -0.25 (so ply-1
+    // edge 0 gets Q = +0.25, n = 1; ply-1 mean Q = (-0.99 + 0.25)/2 = -0.37,
+    // giving root edge 0 Q = +0.37, n = 2).
+    const RecordedBatch b1 = GatherOne(*engine, root, metrics);
+    EXPECT_EQ(b1.leaves.size(), 1u);
+    EXPECT_EQ(b1.leaves[0].path.size(), 2u);
+    EXPECT_EQ(b1.leaves[0].path[0].edge_index, 0u);
+    EXPECT_EQ(b1.leaves[0].path[1].edge_index, 0u);
+    EXPECT_TRUE(PublishLeafValue(*engine, b1.leaves[0], {.q = -0.25f},
+                                 metrics));
+
+    RecordingLeafSink sink;
+    const BatchGatherConfig config{
+        .target_batch_size = 1,
+        .max_out_of_order_count = 1,
+        .visit_budget_remaining = 1,
+        .is_ponder = is_ponder,
+    };
+    engine->CreateBatchGatherer(root)->GatherBatch(config, sink, metrics);
+    EXPECT_EQ(sink.leaves.size(), 1u);
+    std::vector<uint16_t> edge_indices;
+    if (!sink.leaves.empty()) {
+      for (const PathStep& step : sink.leaves[0].path) {
+        edge_indices.push_back(step.edge_index);
+      }
+    }
+    return edge_indices;
+  };
+
+  // At default 1.0, normal and ponder produce identical paths [0, 0, 0].
+  EXPECT_EQ(run_and_get_picked_path("1", /*is_ponder=*/false, 0.50f, 0.40f),
+            (std::vector<uint16_t>{0, 0, 0}));
+  EXPECT_EQ(run_and_get_picked_path("1", /*is_ponder=*/true, 0.50f, 0.40f),
+            (std::vector<uint16_t>{0, 0, 0}));
+
+  // With OpponentCPuctScale = 3.0 and normal search (is_ponder = false):
+  // ply 0 (own) stays on edge 0; ply 1 (opponent) flips to edge 1 -> [0, 1].
+  EXPECT_EQ(run_and_get_picked_path("3", /*is_ponder=*/false, 0.50f, 0.40f),
+            (std::vector<uint16_t>{0, 1}));
+
+  // With OpponentCPuctScale = 3.0 and ponder (is_ponder = true):
+  // ply 0 flips to opponent turn and picks edge 1 -> [1].
+  EXPECT_EQ(run_and_get_picked_path("3", /*is_ponder=*/true, 0.50f, 0.40f),
+            (std::vector<uint16_t>{1}));
+
+  // When root is strongly dominated by edge 0 (0.95 vs 0.05), both normal and
+  // ponder descend into ply 1: normal sees ply 1 as opponent ([0, 1]), while
+  // ponder flips ply 1 to own turn ([0, 0, 0]).
+  EXPECT_EQ(run_and_get_picked_path("3", /*is_ponder=*/false, 0.95f, 0.05f),
+            (std::vector<uint16_t>{0, 1}));
+  EXPECT_EQ(run_and_get_picked_path("3", /*is_ponder=*/true, 0.95f, 0.05f),
+            (std::vector<uint16_t>{0, 0, 0}));
 }
 
 }  // namespace
