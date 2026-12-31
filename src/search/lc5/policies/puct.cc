@@ -77,6 +77,11 @@ const OptionId kStickyEndgames{
     "Prove wins, draws and losses from terminal positions up the tree and use "
     "them in selection, the move choice, early stopping and mate scores. "
     "Repetition draws are not proven."};
+const OptionId kPriorDampV2{
+    "prior-damp-v2", "PriorDampV2",
+    "Enable uncertainty-gated and refutation-aware PriorDamping v2 "
+    "(minimax-consistent leader with downside-shock release, WDL-LCB "
+    "statistical margin, and contender-only renorm capped at 2.0)."};
 const OptionId kPriorDampBeta{
     "prior-damp-beta", "PriorDampBeta",
     "Exponential prior damping strength for confirmed suboptimal edges whose "
@@ -85,7 +90,14 @@ const OptionId kPriorDampBeta{
 const OptionId kPriorDampMargin{
     "prior-damp-margin", "PriorDampMargin",
     "Dead-zone Q gap below the most-visited sibling within which child priors "
-    "are left completely untouched."};
+    "are left completely untouched (legacy PriorDampV2=false)."};
+const OptionId kPriorDampMarginMin{
+    "prior-damp-margin-min", "PriorDampMarginMin",
+    "Minimum Q dead-zone floor for PriorDampV2 statistical margin."};
+const OptionId kPriorDampMarginZ{
+    "prior-damp-margin-z", "PriorDampMarginZ",
+    "WDL standard-error multiplier for PriorDampV2 statistical margin: "
+    "margin_eff = margin_min + z * sqrt(leader_var/N_leader + child_var/N_child)."};
 const OptionId kPriorDampMinVisits{
     "prior-damp-min-visits", "PriorDampMinVisits",
     "Minimum visit count required on the most-visited sibling (and exceeded "
@@ -110,6 +122,51 @@ const OptionId kImplicitMinimaxLcbZ{
     "implicit-minimax-lcb-z", "ImplicitMinimaxLcbZ",
     "WDL lower-confidence-bound multiplier used to gate eligible children "
     "when selecting the implicit-minimax best reply."};
+const OptionId kImplicitMinimaxShockAlpha{
+    "implicit-minimax-shock-alpha", "ImplicitMinimaxShockAlpha",
+    "Additional implicit-minimax mixing weight surged only on downside "
+    "refutation shock (Q - Q_mm > ImplicitMinimaxShockTau). Set to 0 for "
+    "flat alpha."};
+const OptionId kImplicitMinimaxShockTau{
+    "implicit-minimax-shock-tau", "ImplicitMinimaxShockTau",
+    "Minimum downside shock (Q - Q_mm) required before surging alpha_eff or "
+    "releasing PriorDampV2 on a shocked visit leader."};
+const OptionId kImplicitMinimaxShockScale{
+    "implicit-minimax-shock-scale", "ImplicitMinimaxShockScale",
+    "Downside shock excess above ImplicitMinimaxShockTau at which the shock "
+    "alpha surge reaches full severity."};
+const OptionId kImplicitMinimaxShockN0{
+    "implicit-minimax-shock-n0", "ImplicitMinimaxShockN0",
+    "Visit-count half-saturation constant N0 for the downside-shock maturity "
+    "factor n / (n + N0)."};
+const OptionId kImplicitMinimaxMaxAlpha{
+    "implicit-minimax-max-alpha", "ImplicitMinimaxMaxAlpha",
+    "Upper cap on effective implicit-minimax mixing weight alpha_eff during "
+    "downside shock."};
+const OptionId kImplicitMinimaxRefuteMinVisits{
+    "implicit-minimax-refute-min-visits", "ImplicitMinimaxRefuteMinVisits",
+    "Minimum child visits for the low-visit Z-gated refutation fast-path in "
+    "ComputeNodeMinimaxQ (>= ImplicitMinimaxMinVisits disables)."};
+const OptionId kImplicitMinimaxRefuteZ{
+    "implicit-minimax-refute-z", "ImplicitMinimaxRefuteZ",
+    "Strict WDL LCB z-multiplier required for a low-visit child to enter "
+    "minimax competition via the refutation fast-path."};
+const OptionId kImplicitMinimaxRefuteMargin{
+    "implicit-minimax-refute-margin", "ImplicitMinimaxRefuteMargin",
+    "Margin above node Q that a low-visit child's strict LCB must clear to "
+    "enter minimax competition via the refutation fast-path."};
+const OptionId kImplicitMinimaxRootVeto{
+    "implicit-minimax-root-veto", "ImplicitMinimaxRootVeto",
+    "Allow GetBestMoveIndex to veto a newly refuted visit-leader in favor of "
+    "a vetted rival whose minimax LCB clears the leader's Q_mm."};
+const OptionId kImplicitMinimaxRootVetoDrop{
+    "implicit-minimax-root-veto-drop", "ImplicitMinimaxRootVetoDrop",
+    "Minimum downside drop (Q - Q_mm) on the visit-leader before root "
+    "blunder veto can trigger."};
+const OptionId kImplicitMinimaxRootVetoMargin{
+    "implicit-minimax-root-veto-margin", "ImplicitMinimaxRootVetoMargin",
+    "Minimum margin by which a rival's minimax LCB must beat the refuted "
+    "leader's Q_mm to trigger root blunder veto."};
 
 }  // namespace
 
@@ -137,8 +194,11 @@ void PuctParams::Populate(OptionsParser* options) {
       ml.quadratic_factor;
   options->Add<BoolOption>(kStickyEndgames) = defaults.sticky_endgames;
   const auto& pd = defaults.prior_damping;
+  options->Add<BoolOption>(kPriorDampV2) = pd.is_v2;
   options->Add<FloatOption>(kPriorDampBeta, 0.0f, 50.0f) = pd.beta;
   options->Add<FloatOption>(kPriorDampMargin, 0.0f, 2.0f) = pd.margin;
+  options->Add<FloatOption>(kPriorDampMarginMin, 0.0f, 2.0f) = pd.margin_min;
+  options->Add<FloatOption>(kPriorDampMarginZ, 0.0f, 10.0f) = pd.margin_z;
   options->Add<IntOption>(kPriorDampMinVisits, 1, 10000) = pd.min_visits;
   options->Add<FloatOption>(kPriorDampRampK, 0.0f, 10000.0f) = pd.ramp_k;
   options->Add<FloatOption>(kPriorDampFloor, 0.0f, 1.0f) = pd.floor;
@@ -146,6 +206,25 @@ void PuctParams::Populate(OptionsParser* options) {
   options->Add<FloatOption>(kImplicitMinimaxAlpha, 0.0f, 1.0f) = im.alpha;
   options->Add<IntOption>(kImplicitMinimaxMinVisits, 1, 10000) = im.min_visits;
   options->Add<FloatOption>(kImplicitMinimaxLcbZ, 0.0f, 10.0f) = im.lcb_z;
+  options->Add<FloatOption>(kImplicitMinimaxShockAlpha, 0.0f, 1.0f) =
+      im.shock_alpha;
+  options->Add<FloatOption>(kImplicitMinimaxShockTau, 0.0f, 2.0f) =
+      im.shock_tau;
+  options->Add<FloatOption>(kImplicitMinimaxShockScale, 0.01f, 2.0f) =
+      im.shock_scale;
+  options->Add<IntOption>(kImplicitMinimaxShockN0, 0, 100000) = im.shock_n0;
+  options->Add<FloatOption>(kImplicitMinimaxMaxAlpha, 0.0f, 1.0f) =
+      im.max_alpha;
+  options->Add<IntOption>(kImplicitMinimaxRefuteMinVisits, 1, 10000) =
+      im.refute_min_visits;
+  options->Add<FloatOption>(kImplicitMinimaxRefuteZ, 0.0f, 10.0f) = im.refute_z;
+  options->Add<FloatOption>(kImplicitMinimaxRefuteMargin, 0.0f, 2.0f) =
+      im.refute_margin;
+  options->Add<BoolOption>(kImplicitMinimaxRootVeto) = im.is_root_veto;
+  options->Add<FloatOption>(kImplicitMinimaxRootVetoDrop, 0.0f, 2.0f) =
+      im.root_veto_drop;
+  options->Add<FloatOption>(kImplicitMinimaxRootVetoMargin, 0.0f, 2.0f) =
+      im.root_veto_margin;
 }
 
 PuctParams PuctParams::FromOptions(const OptionsDict& options,
@@ -169,15 +248,31 @@ PuctParams PuctParams::FromOptions(const OptionsDict& options,
            .scaled_factor = options.Get<float>(kMovesLeftScaledFactor),
            .quadratic_factor = options.Get<float>(kMovesLeftQuadraticFactor)},
       .sticky_endgames = options.Get<bool>(kStickyEndgames),
-      .prior_damping = {.beta = options.Get<float>(kPriorDampBeta),
+      .prior_damping = {.is_v2 = options.Get<bool>(kPriorDampV2),
+                        .beta = options.Get<float>(kPriorDampBeta),
                         .margin = options.Get<float>(kPriorDampMargin),
+                        .margin_min = options.Get<float>(kPriorDampMarginMin),
+                        .margin_z = options.Get<float>(kPriorDampMarginZ),
                         .min_visits = options.Get<int>(kPriorDampMinVisits),
                         .ramp_k = options.Get<float>(kPriorDampRampK),
                         .floor = options.Get<float>(kPriorDampFloor)},
       .implicit_minimax = {
           .alpha = options.Get<float>(kImplicitMinimaxAlpha),
           .min_visits = options.Get<int>(kImplicitMinimaxMinVisits),
-          .lcb_z = options.Get<float>(kImplicitMinimaxLcbZ)}};
+          .lcb_z = options.Get<float>(kImplicitMinimaxLcbZ),
+          .shock_alpha = options.Get<float>(kImplicitMinimaxShockAlpha),
+          .shock_tau = options.Get<float>(kImplicitMinimaxShockTau),
+          .shock_scale = options.Get<float>(kImplicitMinimaxShockScale),
+          .shock_n0 = options.Get<int>(kImplicitMinimaxShockN0),
+          .max_alpha = options.Get<float>(kImplicitMinimaxMaxAlpha),
+          .refute_min_visits =
+              options.Get<int>(kImplicitMinimaxRefuteMinVisits),
+          .refute_z = options.Get<float>(kImplicitMinimaxRefuteZ),
+          .refute_margin = options.Get<float>(kImplicitMinimaxRefuteMargin),
+          .is_root_veto = options.Get<bool>(kImplicitMinimaxRootVeto),
+          .root_veto_drop = options.Get<float>(kImplicitMinimaxRootVetoDrop),
+          .root_veto_margin =
+              options.Get<float>(kImplicitMinimaxRootVetoMargin)}};
 }
 
 float PuctParams::MovesLeft::Utility(float child_m, float node_m,

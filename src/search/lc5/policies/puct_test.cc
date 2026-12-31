@@ -2795,6 +2795,7 @@ TEST(Lc5PuctTest, PriorDampingSuppressesConfirmedSuboptimalHighPriorEdge) {
   PuctParams disabled = TestParams();
   disabled.cpuct = 2.0f;
   disabled.fpu_value = -0.5f;
+  disabled.prior_damping.is_v2 = false;
   disabled.prior_damping.beta = 0.0f;
   EXPECT_EQ(PickOneEdge(node, disabled), 0u);
 
@@ -2816,7 +2817,8 @@ TEST(Lc5PuctTest, PriorDampingRespectsDeadZoneMarginAndMinVisits) {
   PuctParams margin_params = TestParams();
   margin_params.cpuct = 0.3f;
   margin_params.fpu_value = -0.5f;
-  margin_params.prior_damping = {.beta = 20.0f,
+  margin_params.prior_damping = {.is_v2 = false,
+                                 .beta = 20.0f,
                                  .margin = 0.08f,
                                  .min_visits = 8,
                                  .ramp_k = 0.0f,
@@ -2838,7 +2840,8 @@ TEST(Lc5PuctTest, PriorDampingRespectsDeadZoneMarginAndMinVisits) {
   PuctParams min_visits_params = TestParams();
   min_visits_params.cpuct = 1.0f;
   min_visits_params.fpu_value = -0.5f;
-  min_visits_params.prior_damping = {.beta = 8.0f,
+  min_visits_params.prior_damping = {.is_v2 = false,
+                                     .beta = 8.0f,
                                      .margin = 0.08f,
                                      .min_visits = 8,
                                      .ramp_k = 0.0f,
@@ -2868,7 +2871,8 @@ TEST(Lc5PuctTest, PriorDampingRenormalizesSiblingsAboveMinVisitsNotUntried) {
   PuctParams params = TestParams();
   params.cpuct = 1.0f;
   params.fpu_value = -0.25f;
-  params.prior_damping = {.beta = 20.0f,
+  params.prior_damping = {.is_v2 = false,
+                          .beta = 20.0f,
                           .margin = 0.05f,
                           .min_visits = 8,
                           .ramp_k = 0.0f,
@@ -2929,6 +2933,7 @@ TEST(Lc5PuctTest, PriorDampingLeaderSkipsProvenLossesUnderStickyEndgames) {
   params.cpuct = 2.0f;
   params.fpu_value = -1.0f;
   params.sticky_endgames = true;
+  params.prior_damping.is_v2 = false;
   params.prior_damping.beta = 8.0f;
 
   PuctParams no_damping = params;
@@ -2965,6 +2970,7 @@ TEST(Lc5PuctTest, PriorDampingLeaderBreaksEqualVisitTiesByHigherStickyQ) {
   PuctParams disabled = TestParams();
   disabled.cpuct = 2.0f;
   disabled.fpu_value = -1.0f;
+  disabled.prior_damping.is_v2 = false;
   disabled.prior_damping.beta = 0.0f;
   EXPECT_EQ(PickOneEdge(node, disabled), 0u);
 
@@ -3378,6 +3384,441 @@ TEST(Lc5PuctTest, ImplicitMinimaxRefreshesTransposedParentOnMinimaxDivergence) {
   engine->FillThinkingInfo(root, info);
   EXPECT_TRUE(info.score.has_value());
   EXPECT_TRUE(info.wdl.has_value());
+}
+
+struct TestMinimaxPolicy : PuctPolicy<TestMinimaxPolicy> {
+  static constexpr bool kSupportsImplicitMinimax = true;
+};
+
+using MinimaxNode = lc5::Node<TestMinimaxPolicy>;
+
+MinimaxNode MakeMinimaxNode(ValueStats stats,
+                            std::initializer_list<LegalEdge> edges,
+                            std::initializer_list<ValueStats> tried = {}) {
+  NodeEval eval;
+  eval.moves.reserve(edges.size());
+  eval.priors.reserve(edges.size());
+  for (const LegalEdge& edge : edges) {
+    eval.moves.push_back(edge.move);
+    eval.priors.push_back(edge.prior);
+  }
+  MinimaxNode node(eval);
+  node.stats = stats;
+  if (tried.size() > 0) {
+    node.GrowTried(tried.size());
+    size_t i = 0;
+    for (const ValueStats& edge_stats : tried) {
+      node.tried_stats(i++) = edge_stats;
+    }
+  }
+  return node;
+}
+
+size_t PickOneMinimaxEdge(
+    const MinimaxNode& node, const PuctParams& params,
+    uint64_t remaining_playouts = std::numeric_limits<uint64_t>::max()) {
+  std::vector<TestMinimaxPolicy::BatchEdgePick> picks;
+  int max_limit = std::numeric_limits<int>::max();
+  TestMinimaxPolicy::PickEdgesForBatch(node, params, /*visits_to_distribute=*/1,
+                                       max_limit, remaining_playouts, picks);
+  EXPECT_EQ(picks.size(), 1u);
+  return picks[0].edge_index;
+}
+
+TEST(Lc5PuctTest, ImplicitMinimaxV2AndPriorDampV2OptionsParseAndLegacyMatches) {
+  OptionsParser parser = MakeOptionsParser({
+      {"ImplicitMinimaxShockAlpha", "0.0"},
+      {"ImplicitMinimaxShockTau", "0.08"},
+      {"ImplicitMinimaxShockScale", "0.30"},
+      {"ImplicitMinimaxShockN0", "128"},
+      {"ImplicitMinimaxMaxAlpha", "0.55"},
+      {"ImplicitMinimaxRefuteMinVisits", "16"},
+      {"ImplicitMinimaxRefuteZ", "3.0"},
+      {"ImplicitMinimaxRefuteMargin", "0.30"},
+      {"ImplicitMinimaxRootVeto", "true"},
+      {"ImplicitMinimaxRootVetoDrop", "0.25"},
+      {"ImplicitMinimaxRootVetoMargin", "0.15"},
+      {"PriorDampV2", "false"},
+      {"PriorDampMarginMin", "0.03"},
+      {"PriorDampMarginZ", "2.0"},
+  });
+  const PuctParams parsed =
+      PuctParams::FromOptions(parser.GetOptionsDict(), kMlh);
+  EXPECT_FLOAT_EQ(parsed.implicit_minimax.shock_alpha, 0.0f);
+  EXPECT_FLOAT_EQ(parsed.implicit_minimax.shock_tau, 0.08f);
+  EXPECT_FLOAT_EQ(parsed.implicit_minimax.shock_scale, 0.30f);
+  EXPECT_EQ(parsed.implicit_minimax.shock_n0, 128);
+  EXPECT_FLOAT_EQ(parsed.implicit_minimax.max_alpha, 0.55f);
+  EXPECT_EQ(parsed.implicit_minimax.refute_min_visits, 16);
+  EXPECT_FLOAT_EQ(parsed.implicit_minimax.refute_z, 3.0f);
+  EXPECT_FLOAT_EQ(parsed.implicit_minimax.refute_margin, 0.30f);
+  EXPECT_TRUE(parsed.implicit_minimax.is_root_veto);
+  EXPECT_FLOAT_EQ(parsed.implicit_minimax.root_veto_drop, 0.25f);
+  EXPECT_FLOAT_EQ(parsed.implicit_minimax.root_veto_margin, 0.15f);
+  EXPECT_FALSE(parsed.prior_damping.is_v2);
+  EXPECT_FLOAT_EQ(parsed.prior_damping.margin_min, 0.03f);
+  EXPECT_FLOAT_EQ(parsed.prior_damping.margin_z, 2.0f);
+
+  // Verify default values match 035 specification.
+  const PuctParams defaults =
+      PuctParams::FromOptions(MakeOptionsParser().GetOptionsDict(), kMlh);
+  EXPECT_FLOAT_EQ(defaults.implicit_minimax.shock_alpha, 0.40f);
+  EXPECT_FLOAT_EQ(defaults.implicit_minimax.shock_tau, 0.06f);
+  EXPECT_FLOAT_EQ(defaults.implicit_minimax.shock_scale, 0.25f);
+  EXPECT_EQ(defaults.implicit_minimax.shock_n0, 64);
+  EXPECT_FLOAT_EQ(defaults.implicit_minimax.max_alpha, 0.60f);
+  EXPECT_EQ(defaults.implicit_minimax.refute_min_visits, 4);
+  EXPECT_FLOAT_EQ(defaults.implicit_minimax.refute_z, 2.5f);
+  EXPECT_FLOAT_EQ(defaults.implicit_minimax.refute_margin, 0.25f);
+  EXPECT_FALSE(defaults.implicit_minimax.is_root_veto);
+  EXPECT_FLOAT_EQ(defaults.implicit_minimax.root_veto_drop, 0.20f);
+  EXPECT_FLOAT_EQ(defaults.implicit_minimax.root_veto_margin, 0.12f);
+  EXPECT_TRUE(defaults.prior_damping.is_v2);
+  EXPECT_FLOAT_EQ(defaults.prior_damping.margin_min, 0.02f);
+  EXPECT_FLOAT_EQ(defaults.prior_damping.margin_z, 1.5f);
+}
+
+TEST(Lc5PuctTest, ImplicitMinimaxShockAlphaSurgesOnDownsideNeverOnUpside) {
+  // 1. Downside refutation shock:
+  //    Edge 0: N=500, Q=+0.25, Q_mm=-0.75 (shock = 1.00 >> tau = 0.06)
+  //    Edge 1: N=500, Q=+0.05, Q_mm=+0.05 (quiet)
+  //    Flat alpha=0.10 gives Edge 0 u = 0.15 > 0.05 -> picks Edge 0.
+  //    Shock alpha=0.40 surges alpha_eff to ~0.455 -> Edge 0 u ~ -0.205 < 0.05
+  //    -> pivots to Edge 1.
+  ValueStats shocked_edge{.visits = 500, .q = 0.25f, .d = 0.20f};
+  shocked_edge.SetMinimaxQ(-0.75f);
+  ValueStats quiet_edge{.visits = 500, .q = 0.05f, .d = 0.40f};
+  quiet_edge.SetMinimaxQ(0.05f);
+  const MinimaxNode downside_node = MakeMinimaxNode(
+      {.visits = 1001, .q = 0.15f},
+      {MakeEdge(kFileA, 0.50f), MakeEdge(kFileB, 0.50f)},
+      {shocked_edge, quiet_edge});
+
+  PuctParams flat_params = TestParams();
+  flat_params.cpuct = 0.1f;
+  flat_params.fpu_value = -1.0f;
+  flat_params.prior_damping.beta = 0.0f;
+  flat_params.implicit_minimax.alpha = 0.10f;
+  flat_params.implicit_minimax.shock_alpha = 0.0f;
+  EXPECT_EQ(PickOneMinimaxEdge(downside_node, flat_params), 0u);
+
+  PuctParams shock_params = flat_params;
+  shock_params.implicit_minimax.shock_alpha = 0.40f;
+  EXPECT_EQ(PickOneMinimaxEdge(downside_node, shock_params), 1u);
+
+  // 2. Optimistic upside (m_e > q_e):
+  //    Edge 0: N=500, Q=-0.10, Q_mm=+0.90 (upside diff = +1.00)
+  //    Edge 1: N=500, Q=+0.05, Q_mm=+0.05
+  //    Flat alpha=0.10 gives Edge 0 u = 0.00 < 0.05 -> picks Edge 1.
+  //    Shock alpha=0.40 MUST NOT surge on upside -> Edge 0 stays at u = 0.00
+  //    and still picks Edge 1 (never chases the upside mirage).
+  ValueStats upside_edge{.visits = 500, .q = -0.10f, .d = 0.20f};
+  upside_edge.SetMinimaxQ(0.90f);
+  const MinimaxNode upside_node = MakeMinimaxNode(
+      {.visits = 1001, .q = 0.0f},
+      {MakeEdge(kFileA, 0.50f), MakeEdge(kFileB, 0.50f)},
+      {upside_edge, quiet_edge});
+
+  EXPECT_EQ(PickOneMinimaxEdge(upside_node, flat_params), 1u);
+  EXPECT_EQ(PickOneMinimaxEdge(upside_node, shock_params), 1u);
+
+  // 3. Quiet node within tau_shock (q - mm_q = 0.05 <= 0.06):
+  //    Edge 0 keeps alpha_eff == alpha_base (0.10), so flat and shock agree.
+  ValueStats mild_edge{.visits = 500, .q = 0.10f, .d = 0.40f};
+  mild_edge.SetMinimaxQ(0.05f);
+  const MinimaxNode quiet_node = MakeMinimaxNode(
+      {.visits = 1001, .q = 0.08f},
+      {MakeEdge(kFileA, 0.50f), MakeEdge(kFileB, 0.50f)},
+      {mild_edge, quiet_edge});
+  EXPECT_EQ(PickOneMinimaxEdge(quiet_node, flat_params), 0u);
+  EXPECT_EQ(PickOneMinimaxEdge(quiet_node, shock_params), 0u);
+}
+
+TEST(Lc5PuctTest, ImplicitMinimaxRefuteFastPathPropagatesKillerBlocksNoise) {
+  // 2-ply PuctDag test through the public SearchAlgorithm API:
+  //   root (White): move_a -> child_a (Black), move_b -> child_b (White -0.30)
+  //   child_a (Black): reply_quiet -> Black +0.10, D=0.40 (80 visits),
+  //                    reply_second -> 4 visits either:
+  //                      (killer) Black +0.95, D=0.02 -> lcb(2.5)=+0.60 > +0.35
+  //                      (noise)  Black +0.15, D=0.40 -> lcb(2.5)=-0.80 <= +0.35
+  // With refute_min_visits=4, the 4-visit killer propagates Q_mm=+0.95 (White
+  // -0.95) and pivots root to move_b, whereas with refute_min_visits=16
+  // (disabled) or with the 4-visit +0.05 noise reply, root stays on move_a.
+  const auto run_fast_path = [](std::string_view refute_min_visits_str,
+                                float second_q, float second_d) {
+    OptionsParser parser =
+        MakeOptionsParser({{"CPuct", "0.02"},
+                           {"CPuctBase", "100"},
+                           {"CPuctFactor", "0"},
+                           {"FpuStrategy", "absolute"},
+                           {"FpuValue", "0.0"},
+                           {"MovesLeft", "false"},
+                           {"StickyEndgames", "false"},
+                           {"PriorDampBeta", "0"},
+                           {"ImplicitMinimaxAlpha", "0.35"},
+                           {"ImplicitMinimaxShockAlpha", "0.0"},
+                           {"ImplicitMinimaxMinVisits", "16"},
+                           {"ImplicitMinimaxLcbZ", "0.0"},
+                           {"ImplicitMinimaxRefuteMinVisits",
+                            refute_min_visits_str},
+                           {"ImplicitMinimaxRefuteZ", "2.5"},
+                           {"ImplicitMinimaxRefuteMargin", "0.25"},
+                           {"HistoryKeyLength", "7"}});
+    auto engine = MakeSearchAlgorithm("puct-dag");
+    engine->Configure(parser.GetOptionsDict(), kMlh);
+
+    const VisitOrigin root = StartOrigin(/*history_key_length=*/7);
+    const Move move_a = Move::White({kFileE, kRank2}, {kFileE, kRank4});
+    const Move move_b = Move::White({kFileD, kRank2}, {kFileD, kRank4});
+
+    PositionHistory child_a_h = root.history;
+    child_a_h.Append(move_a);
+    const NodeKey child_a_key = MakeNodeKey(child_a_h, 7);
+    const VisitOrigin child_a_origin{.key = child_a_key, .history = child_a_h};
+    auto child_a_legal = child_a_h.Last().GetBoard().GenerateLegalMoves();
+    absl::c_sort(child_a_legal,
+                 [](Move a, Move b) { return a.raw_data() < b.raw_data(); });
+    const Move reply_quiet = child_a_legal[0];
+    const Move reply_second = child_a_legal[1];
+
+    PositionHistory child_b_h = root.history;
+    child_b_h.Append(move_b);
+    const NodeKey child_b_key = MakeNodeKey(child_b_h, 7);
+    const Move child_b_reply =
+        child_b_h.Last().GetBoard().GenerateLegalMoves()[0];
+
+    EXPECT_TRUE(SeedNode(*engine, root.key,
+                         {.leaf = {.q = -0.10f, .d = 0.4f, .m = 30.0f},
+                          .moves = {move_a, move_b},
+                          .priors = {0.51f, 0.49f}}));
+    EXPECT_TRUE(SeedNode(*engine, child_a_key,
+                         {.leaf = {.q = 0.10f, .d = 0.4f, .m = 29.0f},
+                          .moves = {reply_quiet, reply_second},
+                          .priors = {0.51f, 0.49f}}));
+    EXPECT_TRUE(SeedNode(*engine, child_b_key,
+                         {.leaf = {.q = 0.30f, .d = 0.4f, .m = 29.0f},
+                          .moves = {child_b_reply},
+                          .priors = {1.0f}}));
+
+    Metrics metrics;
+    for (int i = 0; i < 6; ++i) {
+      const auto batch = GatherOne(*engine, root, metrics);
+      if (batch.leaves.empty()) continue;
+      const auto& leaf = batch.leaves[0];
+      const float white_q = (leaf.path[0].move == move_a) ? -0.10f : -0.30f;
+      EXPECT_TRUE(PublishLeafValue(
+          *engine, leaf,
+          ValueForLeafDepth({.q = white_q, .d = 0.4f, .m = 28.0f},
+                            leaf.path.size()),
+          metrics));
+    }
+
+    int second_visits_count = 0;
+    for (int i = 0; i < 200 && second_visits_count < 4; ++i) {
+      const auto batch = GatherOne(*engine, child_a_origin, metrics);
+      if (batch.leaves.empty()) continue;
+      const auto& leaf = batch.leaves[0];
+      const bool is_second = leaf.path[0].move == reply_second;
+      if (is_second) ++second_visits_count;
+      EXPECT_TRUE(PublishLeafValue(
+          *engine, leaf,
+          ValueForLeafDepth({.q = is_second ? second_q : 0.10f,
+                             .d = is_second ? second_d : 0.40f,
+                             .m = 28.0f},
+                            leaf.path.size()),
+          metrics));
+    }
+    EXPECT_EQ(second_visits_count, 4);
+
+    for (int i = 0; i < 8; ++i) {
+      const auto batch = GatherOne(*engine, root, metrics);
+      if (!batch.leaves.empty()) {
+        const Move picked = batch.leaves[0].path[0].move;
+        engine->CancelPath(batch.leaves[0].path);
+        return picked;
+      }
+    }
+    ADD_FAILURE() << "Expected root gather to select a leaf";
+    return move_a;
+  };
+
+  const Move move_a = Move::White({kFileE, kRank2}, {kFileE, kRank4});
+  const Move move_b = Move::White({kFileD, kRank2}, {kFileD, kRank4});
+
+  // 4-visit killer propagates with refute_min_visits=4, blocked at 16.
+  EXPECT_EQ(run_fast_path("16", /*second_q=*/0.95f, /*second_d=*/0.02f),
+            move_a);
+  EXPECT_EQ(run_fast_path("4", /*second_q=*/0.95f, /*second_d=*/0.02f), move_b);
+
+  // 4-visit +0.05 noise is blocked even with refute_min_visits=4.
+  EXPECT_EQ(run_fast_path("4", /*second_q=*/0.15f, /*second_d=*/0.40f), move_a);
+}
+
+TEST(Lc5PuctTest, PriorDampV2ProtectsLowNSacrificeAndDampsHighNLemon) {
+  // 1. Low-N sharp sacrifice:
+  //    Edge 0 (sacrifice): N=30, Q=0.00, D=0.10, p=0.80
+  //    Edge 1 (leader):    N=500, Q=0.15, D=0.20, p=0.20
+  //    Gap = 0.15. Legacy margin=0.08 damps Edge 0 -> picks Edge 1.
+  //    V2 margin_eff = 0.02 + 1.5*sqrt(0.7775/500 + 0.90/30) = 0.286 > 0.15
+  //    -> protects Edge 0 so PUCT keeps exploring the sacrifice!
+  const Node sacrifice_node = MakeNode(
+      {.visits = 531, .q = 0.14f},
+      {MakeEdge(kFileA, 0.80f), MakeEdge(kFileB, 0.20f)},
+      {{.visits = 30, .q = 0.00f, .d = 0.10f},
+       {.visits = 500, .q = 0.15f, .d = 0.20f}});
+
+  PuctParams legacy_params = TestParams();
+  legacy_params.cpuct = 0.35f;
+  legacy_params.fpu_value = -1.0f;
+  legacy_params.prior_damping = {.is_v2 = false,
+                                 .beta = 40.0f,
+                                 .margin = 0.08f,
+                                 .margin_min = 0.02f,
+                                 .margin_z = 1.5f,
+                                 .min_visits = 8,
+                                 .ramp_k = 0.0f,
+                                 .floor = 0.05f};
+  PuctParams v2_params = legacy_params;
+  v2_params.prior_damping.is_v2 = true;
+
+  EXPECT_EQ(PickOneEdge(sacrifice_node, legacy_params), 1u);
+  EXPECT_EQ(PickOneEdge(sacrifice_node, v2_params), 0u);
+
+  // 2. High-N 9-sigma lemon:
+  //    Edge 0 (lemon):  N=5000, Q=0.085, D=0.50, p=0.80
+  //    Edge 1 (leader): N=20000, Q=0.150, D=0.50, p=0.20
+  //    Gap = 0.065. Legacy margin=0.08 > 0.065 leaves Edge 0 untouched ->
+  //    picks Edge 0. V2 margin_eff ~ 0.037 < 0.065 damps Edge 0 -> picks
+  //    Edge 1!
+  const Node lemon_node = MakeNode(
+      {.visits = 25001, .q = 0.137f},
+      {MakeEdge(kFileA, 0.80f), MakeEdge(kFileB, 0.20f)},
+      {{.visits = 5000, .q = 0.085f, .d = 0.50f},
+       {.visits = 20000, .q = 0.150f, .d = 0.50f}});
+
+  legacy_params.cpuct = 3.0f;
+  v2_params.cpuct = 3.0f;
+  EXPECT_EQ(PickOneEdge(lemon_node, legacy_params), 0u);
+  EXPECT_EQ(PickOneEdge(lemon_node, v2_params), 1u);
+}
+
+TEST(Lc5PuctTest, PriorDampV2NeverRenormsDampedEdgesAndReleasesOnShockedLeader) {
+  // 1. Contender-only renorm:
+  //    Edge 0 (heavily damped): N=5000, Q=-0.80, D=0.0, p=0.70 -> mult ~ 0.05
+  //    Edge 1 (mildly damped):  N=5000, Q=+0.11, D=0.5, p=0.15 -> mult ~ 0.67
+  //    Edge 2 (leader):         N=20000, Q=+0.20, D=0.5, p=0.10 -> scale = 1.0
+  //    Edge 3 (contender):      N=5000, Q=+0.18, D=0.5, p=0.05 -> scale = 1.0
+  //    Under legacy, renorm (2.5x) multiplies back onto damped Edge 1, raising
+  //    its effective prior above 1.0x so Edge 1 beats contender Edge 3. Under
+  //    v2, damped Edge 1 is never boosted by renorm while Edge 3 gets 2.0x, so
+  //    contender Edge 3 wins!
+  const Node renorm_node = MakeNode(
+      {.visits = 35001, .q = 0.0f},
+      {MakeEdge(kFileA, 0.70f), MakeEdge(kFileB, 0.15f),
+       MakeEdge(kFileC, 0.10f), MakeEdge(kFileD, 0.05f)},
+      {{.visits = 5000, .q = -0.80f, .d = 0.0f},
+       {.visits = 5000, .q = 0.11f, .d = 0.5f},
+       {.visits = 20000, .q = 0.20f, .d = 0.5f},
+       {.visits = 5000, .q = 0.18f, .d = 0.5f}});
+
+  PuctParams legacy_renorm = TestParams();
+  legacy_renorm.cpuct = 20.0f;
+  legacy_renorm.fpu_value = -1.0f;
+  legacy_renorm.prior_damping = {.is_v2 = false,
+                                 .beta = 8.0f,
+                                 .margin = 0.04f,
+                                 .margin_min = 0.02f,
+                                 .margin_z = 1.5f,
+                                 .min_visits = 8,
+                                 .ramp_k = 24.0f,
+                                 .floor = 0.05f};
+  PuctParams v2_renorm = legacy_renorm;
+  v2_renorm.prior_damping.is_v2 = true;
+
+  EXPECT_EQ(PickOneEdge(renorm_node, legacy_renorm), 1u);
+  EXPECT_EQ(PickOneEdge(renorm_node, v2_renorm), 3u);
+
+  // 2. Shocked visit leader releases damped rivals:
+  //    (Edges are sorted by descending prior inside Node.)
+  //    Edge 0 (saving rival):    N=100, Q=-0.10, Q_mm=-0.10, D=0.40, p=0.80
+  //    Edge 1 (leader, shocked): N=500, Q=+0.25, Q_mm=-0.75, D=0.20, p=0.20
+  //    With shock_alpha=0 (so utility uses flat alpha=0.10: Edge 1 u=+0.15,
+  //    Edge 0 u=-0.10), cpuct=1.8:
+  //    - Legacy PriorDamp (v2=false) sees leader Q=+0.25 vs rival Q=-0.10
+  //      (gap 0.35 > 0.08) and crushes rival's prior -> picks shocked Edge 1!
+  //    - PriorDampV2 (v2=true) detects leader downside shock
+  //      (0.25 - (-0.75) = 1.00 > tau=0.06) and disables damping -> rival
+  //      keeps full p=0.80 and wins selection immediately (Edge 0)!
+  ValueStats shocked_leader{.visits = 500, .q = 0.25f, .d = 0.20f};
+  shocked_leader.SetMinimaxQ(-0.75f);
+  ValueStats saving_rival{.visits = 100, .q = -0.10f, .d = 0.40f};
+  saving_rival.SetMinimaxQ(-0.10f);
+  const MinimaxNode shocked_node = MakeMinimaxNode(
+      {.visits = 601, .q = 0.19f},
+      {MakeEdge(kFileA, 0.80f), MakeEdge(kFileB, 0.20f)},
+      {saving_rival, shocked_leader});
+
+  PuctParams shocked_legacy = TestParams();
+  shocked_legacy.cpuct = 1.8f;
+  shocked_legacy.fpu_value = -1.0f;
+  shocked_legacy.implicit_minimax.alpha = 0.10f;
+  shocked_legacy.implicit_minimax.shock_alpha = 0.0f;
+  shocked_legacy.prior_damping = {.is_v2 = false,
+                                  .beta = 12.0f,
+                                  .margin = 0.08f,
+                                  .margin_min = 0.02f,
+                                  .margin_z = 1.5f,
+                                  .min_visits = 8,
+                                  .ramp_k = 24.0f,
+                                  .floor = 0.05f};
+  PuctParams shocked_v2 = shocked_legacy;
+  shocked_v2.prior_damping.is_v2 = true;
+
+  EXPECT_EQ(PickOneMinimaxEdge(shocked_node, shocked_legacy), 1u);
+  EXPECT_EQ(PickOneMinimaxEdge(shocked_node, shocked_v2), 0u);
+}
+
+TEST(Lc5PuctTest, ImplicitMinimaxRootVetoVetoesRefutedLeaderAndRespectsBounds) {
+  ValueStats refuted_leader{.visits = 500, .q = 0.20f, .d = 0.20f};
+  refuted_leader.SetMinimaxQ(-0.60f);
+  ValueStats safe_rival{.visits = 100, .q = 0.05f, .d = 0.50f};
+  safe_rival.SetMinimaxQ(0.05f);
+  const MinimaxNode node = MakeMinimaxNode(
+      {.visits = 601, .q = 0.17f},
+      {MakeEdge(kFileA, 0.60f), MakeEdge(kFileB, 0.40f)},
+      {refuted_leader, safe_rival});
+
+  PuctParams veto_off = TestParams();
+  veto_off.implicit_minimax.is_root_veto = false;
+  EXPECT_EQ(TestMinimaxPolicy::GetBestMove(node, veto_off),
+            node.edges()[0].move);
+
+  PuctParams veto_on = veto_off;
+  veto_on.implicit_minimax.is_root_veto = true;
+  EXPECT_EQ(TestMinimaxPolicy::GetBestMove(node, veto_on),
+            node.edges()[1].move);
+
+  // Rival below minimum visits (64) cannot trigger veto.
+  ValueStats low_visit_rival = safe_rival;
+  low_visit_rival.visits = 30;
+  const MinimaxNode low_rival_node = MakeMinimaxNode(
+      {.visits = 531, .q = 0.17f},
+      {MakeEdge(kFileA, 0.60f), MakeEdge(kFileB, 0.40f)},
+      {refuted_leader, low_visit_rival});
+  EXPECT_EQ(TestMinimaxPolicy::GetBestMove(low_rival_node, veto_on),
+            low_rival_node.edges()[0].move);
+
+  // Proven bounds are strictly preserved under StickyEndgames.
+  ValueStats proven_leader = refuted_leader;
+  proven_leader.bounds = WithPlies(kWin, 3);
+  const MinimaxNode proven_node = MakeMinimaxNode(
+      {.visits = 601, .q = 0.17f},
+      {MakeEdge(kFileA, 0.60f), MakeEdge(kFileB, 0.40f)},
+      {proven_leader, safe_rival});
+  PuctParams sticky_veto = veto_on;
+  sticky_veto.sticky_endgames = true;
+  EXPECT_EQ(TestMinimaxPolicy::GetBestMove(proven_node, sticky_veto),
+            proven_node.edges()[0].move);
 }
 
 }  // namespace

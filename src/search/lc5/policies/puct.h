@@ -87,10 +87,14 @@ struct PuctParams {
   // mate scores. Bounds are tracked either way.
   bool sticky_endgames = false;
   // Exponential prior damping for confirmed suboptimal edges whose Q trails
-  // the most-visited sibling by more than `margin`.
+  // the most-visited sibling by more than `margin` (legacy) or a WDL-LCB
+  // statistical margin (v2).
   struct PriorDamping {
+    bool is_v2 = true;
     float beta = 8.0f;
     float margin = 0.08f;
+    float margin_min = 0.02f;
+    float margin_z = 1.5f;
     int min_visits = 8;
     float ramp_k = 24.0f;
     float floor = 0.05f;
@@ -98,12 +102,28 @@ struct PuctParams {
   PriorDamping prior_damping = {};
   // Confidence-gated implicit-minimax dual-track selection (Lanctot et al.
   // 2014): maintains an LCB-gated minimax value alongside the MC mean and
-  // blends it into selection utility `u = (1 - alpha) * Q + alpha * Q_mm`.
-  // Set `alpha = 0` to disable (bit-identical to pure mean selection).
+  // blends it into selection utility `u = (1 - alpha_eff) * Q + alpha_eff *
+  // Q_mm`, with asymmetric downside-shock alpha surge, low-visit refutation
+  // fast-path, and optional root Q_mm blunder veto.
   struct ImplicitMinimax {
     float alpha = 0.10f;
     int min_visits = 16;
     float lcb_z = 1.5f;
+    float shock_alpha = 0.40f;
+    float shock_tau = 0.06f;
+    float shock_scale = 0.25f;
+    int shock_n0 = 64;
+    float max_alpha = 0.60f;
+    int refute_min_visits = 4;
+    float refute_z = 2.5f;
+    float refute_margin = 0.25f;
+    bool is_root_veto = false;
+    float root_veto_drop = 0.20f;
+    float root_veto_margin = 0.12f;
+
+    bool IsEnabled() const {
+      return alpha > 0.0f || shock_alpha > 0.0f || is_root_veto;
+    }
   };
   ImplicitMinimax implicit_minimax = {};
 
@@ -269,6 +289,43 @@ struct PuctPolicy {
     return params.sticky_endgames && stats.bounds.Proven() &&
            stats.bounds.lower < 0;
   }
+  static float ComputeEffectiveMinimaxAlpha(const ValueStats& stats, float q,
+                                            float mm_q, const Params& params) {
+    const auto& im = params.implicit_minimax;
+    float alpha_eff = im.alpha;
+    if (im.shock_alpha > 0.0f) {
+      const float delta_shock = (q - mm_q) - im.shock_tau;
+      if (delta_shock > 0.0f) {
+        const float n = static_cast<float>(stats.visits);
+        const float maturity =
+            im.shock_n0 > 0 ? n / (n + static_cast<float>(im.shock_n0)) : 1.0f;
+        const float severity =
+            im.shock_scale > 0.0f ? std::min(1.0f, delta_shock / im.shock_scale)
+                                  : 1.0f;
+        const float max_alpha = std::max(alpha_eff, im.max_alpha);
+        alpha_eff = std::min(
+            max_alpha, alpha_eff + im.shock_alpha * maturity * severity);
+      }
+    }
+    return alpha_eff;
+  }
+  static float ComputeEdgeBlendedQ(const ValueStats& stats,
+                                   const Params& params) {
+    const float q = StickyQ(stats, params);
+    if (!Self::kSupportsImplicitMinimax ||
+        (params.sticky_endgames && stats.bounds.Proven())) {
+      return q;
+    }
+    const auto& im = params.implicit_minimax;
+    if (im.shock_alpha <= 0.0f) {
+      return im.alpha > 0.0f
+                 ? (1.0f - im.alpha) * q + im.alpha * StickyMinimaxQ(stats, params)
+                 : q;
+    }
+    const float mm_q = StickyMinimaxQ(stats, params);
+    const float alpha_eff = ComputeEffectiveMinimaxAlpha(stats, q, mm_q, params);
+    return alpha_eff > 0.0f ? (1.0f - alpha_eff) * q + alpha_eff * mm_q : q;
+  }
 
  private:
   // Adds a leaf visit directly to `node` (no outgoing edge) and returns what
@@ -312,6 +369,7 @@ void PuctPolicy<Self>::PickEdgesForBatch(
   float visited_policy = 0.0f;
   uint32_t leader_visits_count = 0;
   float leader_q = -2.0f;
+  size_t leader_index = tried_count;
   for (size_t i = 0; i < tried_count; ++i) {
     const uint32_t visits = tried[i].stats.visits;
     if (visits > 0) {
@@ -323,6 +381,7 @@ void PuctPolicy<Self>::PickEdgesForBatch(
             (visits == leader_visits_count && q > leader_q)) {
           leader_visits_count = visits;
           leader_q = q;
+          leader_index = i;
         }
       }
     }
@@ -334,36 +393,108 @@ void PuctPolicy<Self>::PickEdgesForBatch(
   const uint32_t damp_min_visits = static_cast<uint32_t>(damp.min_visits);
   if (damp.beta > 0.0f && stats.visits >= 2 * damp_min_visits &&
       leader_visits_count > damp_min_visits) {
-    float damped_mass = 0.0f;
-    for (size_t i = 0; i < tried_count; ++i) {
-      const uint32_t child_visits = tried[i].stats.visits;
-      if (child_visits <= damp_min_visits) continue;
-      const float dq_eff =
-          (leader_q - StickyQ(tried[i].stats, params)) - damp.margin;
-      if (dq_eff > 0.0f) {
-        const float excess_visits =
-            static_cast<float>(child_visits - damp_min_visits);
-        const float ramp = damp.ramp_k > 0.0f
-                               ? excess_visits / (excess_visits + damp.ramp_k)
-                               : 1.0f;
-        const float mult =
-            damp.floor +
-            (1.0f - damp.floor) *
-                FastExp(std::max(-20.0f, -damp.beta * ramp * dq_eff));
-        damped_mass += static_cast<float>(edges[i].prior) * (1.0f - mult);
-        if (!is_prior_damped) {
-          std::fill_n(edge_prior_scale.begin(), tried_count, 1.0f);
-          is_prior_damped = true;
-        }
-        edge_prior_scale[i] = mult;
-      }
-    }
-    if (is_prior_damped && damped_mass > 1e-4f) {
-      const float renorm =
-          std::min(2.5f, 1.0f / std::max(1e-6f, 1.0f - damped_mass));
+    if (!damp.is_v2) {
+      float damped_mass = 0.0f;
       for (size_t i = 0; i < tried_count; ++i) {
-        if (tried[i].stats.visits >= damp_min_visits) {
-          edge_prior_scale[i] *= renorm;
+        const uint32_t child_visits = tried[i].stats.visits;
+        if (child_visits <= damp_min_visits) continue;
+        const float dq_eff =
+            (leader_q - StickyQ(tried[i].stats, params)) - damp.margin;
+        if (dq_eff > 0.0f) {
+          const float excess_visits =
+              static_cast<float>(child_visits - damp_min_visits);
+          const float ramp =
+              damp.ramp_k > 0.0f
+                  ? excess_visits / (excess_visits + damp.ramp_k)
+                  : 1.0f;
+          const float mult =
+              damp.floor +
+              (1.0f - damp.floor) *
+                  FastExp(std::max(-20.0f, -damp.beta * ramp * dq_eff));
+          damped_mass += static_cast<float>(edges[i].prior) * (1.0f - mult);
+          if (!is_prior_damped) {
+            std::fill_n(edge_prior_scale.begin(), tried_count, 1.0f);
+            is_prior_damped = true;
+          }
+          edge_prior_scale[i] = mult;
+        }
+      }
+      if (is_prior_damped && damped_mass > 1e-4f) {
+        const float renorm =
+            std::min(2.5f, 1.0f / std::max(1e-6f, 1.0f - damped_mass));
+        for (size_t i = 0; i < tried_count; ++i) {
+          if (tried[i].stats.visits >= damp_min_visits) {
+            edge_prior_scale[i] *= renorm;
+          }
+        }
+      }
+    } else {
+      const EdgeStats& leader_stats = tried[leader_index].stats;
+      const bool is_minimax_active =
+          Self::kSupportsImplicitMinimax && params.implicit_minimax.IsEnabled();
+      const bool is_leader_shocked =
+          is_minimax_active &&
+          !(params.sticky_endgames && leader_stats.bounds.Proven()) &&
+          (leader_q - StickyMinimaxQ(leader_stats, params)) >
+              params.implicit_minimax.shock_tau;
+      if (!is_leader_shocked) {
+        const float leader_ref_q =
+            is_minimax_active
+                ? std::min(leader_q, ComputeEdgeBlendedQ(leader_stats, params))
+                : leader_q;
+        const float leader_raw_q = leader_stats.Q();
+        const float leader_var_over_n =
+            std::max(0.0f,
+                     1.0f - leader_stats.D() - leader_raw_q * leader_raw_q) /
+            static_cast<float>(leader_visits_count);
+        float damped_mass = 0.0f;
+        for (size_t i = 0; i < tried_count; ++i) {
+          if (i == leader_index) continue;
+          const EdgeStats& child_stats = tried[i].stats;
+          const uint32_t child_visits = child_stats.visits;
+          if (child_visits <= damp_min_visits) continue;
+          const float child_u =
+              is_minimax_active ? ComputeEdgeBlendedQ(child_stats, params)
+                                : StickyQ(child_stats, params);
+          const float raw_gap = leader_ref_q - child_u;
+          if (raw_gap <= damp.margin_min) continue;
+          const float child_raw_q = child_stats.Q();
+          const float child_var_over_n =
+              std::max(0.0f,
+                       1.0f - child_stats.D() - child_raw_q * child_raw_q) /
+              static_cast<float>(child_visits);
+          const float margin_eff =
+              damp.margin_min +
+              damp.margin_z * std::sqrt(leader_var_over_n + child_var_over_n);
+          const float dq_eff = raw_gap - margin_eff;
+          if (dq_eff > 0.0f) {
+            const float excess_visits =
+                static_cast<float>(child_visits - damp_min_visits);
+            const float ramp =
+                damp.ramp_k > 0.0f
+                    ? excess_visits / (excess_visits + damp.ramp_k)
+                    : 1.0f;
+            const float mult =
+                damp.floor +
+                (1.0f - damp.floor) *
+                    FastExp(std::max(-20.0f, -damp.beta * ramp * dq_eff));
+            damped_mass += static_cast<float>(edges[i].prior) * (1.0f - mult);
+            if (!is_prior_damped) {
+              std::fill_n(edge_prior_scale.begin(), tried_count, 1.0f);
+              is_prior_damped = true;
+            }
+            edge_prior_scale[i] = mult;
+          }
+        }
+        if (is_prior_damped && damped_mass > 1e-4f) {
+          const float renorm =
+              std::min(2.0f, 1.0f / std::max(1e-6f, 1.0f - damped_mass));
+          for (size_t i = 0; i < tried_count; ++i) {
+            if (tried[i].stats.visits >= damp_min_visits &&
+                edge_prior_scale[i] >= 1.0f) {
+              edge_prior_scale[i] *= renorm;
+            }
+          }
         }
       }
     }
@@ -382,17 +513,11 @@ void PuctPolicy<Self>::PickEdgesForBatch(
           : stats.Q() - params.fpu_value * std::sqrt(visited_policy);
   const bool is_moves_left_active = params.moves_left.ActiveAt(stats.Q());
 
-  const float minimax_alpha =
-      Self::kSupportsImplicitMinimax ? params.implicit_minimax.alpha : 0.0f;
   const auto edge_utility = [&](const TriedEdge<Self>& edge) -> float {
     if (edge.stats.visits == 0) return fpu;
     const float q = StickyQ(edge.stats, params);
     if (params.sticky_endgames && edge.stats.bounds.Proven()) return q;
-    const float blended_q =
-        minimax_alpha > 0.0f
-            ? (1.0f - minimax_alpha) * q +
-                  minimax_alpha * StickyMinimaxQ(edge.stats, params)
-            : q;
+    const float blended_q = ComputeEdgeBlendedQ(edge.stats, params);
     return is_moves_left_active
                ? blended_q + params.moves_left.Utility(edge.stats.M() - 1.0f,
                                                        stats.M(), q)
@@ -609,12 +734,60 @@ size_t PuctPolicy<Self>::GetBestMoveIndex(const Node<Self>& node,
   // Untried edges share empty stats and are sorted by PreferOnTie, so the first
   // one ties all later ones and wins the tie.
   const auto candidates = edges.first(std::min(tried.size() + 1, edges.size()));
-  return static_cast<size_t>(
+  const size_t best_index = static_cast<size_t>(
       absl::c_max_element(candidates,
                           [&](const LegalEdge& a, const LegalEdge& b) {
                             return rank(a) < rank(b);
                           }) -
       candidates.begin());
+
+  // Optional Q_mm blunder veto: preserves proven bounds strictly first, then
+  // vetoes a newly refuted visit-leader in favor of the highest-u_eff
+  // non-losing rival whose minimax LCB clears the leader's Q_mm by
+  // `root_veto_margin`.
+  const auto& im = params.implicit_minimax;
+  if (!Self::kSupportsImplicitMinimax || !im.is_root_veto ||
+      best_index >= tried.size()) {
+    return best_index;
+  }
+  const EdgeStats& best_stats = tried[best_index].stats;
+  if ((params.sticky_endgames && best_stats.bounds.Proven()) ||
+      best_stats.visits < 256u) {
+    return best_index;
+  }
+  const float best_q = StickyQ(best_stats, params);
+  const float best_mm = StickyMinimaxQ(best_stats, params);
+  if (best_mm >= best_q - im.root_veto_drop) return best_index;
+
+  const float best_u_eff = ComputeEdgeBlendedQ(best_stats, params);
+  const uint32_t min_rival_visits_count = std::max<uint32_t>(
+      64u, static_cast<uint32_t>(0.05f * static_cast<float>(best_stats.visits)));
+  size_t veto_index = best_index;
+  float best_rival_u_eff = best_u_eff;
+  uint32_t best_rival_visits_count = 0;
+  for (size_t i = 0; i < tried.size(); ++i) {
+    if (i == best_index) continue;
+    const EdgeStats& rival = tried[i].stats;
+    if (rival.visits < min_rival_visits_count) continue;
+    if (IsProvenLoss(rival, params)) continue;
+    const float rival_mm = StickyMinimaxQ(rival, params);
+    const float rival_raw_q = rival.Q();
+    const float rival_var =
+        std::max(0.0f, 1.0f - rival.D() - rival_raw_q * rival_raw_q);
+    const float rival_mm_lcb =
+        rival_mm -
+        im.lcb_z * std::sqrt(rival_var / static_cast<float>(rival.visits));
+    if (rival_mm_lcb <= best_mm + im.root_veto_margin) continue;
+    const float rival_u_eff = ComputeEdgeBlendedQ(rival, params);
+    if (rival_u_eff > best_rival_u_eff ||
+        (veto_index != best_index && rival_u_eff == best_rival_u_eff &&
+         rival.visits > best_rival_visits_count)) {
+      veto_index = i;
+      best_rival_u_eff = rival_u_eff;
+      best_rival_visits_count = rival.visits;
+    }
+  }
+  return veto_index;
 }
 
 template <typename Self>
