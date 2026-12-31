@@ -56,6 +56,7 @@ struct PuctDag : PuctPolicy<PuctDag> {
 
   // Sent to the parent during backprop: the node's current mean and bounds.
   static BackupValue MakeCurrentBackup(const Node<PuctDag>& node,
+                                       float weight = 1.0f,
                                        bool is_repetition = false) {
     const ValueStats& stats = node.stats;
     return {
@@ -63,6 +64,7 @@ struct PuctDag : PuctPolicy<PuctDag> {
             VisitValue{.q = stats.Q(), .d = stats.D(), .m = stats.M()}.Parent(),
         .bounds = stats.bounds.Parent(),
         .child_visits = stats.visits,
+        .weight = weight,
         .is_repetition = is_repetition};
   }
 
@@ -75,13 +77,18 @@ struct PuctDag : PuctPolicy<PuctDag> {
   // or spins).
   static std::optional<BackupValue> GetDivergentChildBackup(
       const Node<PuctDag>& node, const EdgeStats& incoming_edge_stats,
-      const Params& /*params*/) {
+      const Params& params) {
     constexpr float kQDiffLimit = 0.01f;
     constexpr float kDDiffLimit = 0.01f;
     constexpr float kMDiffLimit = 2.0f;
 
     if (node.stats.visits == 0) return std::nullopt;
-    const BackupValue current = MakeCurrentBackup(node);
+    const float refresh_weight =
+        params.uncertainty_weighting.enabled
+            ? std::max(1e-6f, std::min(node.stats.EffectiveWeight(true),
+                                       params.uncertainty_weighting.cap))
+            : 1.0f;
+    const BackupValue current = MakeCurrentBackup(node, refresh_weight);
     const bool more_visits = node.stats.visits > incoming_edge_stats.visits;
     const bool tighter_bounds =
         (node.stats.bounds.Proven() || more_visits) &&
@@ -100,13 +107,14 @@ struct PuctDag : PuctPolicy<PuctDag> {
 
   static BackupValue MakeLeafParentBackup(const Node<PuctDag>& node,
                                           const VisitValue& /*value*/,
+                                          float sample_weight,
                                           bool is_repetition) {
-    return MakeCurrentBackup(node, is_repetition);
+    return MakeCurrentBackup(node, sample_weight, is_repetition);
   }
 
   // Folds `backup` into the node and the edge the visit took, and returns the
   // node's current value and bounds. The node's mean swaps the edge's old
-  // contribution (n visits at its cached value) for the new one (n + 1 visits
+  // contribution (w_edge at its cached value) for the new one (w_edge + w_add
   // at the child's value). Repetition draws and freshly re-materialized evicted
   // children (child_visits <= max(1, edge visits / 2)) blend incrementally
   // instead of overwriting prior edge visits, while still allowing DAG swaps to
@@ -114,17 +122,26 @@ struct PuctDag : PuctPolicy<PuctDag> {
   // re-searched.
   static BackupValue BackupThroughEdge(Node<PuctDag>& node,
                                        EdgeStats& edge_stats,
-                                       const BackupValue& backup) {
+                                       const BackupValue& backup,
+                                       const Params& params) {
+    const bool is_uw_enabled = params.uncertainty_weighting.enabled;
     if (backup.is_repetition ||
         (edge_stats.visits > 0 &&
          backup.child_visits <= std::max<uint32_t>(1, edge_stats.visits / 2))) {
-      node.stats.Add(backup.value);
-      edge_stats.Add(backup.value);
-    } else {
+      if (is_uw_enabled) {
+        node.stats.AddWeighted(backup.value, backup.weight);
+        edge_stats.AddWeighted(backup.value, backup.weight);
+      } else {
+        node.stats.Add(backup.value);
+        edge_stats.Add(backup.value);
+      }
+    } else if (!is_uw_enabled) {
       ValueStats& stats = node.stats;
       const VisitValue& value = backup.value;
       const double n = static_cast<double>(edge_stats.visits++);
       const double total = static_cast<double>(++stats.visits);
+      edge_stats.weight = static_cast<float>(edge_stats.visits);
+      stats.weight = static_cast<float>(stats.visits);
       const auto update_mean = [n, total](float current, float old_edge,
                                           float new_value) {
         const double delta = (n * (static_cast<double>(new_value) - old_edge) +
@@ -141,12 +158,44 @@ struct PuctDag : PuctPolicy<PuctDag> {
       edge_stats.q = value.q;
       edge_stats.d = value.d;
       edge_stats.m = value.m;
+    } else {
+      ValueStats& stats = node.stats;
+      const VisitValue& value = backup.value;
+      const double old_edge_weight =
+          static_cast<double>(edge_stats.EffectiveWeight(true));
+      const double old_node_weight =
+          static_cast<double>(stats.EffectiveWeight(true));
+      const double added_weight =
+          std::max(1e-6, static_cast<double>(backup.weight));
+      ++edge_stats.visits;
+      ++stats.visits;
+      edge_stats.weight = static_cast<float>(old_edge_weight + added_weight);
+      const double total_weight = old_node_weight + added_weight;
+      stats.weight = static_cast<float>(total_weight);
+      const auto update_mean = [old_edge_weight, added_weight, total_weight](
+                                   float current, float old_edge,
+                                   float new_value) {
+        const double delta =
+            (old_edge_weight * (static_cast<double>(new_value) - old_edge) +
+             added_weight * (static_cast<double>(new_value) - current)) /
+            total_weight;
+        return static_cast<float>(static_cast<double>(current) + delta);
+      };
+      // Against float drift.
+      stats.q = std::clamp(update_mean(stats.q, edge_stats.q, value.q), -1.0f,
+                           1.0f);
+      stats.d = std::clamp(update_mean(stats.d, edge_stats.d, value.d), 0.0f,
+                           1.0f);
+      stats.m = std::max(0.0f, update_mean(stats.m, edge_stats.m, value.m));
+      edge_stats.q = value.q;
+      edge_stats.d = value.d;
+      edge_stats.m = value.m;
     }
     TightenEdgeBounds(node, edge_stats, backup.bounds);
-    return MakeCurrentBackup(node);
+    return MakeCurrentBackup(node, backup.weight);
   }
 };
-static_assert(sizeof(TriedEdge<PuctDag>) <= 24);
+static_assert(sizeof(TriedEdge<PuctDag>) <= 28);
 static_assert(sizeof(Node<PuctDag>) == 56);
 static_assert(sizeof(std::pair<const NodeKey, Node<PuctDag>>) == 64);
 

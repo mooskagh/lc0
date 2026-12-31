@@ -54,14 +54,14 @@ template <typename P>
 concept SearchPolicy =
     GraphPolicy<P> &&
     requires(const Node<P>& node, const typename P::Params& params,
-             typename P::BackupValue& backup, const VisitValue& value,
-             TerminalKind terminal, float parent_moves_left, ThinkingInfo& info,
+             typename P::BackupValue& backup, const NodeEval& eval,
+             float parent_moves_left, ThinkingInfo& info,
              const OptionsDict& options, const BackendAttributes& backend) {
       {
         P::Params::FromOptions(options, backend)
       } -> std::same_as<typename P::Params>;
       {
-        P::MakeInsertedLeafBackup(value, terminal)
+        P::MakeInsertedLeafBackup(eval, params)
       } -> std::same_as<typename P::BackupValue>;
       {
         P::ApplyTwoFoldRepetition(backup, parent_moves_left, params)
@@ -94,7 +94,7 @@ class PolicyAlgorithm final : public SearchAlgorithm {
 
   bool PublishEvaluatedLeaf(const EvaluatedLeaf& leaf, const NodeEval& eval,
                             LocalMetrics& metrics) override {
-    if (!graph_.InsertNode(leaf.key, eval, leaf.reachability_fp)) {
+    if (!graph_.InsertNode(leaf.key, eval, leaf.reachability_fp, params_)) {
       ++metrics.publications_rejected_count;
       ReleasePathInFlight(leaf.path, /*visit_count=*/1);
       return false;
@@ -103,8 +103,7 @@ class PolicyAlgorithm final : public SearchAlgorithm {
     if (eval.terminal != TerminalKind::kNonTerminal) {
       ++metrics.terminal_visits_count;
     }
-    BackupPathSteps(leaf.path,
-                    P::MakeInsertedLeafBackup(eval.leaf, eval.terminal),
+    BackupPathSteps(leaf.path, P::MakeInsertedLeafBackup(eval, params_),
                     /*leaf_steps_count=*/0, leaf.two_fold, metrics);
     return true;
   }
@@ -194,8 +193,8 @@ class PolicyAlgorithm final : public SearchAlgorithm {
         ++metrics.two_fold_visits_count;
       }
       const PathStep& step = path[step_index];
-      backup =
-          graph_.BackupThroughEdgeByIndex(step.key, step.edge_index, backup);
+      backup = graph_.BackupThroughEdgeByIndex(step.key, step.edge_index,
+                                               backup, params_);
     }
   }
 

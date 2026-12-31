@@ -79,6 +79,7 @@ struct GameResultBounds {
 // Running means, as in classic: each Add moves the mean towards the sample.
 struct ValueStats {
   uint32_t visits = 0;
+  float weight = 0.0f;
   float q = 0.0f;
   float d = 0.0f;
   float m = 0.0f;
@@ -88,12 +89,35 @@ struct ValueStats {
   float Q() const { return q; }
   float D() const { return d; }
   float M() const { return m; }
+  float EffectiveWeight(bool is_uncertainty_weighting_enabled) const {
+    if (!is_uncertainty_weighting_enabled) return static_cast<float>(visits);
+    return weight > 0.0f ? weight : static_cast<float>(visits);
+  }
   void Add(const VisitValue& value) {
     ++visits;
+    weight += 1.0f;
     const float n = static_cast<float>(visits);
     q += (value.q - q) / n;
     d += (value.d - d) / n;
     m += (value.m - m) / n;
+  }
+  void AddWeighted(const VisitValue& value, float sample_weight) {
+    ++visits;
+    const double added_weight = std::max(1e-6, static_cast<double>(sample_weight));
+    const double total_weight = static_cast<double>(weight) + added_weight;
+    weight = static_cast<float>(total_weight);
+    const double frac = added_weight / total_weight;
+    q = std::clamp(
+        static_cast<float>(static_cast<double>(q) +
+                           (static_cast<double>(value.q) - q) * frac),
+        -1.0f, 1.0f);
+    d = std::clamp(
+        static_cast<float>(static_cast<double>(d) +
+                           (static_cast<double>(value.d) - d) * frac),
+        0.0f, 1.0f);
+    m = std::max(
+        0.0f, static_cast<float>(static_cast<double>(m) +
+                                 (static_cast<double>(value.m) - m) * frac));
   }
 };
 

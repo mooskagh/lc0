@@ -124,6 +124,7 @@ class SessionLeafSink final : public LeafSink {
               .pos = recent_positions, .legal_moves = eval.moves})) {
         assert(eval.moves.empty() || cached->p.size() == eval.moves.size());
         eval.leaf = {.q = cached->q, .d = cached->d, .m = cached->m};
+        eval.error = cached->e;
         eval.priors = std::move(cached->p);
         ++cache_hits_count_;
         return LeafSubmitResult::kCacheHit;
@@ -136,15 +137,18 @@ class SessionLeafSink final : public LeafSink {
     auto& leaf = batch_.leaves.emplace_back();
     leaf.eval.terminal = eval.terminal;
     leaf.eval.leaf = eval.leaf;
+    leaf.eval.error = eval.error;
     leaf.eval.priors.resize(eval.moves.size());
     const auto add_result = batch_.computation->AddInput(
         EvalPosition{.pos = recent_positions, .legal_moves = eval.moves},
         EvalResultPtr{.q = &leaf.eval.leaf.q,
                       .d = &leaf.eval.leaf.d,
                       .m = &leaf.eval.leaf.m,
+                      .e = &leaf.eval.error,
                       .p = leaf.eval.priors});
     if (add_result == BackendComputation::FETCHED_IMMEDIATELY) {
       eval.leaf = leaf.eval.leaf;
+      eval.error = leaf.eval.error;
       eval.priors = std::move(leaf.eval.priors);
       batch_.leaves.pop_back();
       ++cache_hits_count_;

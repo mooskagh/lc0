@@ -90,10 +90,11 @@ inline bool PreferOnTie(const LegalEdge& a, const LegalEdge& b) {
 template <typename P>
 struct Node {
   explicit Node(const NodeEval& eval,
-                uint64_t reachability_fp = kWildcardReachabilityFp)
-      : stats(P::MakeNodeStats(eval)),
-        reachability_fp_(reachability_fp),
-        terminal_(eval.terminal) {
+                uint64_t reachability_fp = kWildcardReachabilityFp,
+                const typename P::Params& params = {})
+      : stats(P::MakeNodeStats(eval, params)),
+        terminal_(eval.terminal),
+        reachability_fp_(reachability_fp) {
     assert(eval.moves.size() == eval.priors.size());
     assert((eval.terminal == TerminalKind::kNonTerminal) ==
            !eval.moves.empty());
@@ -115,11 +116,11 @@ struct Node {
       std::is_nothrow_move_constructible_v<typename P::NodeStats>)
       : stats(std::move(other.stats)),
         in_flight_(std::exchange(other.in_flight_, 0)),
-        reachability_fp_(other.reachability_fp_),
         terminal_(other.terminal_),
         edges_count_(std::exchange(other.edges_count_, 0)),
         tried_count_(std::exchange(other.tried_count_, 0)),
         tried_capacity_(std::exchange(other.tried_capacity_, 0)),
+        reachability_fp_(other.reachability_fp_),
         edges_data_(std::move(other.edges_data_)),
         tried_data_(std::move(other.tried_data_)) {}
   Node& operator=(Node&& other) noexcept(
@@ -127,11 +128,11 @@ struct Node {
     if (this == &other) return *this;
     stats = std::move(other.stats);
     in_flight_ = std::exchange(other.in_flight_, 0);
-    reachability_fp_ = other.reachability_fp_;
     terminal_ = other.terminal_;
     edges_count_ = std::exchange(other.edges_count_, 0);
     tried_count_ = std::exchange(other.tried_count_, 0);
     tried_capacity_ = std::exchange(other.tried_capacity_, 0);
+    reachability_fp_ = other.reachability_fp_;
     edges_data_ = std::move(other.edges_data_);
     tried_data_ = std::move(other.tried_data_);
     return *this;
@@ -196,11 +197,11 @@ struct Node {
 
  private:
   uint32_t in_flight_ = 0;  // Total active reservations across `tried_`.
-  uint64_t reachability_fp_ = kWildcardReachabilityFp;
   TerminalKind terminal_ = TerminalKind::kNonTerminal;
   uint8_t edges_count_ = 0;
   uint8_t tried_count_ = 0;
   uint8_t tried_capacity_ = 0;
+  uint64_t reachability_fp_ = kWildcardReachabilityFp;
   std::unique_ptr<LegalEdge[]> edges_data_;     // Sorted by PreferOnTie.
   std::unique_ptr<TriedEdge<P>[]> tried_data_;  // Prefix tried at least once.
 };

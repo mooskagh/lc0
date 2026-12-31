@@ -103,7 +103,8 @@ PuctParams TestParams() {
           .cpuct_base = 100.0f,
           .cpuct_factor = 0.0f,
           .fpu_strategy = FpuStrategy::kAbsolute,
-          .fpu_value = 0.0f};
+          .fpu_value = 0.0f,
+          .uncertainty_weighting = {.enabled = false}};
 }
 
 OptionsParser MakeOptionsParser(
@@ -120,7 +121,7 @@ OptionsParser MakeOptionsParser(
 
 std::unique_ptr<SearchAlgorithm> MakeConfiguredEngine(
     std::string_view name, bool sticky_endgames = false,
-    int history_key_length = 7) {
+    int history_key_length = 7, bool use_uncertainty_weighting = false) {
   const std::string history_len_str = std::to_string(history_key_length);
   OptionsParser parser = MakeOptionsParser(
       {{"CPuct", "1"},
@@ -130,6 +131,8 @@ std::unique_ptr<SearchAlgorithm> MakeConfiguredEngine(
        {"FpuValue", "0"},
        {"MovesLeft", "false"},
        {"StickyEndgames", sticky_endgames ? "true" : "false"},
+       {"UseUncertaintyWeighting",
+        use_uncertainty_weighting ? "true" : "false"},
        {"HistoryKeyLength", history_len_str}});
   auto engine = MakeSearchAlgorithm(name);
   engine->Configure(parser.GetOptionsDict(), kMlh);
@@ -279,6 +282,17 @@ TEST(Lc5PuctTest, OptionDefaultsMatchParams) {
   EXPECT_EQ(params.prior_damping.min_visits, defaults.prior_damping.min_visits);
   EXPECT_EQ(params.prior_damping.ramp_k, defaults.prior_damping.ramp_k);
   EXPECT_EQ(params.prior_damping.floor, defaults.prior_damping.floor);
+  EXPECT_TRUE(params.uncertainty_weighting.enabled);
+  EXPECT_EQ(params.uncertainty_weighting.mid_point,
+            defaults.uncertainty_weighting.mid_point);
+  EXPECT_EQ(params.uncertainty_weighting.minus_exponent,
+            defaults.uncertainty_weighting.minus_exponent);
+  EXPECT_EQ(params.uncertainty_weighting.scale,
+            defaults.uncertainty_weighting.scale);
+  EXPECT_EQ(params.uncertainty_weighting.base,
+            defaults.uncertainty_weighting.base);
+  EXPECT_EQ(params.uncertainty_weighting.cap,
+            defaults.uncertainty_weighting.cap);
 }
 
 TEST(Lc5PuctTest, OptionsReachParams) {
@@ -294,6 +308,12 @@ TEST(Lc5PuctTest, OptionsReachParams) {
   parser.SetUciOption("PriorDampMinVisits", "16");
   parser.SetUciOption("PriorDampRampK", "32");
   parser.SetUciOption("PriorDampFloor", "0.1");
+  parser.SetUciOption("UseUncertaintyWeighting", "false");
+  parser.SetUciOption("UncertaintyWeightingMidPoint", "0.3");
+  parser.SetUciOption("UncertaintyWeightingMinusExponent", "40");
+  parser.SetUciOption("UncertaintyWeightingScale", "0.8");
+  parser.SetUciOption("UncertaintyWeightingBase", "0.4");
+  parser.SetUciOption("UncertaintyWeightingCap", "1.5");
   const auto params = PuctParams::FromOptions(parser.GetOptionsDict(), kMlh);
   EXPECT_EQ(params.cpuct, 3.0f);
   EXPECT_EQ(params.fpu_strategy, FpuStrategy::kAbsolute);
@@ -305,6 +325,12 @@ TEST(Lc5PuctTest, OptionsReachParams) {
   EXPECT_EQ(params.prior_damping.min_visits, 16);
   EXPECT_EQ(params.prior_damping.ramp_k, 32.0f);
   EXPECT_EQ(params.prior_damping.floor, 0.1f);
+  EXPECT_FALSE(params.uncertainty_weighting.enabled);
+  EXPECT_FLOAT_EQ(params.uncertainty_weighting.mid_point, 0.3f);
+  EXPECT_FLOAT_EQ(params.uncertainty_weighting.minus_exponent, 40.0f);
+  EXPECT_FLOAT_EQ(params.uncertainty_weighting.scale, 0.8f);
+  EXPECT_FLOAT_EQ(params.uncertainty_weighting.base, 0.4f);
+  EXPECT_FLOAT_EQ(params.uncertainty_weighting.cap, 1.5f);
   // Without a moves-left head the option has no effect.
   EXPECT_FALSE(
       PuctParams::FromOptions(parser.GetOptionsDict(), MakeAttributes(false))
@@ -501,26 +527,42 @@ TEST(Lc5PuctTest, TightenEdgeBoundsIsMonotonic) {
 }
 
 TEST(Lc5PuctTest, MakeInsertedLeafBackupBuildsParentFrameForAllTerminals) {
+  auto disabled = TestParams();
+  disabled.uncertainty_weighting.enabled = false;
   const auto non_terminal = TestPolicy::MakeInsertedLeafBackup(
-      {.q = 0.25f, .d = 0.5f, .m = 4.0f}, TerminalKind::kNonTerminal);
+      {.terminal = TerminalKind::kNonTerminal,
+       .leaf = {.q = 0.25f, .d = 0.5f, .m = 4.0f},
+       .moves = {},
+       .priors = {}},
+      disabled);
   EXPECT_FLOAT_EQ(non_terminal.value.q, -0.25f);
   EXPECT_FLOAT_EQ(non_terminal.value.d, 0.5f);
   EXPECT_FLOAT_EQ(non_terminal.value.m, 5.0f);
   EXPECT_EQ(non_terminal.bounds, GameResultBounds{});
   EXPECT_EQ(non_terminal.child_visits, 1u);
+  EXPECT_FLOAT_EQ(non_terminal.weight, 1.0f);
   EXPECT_FALSE(non_terminal.is_repetition);
 
   const auto checkmate = TestPolicy::MakeInsertedLeafBackup(
-      TerminalValue(TerminalKind::kCheckmate), TerminalKind::kCheckmate);
+      {.terminal = TerminalKind::kCheckmate,
+       .leaf = TerminalValue(TerminalKind::kCheckmate),
+       .moves = {},
+       .priors = {}},
+      disabled);
   EXPECT_FLOAT_EQ(checkmate.value.q, 1.0f);
   EXPECT_FLOAT_EQ(checkmate.value.d, 0.0f);
   EXPECT_FLOAT_EQ(checkmate.value.m, 1.0f);
   EXPECT_EQ(checkmate.bounds, WithPlies(kWin, 1));
   EXPECT_EQ(checkmate.child_visits, 1u);
+  EXPECT_FLOAT_EQ(checkmate.weight, 1.0f);
   EXPECT_FALSE(checkmate.is_repetition);
 
   const auto stalemate = TestPolicy::MakeInsertedLeafBackup(
-      TerminalValue(TerminalKind::kStalemate), TerminalKind::kStalemate);
+      {.terminal = TerminalKind::kStalemate,
+       .leaf = TerminalValue(TerminalKind::kStalemate),
+       .moves = {},
+       .priors = {}},
+      disabled);
   EXPECT_FLOAT_EQ(stalemate.value.q, 0.0f);
   EXPECT_FLOAT_EQ(stalemate.value.d, 1.0f);
   EXPECT_FLOAT_EQ(stalemate.value.m, 1.0f);
@@ -528,7 +570,11 @@ TEST(Lc5PuctTest, MakeInsertedLeafBackupBuildsParentFrameForAllTerminals) {
   EXPECT_FALSE(stalemate.is_repetition);
 
   const auto repetition = TestPolicy::MakeInsertedLeafBackup(
-      TerminalValue(TerminalKind::kRepetition), TerminalKind::kRepetition);
+      {.terminal = TerminalKind::kRepetition,
+       .leaf = TerminalValue(TerminalKind::kRepetition),
+       .moves = {},
+       .priors = {}},
+      disabled);
   EXPECT_FLOAT_EQ(repetition.value.q, 0.0f);
   EXPECT_FLOAT_EQ(repetition.value.d, 1.0f);
   EXPECT_FLOAT_EQ(repetition.value.m, 1.0f);
@@ -2961,6 +3007,368 @@ TEST(Lc5PuctTest, PriorDampingLeaderBreaksEqualVisitTiesByHigherStickyQ) {
   PuctParams enabled = disabled;
   enabled.prior_damping.beta = 8.0f;
   EXPECT_EQ(PickOneEdge(node, enabled), 1u);
+}
+
+TEST(Lc5PuctTest, UncertaintyWeightingLeafWeightFormulaAndEdgeCases) {
+  const PuctParams::UncertaintyWeighting uw{};
+  // Low error (e = 0): exponent = 51.34 * -0.2086 = -10.7095 -> near base +
+  // scale = 1.1911 < cap = 1.216.
+  const float w_zero = uw.LeafWeight(0.0f);
+  const float expected_zero =
+      std::min(uw.base + uw.scale / (1.0f + FastExp(-uw.minus_exponent *
+                                                    uw.mid_point)),
+               uw.cap);
+  EXPECT_NEAR(w_zero, expected_zero, 1e-6f);
+  EXPECT_GT(w_zero, 1.18f);
+  EXPECT_LE(w_zero, uw.cap);
+
+  // At mid_point (sqrt(error) == mid_point): exponent = 0 -> base + scale / 2.
+  const float w_mid = uw.LeafWeight(uw.mid_point * uw.mid_point);
+  EXPECT_NEAR(w_mid, uw.base + 0.5f * uw.scale, 1e-5f);
+
+  // High error (e = 1): exponent = 51.34 * 0.7914 > 20 -> base = 0.5388.
+  EXPECT_FLOAT_EQ(uw.LeafWeight(1.0f), uw.base);
+  EXPECT_FLOAT_EQ(uw.TerminalWeight(), uw.cap);
+
+  // Disabled always returns 1.0f.
+  PuctParams::UncertaintyWeighting disabled = uw;
+  disabled.enabled = false;
+  EXPECT_FLOAT_EQ(disabled.LeafWeight(0.0f), 1.0f);
+  EXPECT_FLOAT_EQ(disabled.LeafWeight(0.5f), 1.0f);
+  EXPECT_FLOAT_EQ(disabled.LeafWeight(1.0f), 1.0f);
+  EXPECT_FLOAT_EQ(disabled.TerminalWeight(), 1.0f);
+
+  // Extreme / malformed inputs and degenerate params never produce NaN, inf,
+  // or zero weight.
+  for (const float bad_error : {-1.0f, 2.0f,
+                                std::numeric_limits<float>::quiet_NaN(),
+                                std::numeric_limits<float>::infinity(),
+                                -std::numeric_limits<float>::infinity()}) {
+    const float w = uw.LeafWeight(bad_error);
+    EXPECT_TRUE(std::isfinite(w));
+    EXPECT_GT(w, 0.0f);
+  }
+  PuctParams::UncertaintyWeighting zero_params = uw;
+  zero_params.base = 0.0f;
+  zero_params.scale = 0.0f;
+  zero_params.cap = 0.0f;
+  EXPECT_GT(zero_params.LeafWeight(0.5f), 0.0f);
+  EXPECT_GT(zero_params.TerminalWeight(), 0.0f);
+}
+
+TEST(Lc5PuctTest, UncertaintyWeightingDisabledIgnoresErrorHeadBitIdentically) {
+  const auto run_with_errors = [](std::initializer_list<float> errors) {
+    auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/false,
+                                       /*history_key_length=*/7,
+                                       /*use_uncertainty_weighting=*/false);
+    const VisitOrigin root = StartOrigin();
+    Metrics metrics;
+    auto legal = root.history.Last().GetBoard().GenerateLegalMoves();
+    const Move m0 = legal[0];
+    const Move m1 = legal[1];
+    auto it = errors.begin();
+    EXPECT_TRUE(SeedNode(*engine, root.key,
+                         {.leaf = {.q = 0.1f, .d = 0.4f, .m = 30.0f},
+                          .error = *it++,
+                          .moves = {m0, m1},
+                          .priors = {0.6f, 0.4f}}));
+    for (int step = 0; step < 3; ++step) {
+      const RecordedBatch batch = GatherOne(*engine, root, metrics);
+      EXPECT_EQ(batch.leaves.size(), 1u);
+      NodeEval eval;
+      eval.leaf = {.q = step == 0 ? -0.3f : (step == 1 ? 0.25f : -0.6f),
+                   .d = 0.3f,
+                   .m = 25.0f};
+      eval.error = *it++;
+      eval.moves = batch.leaves[0].eval.moves;
+      eval.priors.assign(eval.moves.size(), 1.0f / eval.moves.size());
+      EXPECT_TRUE(PublishLeaf(*engine, batch.leaves[0], eval, metrics));
+    }
+    ThinkingInfo info;
+    engine->FillThinkingInfo(root, info);
+    return std::pair(engine->GetNodeSummary(root.key), info);
+  };
+
+  const auto [sum_zero, info_zero] = run_with_errors({0.0f, 0.0f, 0.0f, 0.0f});
+  const auto [sum_varied, info_varied] =
+      run_with_errors({0.95f, 0.01f, 0.85f, 0.50f});
+
+  EXPECT_EQ(sum_zero.visits, sum_varied.visits);
+  EXPECT_EQ(sum_zero.best_move, sum_varied.best_move);
+  ASSERT_EQ(sum_zero.tried_edges.size(), sum_varied.tried_edges.size());
+  for (size_t i = 0; i < sum_zero.tried_edges.size(); ++i) {
+    EXPECT_EQ(sum_zero.tried_edges[i].visits, sum_varied.tried_edges[i].visits);
+    EXPECT_EQ(sum_zero.tried_edges[i].wl, sum_varied.tried_edges[i].wl);
+    EXPECT_EQ(sum_zero.tried_edges[i].d, sum_varied.tried_edges[i].d);
+  }
+  EXPECT_EQ(info_zero.score, info_varied.score);
+  ASSERT_TRUE(info_zero.wdl && info_varied.wdl);
+  EXPECT_EQ(info_zero.wdl->w, info_varied.wdl->w);
+  EXPECT_EQ(info_zero.wdl->d, info_varied.wdl->d);
+  EXPECT_EQ(info_zero.wdl->l, info_varied.wdl->l);
+}
+
+TEST(Lc5PuctTest, UncertaintyWeightingBackupMathMultiChildAndDagSwap) {
+  const PuctParams::UncertaintyWeighting uw{};
+  const float w_root = uw.LeafWeight(0.04f);  // e = 0.2 -> near mid_point
+  const float w_a = uw.LeafWeight(0.0f);      // confident
+  const float w_b = uw.LeafWeight(0.81f);     // uncertain (base)
+  const float w_c = uw.LeafWeight(0.0f);      // confident grandchild under B
+
+  for (const std::string_view policy_name : {"puct-dag", "puct"}) {
+    SCOPED_TRACE(policy_name);
+    auto engine = MakeConfiguredEngine(policy_name, /*sticky_endgames=*/false,
+                                       /*history_key_length=*/7,
+                                       /*use_uncertainty_weighting=*/true);
+    const VisitOrigin root = StartOrigin();
+    Metrics metrics;
+    auto legal = root.history.Last().GetBoard().GenerateLegalMoves();
+    const Move m0 = legal[0];
+    const Move m1 = legal[1];
+
+    // Seed root with q = 0.0 and error = 0.04.
+    ASSERT_TRUE(SeedNode(*engine, root.key,
+                         {.leaf = {.q = 0.0f, .d = 0.5f, .m = 20.0f},
+                          .error = 0.04f,
+                          .moves = {m0, m1},
+                          .priors = {0.6f, 0.4f}}));
+
+    // Visit child A (m0): child q = +0.2 -> parent q = -0.2, weight w_a.
+    // Negative parent Q ensures PUCT visits untried child B next.
+    const RecordedBatch b1 = GatherOne(*engine, root, metrics);
+    ASSERT_EQ(b1.leaves.size(), 1u);
+    {
+      NodeEval eval;
+      eval.leaf = {.q = 0.2f, .d = 0.2f, .m = 19.0f};
+      eval.error = 0.0f;
+      eval.moves = b1.leaves[0].eval.moves;
+      eval.priors.assign(eval.moves.size(), 1.0f / eval.moves.size());
+      ASSERT_TRUE(PublishLeaf(*engine, b1.leaves[0], eval, metrics));
+    }
+
+    // Visit child B (m1): child q = -0.5 -> parent q = +0.5, weight w_b.
+    const RecordedBatch b2 = GatherOne(*engine, root, metrics);
+    ASSERT_EQ(b2.leaves.size(), 1u);
+    {
+      NodeEval eval;
+      eval.leaf = {.q = -0.5f, .d = 0.2f, .m = 19.0f};
+      eval.error = 0.81f;
+      eval.moves = b2.leaves[0].eval.moves;
+      eval.priors.assign(eval.moves.size(), 1.0f / eval.moves.size());
+      ASSERT_TRUE(PublishLeaf(*engine, b2.leaves[0], eval, metrics));
+    }
+
+    const NodeSummary after_two = engine->GetNodeSummary(root.key);
+    ASSERT_EQ(after_two.tried_edges.size(), 2u);
+    EXPECT_NEAR(after_two.tried_edges[0].wl, -0.2f, 1e-6f);
+    EXPECT_NEAR(after_two.tried_edges[1].wl, 0.5f, 1e-6f);
+    // Verify root Q via ThinkingInfo matches exact weighted mean.
+    const double expected_q2 =
+        (w_root * 0.0 + w_a * (-0.2) + w_b * 0.5) / (w_root + w_a + w_b);
+    ThinkingInfo info2;
+    engine->FillThinkingInfo(root, info2);
+    ASSERT_TRUE(info2.score.has_value());
+    EXPECT_EQ(*info2.score, CentipawnsFromQ(static_cast<float>(expected_q2)));
+
+    // Visit grandchild under child B (which leads in Q = +0.5): grandchild
+    // q = -0.9 -> child B receives +0.9 -> child B's new mean swaps into root!
+    const RecordedBatch b3 = GatherOne(*engine, root, metrics);
+    ASSERT_EQ(b3.leaves.size(), 1u);
+    ASSERT_EQ(b3.leaves[0].path.size(), 2u);
+    ASSERT_EQ(b3.leaves[0].path[0].edge_index, 1u);
+    {
+      NodeEval eval;
+      eval.leaf = {.q = -0.9f, .d = 0.0f, .m = 18.0f};
+      eval.error = 0.0f;
+      eval.moves = b3.leaves[0].eval.moves;
+      eval.priors.assign(eval.moves.size(), 1.0f / eval.moves.size());
+      ASSERT_TRUE(PublishLeaf(*engine, b3.leaves[0], eval, metrics));
+    }
+
+    const NodeSummary after_three = engine->GetNodeSummary(root.key);
+    const double child_b_new_q = (w_b * (-0.5) + w_c * 0.9) / (w_b + w_c);
+    const double expected_edge1_q = -child_b_new_q;
+    EXPECT_NEAR(after_three.tried_edges[1].wl, expected_edge1_q, 1e-5f);
+    const double expected_q3 =
+        (w_root * 0.0 + w_a * (-0.2) + (w_b + w_c) * expected_edge1_q) /
+        (w_root + w_a + w_b + w_c);
+    ThinkingInfo info3;
+    engine->FillThinkingInfo(root, info3);
+    ASSERT_TRUE(info3.score.has_value());
+    EXPECT_EQ(*info3.score, CentipawnsFromQ(static_cast<float>(expected_q3)));
+  }
+}
+
+TEST(Lc5PuctTest, UncertaintyWeightingTerminalsAndRepetitions) {
+  const PuctParams::UncertaintyWeighting uw{};
+  const float w_root = uw.LeafWeight(0.81f);   // uncertain root (~0.5388)
+  const float w_term = uw.TerminalWeight();    // cap = 1.216
+
+  auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/false,
+                                     /*history_key_length=*/7,
+                                     /*use_uncertainty_weighting=*/true);
+  const VisitOrigin root = StartOrigin();
+  Metrics metrics;
+  auto legal = root.history.Last().GetBoard().GenerateLegalMoves();
+  const Move m0 = legal[0];
+  const Move m1 = legal[1];
+
+  ASSERT_TRUE(SeedNode(*engine, root.key,
+                       {.leaf = {.q = -0.2f, .d = 0.0f, .m = 10.0f},
+                        .error = 0.81f,
+                        .moves = {m0, m1},
+                        .priors = {0.6f, 0.4f}}));
+
+  // Child 0 is a repetition draw (q = 0, d = 1, weight = cap), so PUCT visits
+  // untried child 1 next.
+  const RecordedBatch b1 = GatherOne(*engine, root, metrics);
+  ASSERT_EQ(b1.leaves.size(), 1u);
+  ASSERT_TRUE(PublishLeafValue(*engine, b1.leaves[0],
+                               TerminalValue(TerminalKind::kRepetition),
+                               metrics, TerminalKind::kRepetition));
+
+  const double expected_q =
+      (w_root * (-0.2) + w_term * 0.0) / (w_root + w_term);
+  ThinkingInfo info;
+  engine->FillThinkingInfo(root, info);
+  ASSERT_TRUE(info.score.has_value());
+  EXPECT_EQ(*info.score, CentipawnsFromQ(static_cast<float>(expected_q)));
+
+  // Child 1 is a checkmate terminal (child q = -1 -> parent q = +1, weight =
+  // cap).
+  const RecordedBatch b2 = GatherOne(*engine, root, metrics);
+  ASSERT_EQ(b2.leaves.size(), 1u);
+  ASSERT_TRUE(PublishLeafValue(*engine, b2.leaves[0],
+                               TerminalValue(TerminalKind::kCheckmate), metrics,
+                               TerminalKind::kCheckmate));
+  const double expected_q2 =
+      (w_root * (-0.2) + w_term * 0.0 + w_term * 1.0) /
+      (w_root + w_term + w_term);
+  engine->FillThinkingInfo(root, info);
+  ASSERT_TRUE(info.score.has_value());
+  EXPECT_EQ(*info.score, CentipawnsFromQ(static_cast<float>(expected_q2)));
+}
+
+TEST(Lc5PuctTest, UncertaintyWeightingSelectionAndBestMoveUseWeight) {
+  PuctParams uw_params = TestParams();
+  uw_params.cpuct = 2.0f;
+  uw_params.uncertainty_weighting.enabled = true;
+
+  PuctParams no_uw_params = uw_params;
+  no_uw_params.uncertainty_weighting.enabled = false;
+
+  // Equal visits (10 each), equal priors (0.5 each), equal Q (0.0 each),
+  // but edge 0 had high uncertainty (weight 5.4) and edge 1 had low
+  // uncertainty (weight 11.9).
+  const Node node = MakeNode(
+      {.visits = 21, .weight = 18.3f, .q = 0.0f},
+      {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.5f)},
+      {{.visits = 10, .weight = 5.4f, .q = 0.0f},
+       {.visits = 10, .weight = 11.9f, .q = 0.0f}});
+
+  // PUCT transfers visits to the uncertain edge (edge 0, smaller weight
+  // denominator 1 + 5.4 < 1 + 11.9).
+  EXPECT_EQ(PickOneEdge(node, uw_params), 0u);
+  // GetBestMove ranks by weight when enabled -> picks confident edge 1.
+  EXPECT_EQ(TestPolicy::GetBestMove(node, uw_params), node.edges()[1].move);
+  // When disabled, equal visits + equal Q ties in favor of edge 0.
+  EXPECT_EQ(TestPolicy::GetBestMove(node, no_uw_params), node.edges()[0].move);
+
+  // Root smart pruning under uncertainty weighting: edge 1 leads by 6.5 weight
+  // over edge 0. With cap = 1.216, 6 playouts can add 7.296 > 6.5 (edge 0 can
+  // still catch edge 1), whereas 5 playouts can add only 6.08 < 6.5 (edge 0 is
+  // pruned, forcing pick of protected best edge 1).
+  EXPECT_EQ(PickOneEdge(node, uw_params, /*remaining_playouts=*/6), 0u);
+  EXPECT_EQ(PickOneEdge(node, uw_params, /*remaining_playouts=*/5), 1u);
+}
+
+TEST(Lc5PuctTest, UncertaintyWeightingDagTranspositionRefreshUsesMinWeightCap) {
+  const PuctParams::UncertaintyWeighting uw{};
+  const float w_root = uw.LeafWeight(0.0f);   // ~1.1911
+  const float w_low = uw.LeafWeight(0.81f);   // ~0.5388 (< cap)
+
+  // With history_key_length = 0, two move orders to the same board transpose:
+  // 1. e2e3 e7e6 2. d2d3  ==  1. d2d3 e7e6 2. e2e3.
+  auto engine = MakeConfiguredEngine("puct-dag", /*sticky_endgames=*/false,
+                                     /*history_key_length=*/0,
+                                     /*use_uncertainty_weighting=*/true);
+  const VisitOrigin root = StartOrigin(/*history_key_length=*/0);
+  Metrics metrics;
+  const Move e3 = M(kFileE, kFileE);
+  const Move d3 = M(kFileD, kFileD);
+  const Move e6 = M(kFileE, kFileE);  // black's flipped e7e6
+
+  ASSERT_TRUE(SeedNode(*engine, root.key,
+                       {.leaf = {.q = 0.0f, .d = 0.5f, .m = 20.0f},
+                        .error = 0.0f,
+                        .moves = {e3},
+                        .priors = {1.0f}}));
+
+  // Build transposition target key T = after 1. e3 e6 2. d3.
+  PositionHistory h_t = root.history;
+  h_t.Append(e3);
+  h_t.Append(e6);
+  h_t.Append(d3);
+  const NodeKey key_t = MakeNodeKey(h_t, 0);
+
+  // Pre-seed T with a single uncertain visit (weight = w_low < cap) and
+  // q = -0.8 (so parent-of-T sees +0.8).
+  ASSERT_TRUE(SeedNode(*engine, key_t,
+                       {.leaf = {.q = -0.8f, .d = 0.0f, .m = 10.0f},
+                        .error = 0.81f,
+                        .moves = h_t.Last().GetBoard().GenerateLegalMoves(),
+                        .priors = std::vector<float>(
+                            h_t.Last().GetBoard().GenerateLegalMoves().size(),
+                            1.0f /
+                                h_t.Last().GetBoard().GenerateLegalMoves().size())}));
+
+  // Pre-seed parent-of-T along path 1. e3 e6 with only move d3.
+  PositionHistory h_e3 = root.history;
+  h_e3.Append(e3);
+  const NodeKey key_e3 = MakeNodeKey(h_e3, 0);
+  ASSERT_TRUE(SeedNode(*engine, key_e3,
+                       {.leaf = {.q = 0.0f, .d = 0.5f, .m = 19.0f},
+                        .error = 0.0f,
+                        .moves = {e6},
+                        .priors = {1.0f}}));
+  PositionHistory h_e3e6 = h_e3;
+  h_e3e6.Append(e6);
+  const NodeKey key_e3e6 = MakeNodeKey(h_e3e6, 0);
+  ASSERT_TRUE(SeedNode(*engine, key_e3e6,
+                       {.leaf = {.q = 0.0f, .d = 0.5f, .m = 18.0f},
+                        .error = 0.0f,
+                        .moves = {d3},
+                        .priors = {1.0f}}));
+
+  // First GatherOne from root enters e3 (unvisited edge -> diverged refresh at
+  // key_e3 with min(w_root, cap) = w_root), then second descends into key_e3e6,
+  // third hits key_t and refreshes key_e3e6 out-of-order with weight
+  // min(w_low, cap) = w_low!
+  const RecordedBatch b1 = GatherOne(*engine, root, metrics);
+  EXPECT_TRUE(b1.leaves.empty());
+  EXPECT_EQ(b1.out_of_order_completed_count, 1u);
+
+  // Now root's e3 edge has visits=1, weight=w_root, q=0.0; gather again ->
+  // descends through e3 -> e6 -> key_e3e6 (diverged refresh).
+  const RecordedBatch b2 = GatherOne(*engine, root, metrics);
+  EXPECT_TRUE(b2.leaves.empty());
+  EXPECT_EQ(b2.out_of_order_completed_count, 1u);
+
+  // Next gather descends through e3 -> e6 -> d3 -> key_t (diverged refresh with
+  // weight = min(w_low, cap) = w_low)!
+  const RecordedBatch b3 = GatherOne(*engine, root, metrics);
+  EXPECT_TRUE(b3.leaves.empty());
+  EXPECT_EQ(b3.out_of_order_completed_count, 1u);
+
+  // Verify key_e3e6's Q reflects refresh weight w_low (NOT cap):
+  // key_e3e6 started with (w_root, q=0.0), refreshed edge d3 with (w_low, +0.8)
+  // -> Q = (w_low * 0.8) / (w_root + w_low).
+  const double expected_e3e6_q = (w_low * 0.8) / (w_root + w_low);
+  ThinkingInfo info_e3e6;
+  engine->FillThinkingInfo({.key = key_e3e6, .history = h_e3e6}, info_e3e6);
+  ASSERT_TRUE(info_e3e6.score.has_value());
+  EXPECT_EQ(*info_e3e6.score,
+            CentipawnsFromQ(static_cast<float>(expected_e3e6_q)));
 }
 
 }  // namespace

@@ -96,6 +96,34 @@ struct PuctParams {
     float floor = 0.05f;
   };
   PriorDamping prior_damping = {};
+  // Uncertainty weighting (lc0#2412): converts the network's value error
+  // estimate into a per-visit weight via a logistic curve, affecting both
+  // value backpropagation and PUCT selection.
+  struct UncertaintyWeighting {
+    bool enabled = true;
+    float mid_point = 0.2086f;
+    float minus_exponent = 51.34f;
+    float scale = 0.6523f;
+    float base = 0.5388f;
+    float cap = 1.216f;
+
+    float LeafWeight(float error) const {
+      if (!enabled) return 1.0f;
+      const float clamped_error =
+          std::isfinite(error) ? std::clamp(error, 0.0f, 1.0f) : 0.0f;
+      const float e = std::sqrt(clamped_error);
+      const float exponent = minus_exponent * (e - mid_point);
+      const float scaled = exponent < -20.0f ? scale
+                           : exponent > 20.0f
+                               ? 0.0f
+                               : scale / (1.0f + FastExp(exponent));
+      return std::max(1e-6f, std::min(base + scaled, cap));
+    }
+    float TerminalWeight() const {
+      return enabled ? std::max(1e-6f, cap) : 1.0f;
+    }
+  };
+  UncertaintyWeighting uncertainty_weighting = {};
 
   static void Populate(OptionsParser* options);
   // Moves-left stays off if the backend has no moves-left head.
@@ -125,14 +153,22 @@ struct PuctPolicy {
     VisitValue value{};
     GameResultBounds bounds = {};
     uint32_t child_visits = 0;
+    float weight = 1.0f;
     bool is_repetition = false;
   };
 
   // Builds a newly materialized node's initial statistics and bounds from
   // `eval`.
-  static NodeStats MakeNodeStats(const NodeEval& eval) {
+  static NodeStats MakeNodeStats(const NodeEval& eval, const Params& params) {
     NodeStats stats;
-    stats.Add(eval.leaf);
+    if (params.uncertainty_weighting.enabled) {
+      const float weight = eval.terminal == TerminalKind::kNonTerminal
+                               ? params.uncertainty_weighting.LeafWeight(eval.error)
+                               : params.uncertainty_weighting.TerminalWeight();
+      stats.AddWeighted(eval.leaf, weight);
+    } else {
+      stats.Add(eval.leaf);
+    }
     if (IsExact(eval.terminal)) {
       stats.bounds = GameResultBounds::Exact(eval.leaf.q, eval.leaf.m);
     }
@@ -142,23 +178,32 @@ struct PuctPolicy {
   // Parent-frame backup for a newly inserted leaf whose first visit was already
   // counted by MakeNodeStats. Exact terminals set proven bounds; repetition
   // draws mark `is_repetition` so DAG policies blend incrementally.
-  static BackupValue MakeInsertedLeafBackup(const VisitValue& value,
-                                            TerminalKind terminal) {
-    return {.value = value.Parent(),
-            .bounds = IsExact(terminal)
-                          ? GameResultBounds::Exact(value.q, value.m).Parent()
+  static BackupValue MakeInsertedLeafBackup(const NodeEval& eval,
+                                            const Params& params) {
+    const float weight =
+        !params.uncertainty_weighting.enabled
+            ? 1.0f
+            : (eval.terminal == TerminalKind::kNonTerminal
+                   ? params.uncertainty_weighting.LeafWeight(eval.error)
+                   : params.uncertainty_weighting.TerminalWeight());
+    return {.value = eval.leaf.Parent(),
+            .bounds = IsExact(eval.terminal)
+                          ? GameResultBounds::Exact(eval.leaf.q, eval.leaf.m)
+                                .Parent()
                           : GameResultBounds{},
             .child_visits = 1,
-            .is_repetition = terminal == TerminalKind::kRepetition};
+            .weight = weight,
+            .is_repetition = eval.terminal == TerminalKind::kRepetition};
   }
   // Updates a materialized terminal node with one visit and returns the
   // parent-frame backup.
-  static BackupValue BackupTerminal(Node<Self>& node) {
+  static BackupValue BackupTerminal(Node<Self>& node, const Params& params) {
     const TerminalKind terminal = node.terminal();
     const VisitValue value = TerminalValue(terminal);
     assert(!IsExact(terminal) ||
            node.stats.bounds == GameResultBounds::Exact(value.q, value.m));
-    return BackupLeaf(node, value, terminal == TerminalKind::kRepetition);
+    return BackupLeaf(node, value, params.uncertainty_weighting.TerminalWeight(),
+                      terminal == TerminalKind::kRepetition, params);
   }
   // If `node` is proven under StickyEndgames, updates it with one visit of its
   // proven value and returns the parent-frame backup.
@@ -166,7 +211,8 @@ struct PuctPolicy {
                                                     const Params& params) {
     const auto value = GetProvenNodeValue(node, params);
     if (!value) return std::nullopt;
-    return BackupLeaf(node, *value, /*is_repetition=*/false);
+    return BackupLeaf(node, *value, params.uncertainty_weighting.TerminalWeight(),
+                      /*is_repetition=*/false, params);
   }
   // Substitutes a parent-frame repetition draw when stepping past an in-search
   // two-fold repetition, unless `backup` is already proven under
@@ -175,9 +221,11 @@ struct PuctPolicy {
                                      float parent_moves_left,
                                      const Params& params) {
     if (params.sticky_endgames && backup.bounds.Proven()) return false;
+    const float weight = backup.weight;
     backup = {.value = {.q = 0.0f, .d = 1.0f, .m = parent_moves_left},
               .bounds = {},
               .child_visits = 0,
+              .weight = weight,
               .is_repetition = true};
     return true;
   }
@@ -241,9 +289,14 @@ struct PuctPolicy {
   // MakeNodeStats at insertion, and non-terminal nodes keep the bounds from
   // their edges.
   static BackupValue BackupLeaf(Node<Self>& node, const VisitValue& value,
-                                bool is_repetition) {
-    node.stats.Add(value);
-    return Self::MakeLeafParentBackup(std::as_const(node), value,
+                                float sample_weight, bool is_repetition,
+                                const Params& params) {
+    if (params.uncertainty_weighting.enabled) {
+      node.stats.AddWeighted(value, sample_weight);
+    } else {
+      node.stats.Add(value);
+    }
+    return Self::MakeLeafParentBackup(std::as_const(node), value, sample_weight,
                                       is_repetition);
   }
   // Clamps `stats.Q()` to `[bounds.lower, bounds.upper]` when StickyEndgames is
@@ -282,9 +335,12 @@ void PuctPolicy<Self>::PickEdgesForBatch(
   const auto tried = node.tried();
   const size_t tried_count = tried.size();
 
-  // Match dag_classic: use completed visits only for `puct_mult` and
-  // `visited_policy`. Safe because unvisited edges cap `in_flight` at 1.
+  // Match dag_classic: use completed visits (or weights when uncertainty
+  // weighting is enabled) only for `puct_mult` and `visited_policy`. Safe
+  // because unvisited edges cap `in_flight` at 1.
+  const bool is_uw_enabled = params.uncertainty_weighting.enabled;
   uint64_t completed_children_visits = 0;
+  double completed_children_weight = 0.0;
   float visited_policy = 0.0f;
   uint32_t leader_visits_count = 0;
   float leader_q = -2.0f;
@@ -292,6 +348,10 @@ void PuctPolicy<Self>::PickEdgesForBatch(
     const uint32_t visits = tried[i].stats.visits;
     if (visits > 0) {
       completed_children_visits += visits;
+      if (is_uw_enabled) {
+        completed_children_weight +=
+            static_cast<double>(tried[i].stats.EffectiveWeight(true));
+      }
       visited_policy += static_cast<float>(edges[i].prior);
       if (!IsProvenLoss(tried[i].stats, params)) {
         const float q = StickyQ(tried[i].stats, params);
@@ -345,13 +405,17 @@ void PuctPolicy<Self>::PickEdgesForBatch(
     }
   }
 
+  const float node_n = is_uw_enabled ? stats.EffectiveWeight(true)
+                                     : static_cast<float>(stats.visits);
   const float cpuct =
       params.cpuct +
       params.cpuct_factor *
-          std::log((stats.visits + params.cpuct_base) / params.cpuct_base);
-  const float puct_mult =
-      cpuct * std::sqrt(static_cast<float>(
-                  std::max<uint64_t>(1, completed_children_visits)));
+          std::log((node_n + params.cpuct_base) / params.cpuct_base);
+  const float children_n =
+      is_uw_enabled
+          ? std::max(1.0f, static_cast<float>(completed_children_weight))
+          : static_cast<float>(std::max<uint64_t>(1, completed_children_visits));
+  const float puct_mult = cpuct * std::sqrt(children_n);
   const float fpu =
       params.fpu_strategy == FpuStrategy::kAbsolute
           ? params.fpu_value
@@ -366,28 +430,46 @@ void PuctPolicy<Self>::PickEdgesForBatch(
                                           edge.stats.M() - 1.0f, stats.M(), q)
                                 : q;
   };
-  const auto visits_started = [](const TriedEdge<Self>& edge) -> uint32_t {
-    return edge.stats.visits + edge.in_flight();
+  const auto started_weight = [&](const TriedEdge<Self>& edge) -> float {
+    return is_uw_enabled
+               ? edge.stats.EffectiveWeight(true) +
+                     static_cast<float>(edge.in_flight())
+               : static_cast<float>(edge.stats.visits + edge.in_flight());
   };
 
   // Per-edge root smart pruning: skip edges that cannot catch the current best
   // move within `remaining_playouts`. Always keep `protected_best_index`.
   uint64_t min_visits_required = 0;
+  float min_weight_required = 0.0f;
   size_t protected_best_index = edge_count;
   if (remaining_playouts < std::numeric_limits<uint64_t>::max() &&
       tried_count > 0) {
     protected_best_index = GetBestMoveIndex(node, params);
-    const uint64_t best_visits = protected_best_index < tried_count
-                                     ? tried[protected_best_index].stats.visits
-                                     : 0;
-    if (best_visits > remaining_playouts) {
-      min_visits_required = best_visits - remaining_playouts;
+    if (is_uw_enabled) {
+      const float best_weight =
+          protected_best_index < tried_count
+              ? tried[protected_best_index].stats.EffectiveWeight(true)
+              : 0.0f;
+      const float max_catchup =
+          static_cast<float>(remaining_playouts) *
+          std::max(1.0f, params.uncertainty_weighting.cap);
+      if (best_weight > max_catchup) {
+        min_weight_required = best_weight - max_catchup;
+      }
+    } else {
+      const uint64_t best_visits =
+          protected_best_index < tried_count
+              ? tried[protected_best_index].stats.visits
+              : 0;
+      if (best_visits > remaining_playouts) {
+        min_visits_required = best_visits - remaining_playouts;
+      }
     }
   }
 
   std::array<float, kMaxEdges> edge_util;
   std::array<float, kMaxEdges> edge_score;
-  std::array<uint32_t, kMaxEdges> edge_started_count;
+  std::array<float, kMaxEdges> edge_started_weight;
   std::array<uint8_t, kMaxEdges> edge_pick_index;
 
   const auto effective_prior = [&](size_t index) -> float {
@@ -399,7 +481,7 @@ void PuctPolicy<Self>::PickEdgesForBatch(
   const auto compute_score = [&](size_t index) -> float {
     return edge_util[index] +
            puct_mult * effective_prior(index) /
-               (1.0f + static_cast<float>(edge_started_count[index]));
+               (1.0f + edge_started_weight[index]);
   };
 
   // Under StickyEndgames, skip proven-lost edges whenever at least one non-lost
@@ -414,7 +496,9 @@ void PuctPolicy<Self>::PickEdgesForBatch(
 
   // Edges beyond `tried_count` start with visits == 0 and util == fpu in
   // descending prior order.
-  const size_t scan_limit = min_visits_required > 0 ? tried_count : edge_count;
+  const size_t scan_limit =
+      (min_visits_required > 0 || min_weight_required > 0.0f) ? tried_count
+                                                              : edge_count;
 
   size_t cached_edge_count = 0;
   const int parent_max_limit = max_limit_io;
@@ -429,8 +513,11 @@ void PuctPolicy<Self>::PickEdgesForBatch(
     int untried_zero_seen_count = 0;
 
     for (size_t i = 0; i < scan_limit; ++i) {
-      if ((min_visits_required > 0 && i != protected_best_index &&
-           tried[i].stats.visits < min_visits_required) ||
+      if ((i != protected_best_index &&
+           ((min_visits_required > 0 &&
+             tried[i].stats.visits < min_visits_required) ||
+            (min_weight_required > 0.0f &&
+             tried[i].stats.EffectiveWeight(true) < min_weight_required))) ||
           (exclude_proven_losses && i < tried_count &&
            IsProvenLoss(tried[i].stats, params))) {
         continue;
@@ -439,10 +526,10 @@ void PuctPolicy<Self>::PickEdgesForBatch(
       if (i >= cached_edge_count) {
         if (i < tried_count) {
           edge_util[i] = edge_utility(tried[i]);
-          edge_started_count[i] = visits_started(tried[i]);
+          edge_started_weight[i] = started_weight(tried[i]);
         } else {
           edge_util[i] = fpu;
-          edge_started_count[i] = 0;
+          edge_started_weight[i] = 0.0f;
         }
         edge_score[i] = compute_score(i);
         edge_pick_index[i] = kUnpicked;
@@ -463,7 +550,7 @@ void PuctPolicy<Self>::PickEdgesForBatch(
 
       // Untried edges share `fpu` and are sorted by PreferOnTie; once we have
       // seen two unstarted untried edges, no later edge can beat second_best.
-      if (i >= tried_count && edge_started_count[i] == 0) {
+      if (i >= tried_count && edge_started_weight[i] == 0.0f) {
         if (++untried_zero_seen_count >= 2) break;
       }
     }
@@ -473,8 +560,7 @@ void PuctPolicy<Self>::PickEdgesForBatch(
     if (second_best_index < edge_count) {
       int estimated_visits_to_change_best = std::numeric_limits<int>::max();
       if (best_without_u < second_best_score) {
-        const float n1 =
-            static_cast<float>(edge_started_count[best_index]) + 1.0f;
+        const float n1 = edge_started_weight[best_index] + 1.0f;
         const float prior = effective_prior(best_index);
         const float raw =
             prior * puct_mult / (second_best_score - best_without_u) - n1 +
@@ -535,7 +621,7 @@ void PuctPolicy<Self>::PickEdgesForBatch(
     }
 
     if (cur_limit > 0) {
-      edge_started_count[best_index] += started_delta;
+      edge_started_weight[best_index] += static_cast<float>(started_delta);
       edge_score[best_index] = compute_score(best_index);
     }
   }
@@ -571,7 +657,11 @@ size_t PuctPolicy<Self>::GetBestMoveIndex(const Node<Self>& node,
                             : EdgeStats{};
     const int outcome =
         params.sticky_endgames && s.bounds.Proven() ? s.bounds.lower : 0;
-    return std::tuple(outcome, -outcome * s.bounds.plies, s.visits,
+    if (params.uncertainty_weighting.enabled) {
+      return std::tuple(outcome, -outcome * s.bounds.plies, uint32_t{0},
+                        s.EffectiveWeight(true), StickyQ(s, params));
+    }
+    return std::tuple(outcome, -outcome * s.bounds.plies, s.visits, 0.0f,
                       StickyQ(s, params));
   };
   // Untried edges share empty stats and are sorted by PreferOnTie, so the first

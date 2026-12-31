@@ -71,10 +71,11 @@ inline bool IsDrawByRule(TerminalKind terminal) {
 }
 
 // Immutable result of evaluating a node: either a terminal kind, or legal moves
-// with priors and the network's leaf value.
+// with priors, the network's leaf value, and optional value error estimate.
 struct NodeEval {
   TerminalKind terminal = TerminalKind::kNonTerminal;
   VisitValue leaf{};
+  float error = 0.0f;
   std::vector<Move> moves;
   std::vector<float> priors;
 };

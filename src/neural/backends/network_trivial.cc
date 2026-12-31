@@ -832,6 +832,7 @@ class TrivialBackend : public Backend {
     }
     if (result.d) *result.d = 0.0f;
     if (result.m) *result.m = 0.0f;
+    if (result.e) *result.e = 0.0f;
     if (!result.p.empty()) {
       ComputePolicy(p, info, params_, pos.legal_moves, result.p,
                     inv_softmax_temp_);
