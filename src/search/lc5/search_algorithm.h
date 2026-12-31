@@ -74,6 +74,10 @@ struct NodeSummary {
   size_t edges = 0;
   uint64_t best_edge_visits = 0;
   uint64_t second_edge_visits = 0;
+  // Minimum additional playouts any non-best move needs to overtake the best
+  // move (in visits when unweighted, or in weight / max(1, cap) under
+  // uncertainty weighting). Used by smart-pruning early stop.
+  uint64_t min_playouts_to_overtake_best = 0;
   Move best_move{};
   // The node's result is proven (and StickyEndgames is enabled).
   bool decided = false;
