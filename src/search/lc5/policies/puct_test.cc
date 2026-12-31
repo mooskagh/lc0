@@ -3371,6 +3371,57 @@ TEST(Lc5PuctTest, UncertaintyWeightingDagTranspositionRefreshUsesMinWeightCap) {
             CentipawnsFromQ(static_cast<float>(expected_e3e6_q)));
 }
 
+TEST(Lc5PuctTest, UncertaintyWeightingMakeNodeSummaryMinPlayoutsToOvertake) {
+  PuctParams uw_params = TestParams();
+  uw_params.uncertainty_weighting.enabled = true;
+  uw_params.uncertainty_weighting.cap = 1.216f;
+
+  PuctParams no_uw_params = uw_params;
+  no_uw_params.uncertainty_weighting.enabled = false;
+
+  // Failure Mode A (contested move): uncertain leader (visits=1000, weight=550)
+  // vs confident rival (visits=450, weight=535).
+  // Under UW, rival needs only ceil((550 - 535) / 1.216) = 13 playouts (NOT
+  // 1000 - 450 = 550), matching PickEdgesForBatch root smart pruning.
+  const Node contested = MakeNode(
+      {.visits = 1451, .weight = 1086.0f, .q = 0.0f},
+      {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.5f)},
+      {{.visits = 1000, .weight = 550.0f, .q = 0.0f},
+       {.visits = 450, .weight = 535.0f, .q = 0.0f}});
+  const NodeSummary contested_uw =
+      TestPolicy::MakeNodeSummary(contested, uw_params);
+  EXPECT_EQ(contested_uw.best_edge_visits, 1000u);
+  EXPECT_EQ(contested_uw.second_edge_visits, 450u);
+  EXPECT_EQ(contested_uw.min_playouts_to_overtake_best, 13u);
+  // Boundary match with PickEdgesForBatch: 13 playouts -> rival unpruned (1),
+  // 12 playouts -> rival pruned (0).
+  EXPECT_EQ(PickOneEdge(contested, uw_params, /*remaining_playouts=*/13), 1u);
+  EXPECT_EQ(PickOneEdge(contested, uw_params, /*remaining_playouts=*/12), 0u);
+
+  // Disabled mode: exact integer visit difference (1000 - 450 = 550).
+  const NodeSummary contested_off =
+      TestPolicy::MakeNodeSummary(contested, no_uw_params);
+  EXPECT_EQ(contested_off.min_playouts_to_overtake_best, 550u);
+
+  // Failure Mode B (locked-move spin): confident leader (visits=1000,
+  // weight=1190) vs uncertain rival (visits=800, weight=440).
+  // Under UW, rival needs ceil((1190 - 440) / 1.216) = 617 playouts (> 300),
+  // matching PickEdgesForBatch pruning rival at remaining=300.
+  const Node locked = MakeNode(
+      {.visits = 1801, .weight = 1631.0f, .q = 0.0f},
+      {MakeEdge(kFileA, 0.5f), MakeEdge(kFileB, 0.5f)},
+      {{.visits = 1000, .weight = 1190.0f, .q = 0.0f},
+       {.visits = 800, .weight = 440.0f, .q = 0.0f}});
+  const NodeSummary locked_uw = TestPolicy::MakeNodeSummary(locked, uw_params);
+  EXPECT_EQ(locked_uw.min_playouts_to_overtake_best, 617u);
+  EXPECT_EQ(PickOneEdge(locked, uw_params, /*remaining_playouts=*/617), 1u);
+  EXPECT_EQ(PickOneEdge(locked, uw_params, /*remaining_playouts=*/616), 0u);
+
+  const NodeSummary locked_off =
+      TestPolicy::MakeNodeSummary(locked, no_uw_params);
+  EXPECT_EQ(locked_off.min_playouts_to_overtake_best, 200u);
+}
+
 }  // namespace
 }  // namespace lczero::lc5
 

@@ -351,8 +351,7 @@ bool SearchSession::ShouldStop(
     return true;
   }
   return budget_update.remaining_visits_estimate &&
-         root.best_edge_visits > root.second_edge_visits &&
-         root.best_edge_visits - root.second_edge_visits >
+         root.min_playouts_to_overtake_best >
              *budget_update.remaining_visits_estimate;
 }
 

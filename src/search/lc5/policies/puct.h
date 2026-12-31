@@ -727,12 +727,34 @@ NodeSummary PuctPolicy<Self>::MakeNodeSummary(const Node<Self>& node,
     return index < tried.size() && IsProvenLoss(tried[index].stats, params);
   };
   const bool exclude_proven_losses = !is_proven_loss(best_index);
+  float second_edge_weight = 0.0f;
   for (size_t i = 0; i < tried.size(); ++i) {
     if (i == best_index || (exclude_proven_losses && is_proven_loss(i))) {
       continue;
     }
     summary.second_edge_visits =
         std::max<uint64_t>(summary.second_edge_visits, tried[i].stats.visits);
+    if (params.uncertainty_weighting.enabled) {
+      second_edge_weight =
+          std::max(second_edge_weight, tried[i].stats.EffectiveWeight(true));
+    }
+  }
+  if (params.uncertainty_weighting.enabled) {
+    const float best_edge_weight =
+        best_index < tried.size() ? tried[best_index].stats.EffectiveWeight(true)
+                                  : 0.0f;
+    if (best_edge_weight > second_edge_weight) {
+      const double gap = static_cast<double>(best_edge_weight) -
+                         static_cast<double>(second_edge_weight);
+      const double max_per_playout =
+          static_cast<double>(std::max(1.0f, params.uncertainty_weighting.cap));
+      summary.min_playouts_to_overtake_best = static_cast<uint64_t>(std::min(
+          std::ceil(gap / max_per_playout),
+          static_cast<double>(std::numeric_limits<uint64_t>::max() / 2)));
+    }
+  } else if (summary.best_edge_visits > summary.second_edge_visits) {
+    summary.min_playouts_to_overtake_best =
+        summary.best_edge_visits - summary.second_edge_visits;
   }
   summary.tried_edges.reserve(tried.size());
   for (const auto& edge : tried) {
