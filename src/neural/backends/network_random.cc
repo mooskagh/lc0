@@ -94,6 +94,11 @@ class RandomNetworkComputation : public NetworkComputation {
            (a / 10000.0f);
   }
 
+  float GetEVal(int sample) const override {
+    if (uniform_mode_) return 0.0f;
+    return (HashCat({inputs_[sample], 5678}) % 10000) / 100000.0f;
+  }
+
  private:
   std::vector<std::uint64_t> inputs_;
   int delay_ms_ = 0;

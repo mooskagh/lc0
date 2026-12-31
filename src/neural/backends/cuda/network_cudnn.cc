@@ -1001,7 +1001,7 @@ class CudnnNetwork : public Network {
     std::lock_guard<std::mutex> lock(inputs_outputs_lock_);
     if (free_inputs_outputs_.empty()) {
       return std::make_unique<InputsOutputs<DataType>>(max_batch_size_, wdl_,
-                                                       moves_left_);
+                                                       false, moves_left_);
     } else {
       std::unique_ptr<InputsOutputs<DataType>> resource =
           std::move(free_inputs_outputs_.front());
@@ -1019,7 +1019,7 @@ class CudnnNetwork : public Network {
   // This function invokes constructor just to please complier and silence
   // warning. Is never called (but compiler thinks that it could).
   void UglyFunctionToSilenceNvccWarning() {
-    InputsOutputs<DataType> io(0, false, false, false);
+    InputsOutputs<DataType> io(0, false, false, false, false);
   }
 
  private:

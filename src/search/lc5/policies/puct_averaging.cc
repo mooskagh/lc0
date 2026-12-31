@@ -42,22 +42,33 @@ struct PuctAveraging : PuctPolicy<PuctAveraging> {
 
   static BackupValue MakeLeafParentBackup(const Node<PuctAveraging>& node,
                                           const VisitValue& value,
+                                          float sample_weight,
                                           bool /*is_repetition*/) {
-    return {.value = value.Parent(), .bounds = node.stats.bounds.Parent()};
+    return {.value = value.Parent(),
+            .bounds = node.stats.bounds.Parent(),
+            .weight = sample_weight};
   }
 
   // Folds `backup` into the node and the edge the visit took, and returns what
   // the parent receives: the value and the node's own bounds.
   static BackupValue BackupThroughEdge(Node<PuctAveraging>& node,
                                        EdgeStats& edge_stats,
-                                       const BackupValue& backup) {
-    node.stats.Add(backup.value);
-    edge_stats.Add(backup.value);
+                                       const BackupValue& backup,
+                                       const Params& params) {
+    if (params.uncertainty_weighting.enabled) {
+      node.stats.AddWeighted(backup.value, backup.weight);
+      edge_stats.AddWeighted(backup.value, backup.weight);
+    } else {
+      node.stats.Add(backup.value);
+      edge_stats.Add(backup.value);
+    }
     TightenEdgeBounds(node, edge_stats, backup.bounds);
-    return {backup.value.Parent(), node.stats.bounds.Parent()};
+    return {.value = backup.value.Parent(),
+            .bounds = node.stats.bounds.Parent(),
+            .weight = backup.weight};
   }
 };
-static_assert(sizeof(TriedEdge<PuctAveraging>) <= 24);
+static_assert(sizeof(TriedEdge<PuctAveraging>) <= 28);
 static_assert(sizeof(Node<PuctAveraging>) == 56);
 static_assert(sizeof(std::pair<const NodeKey, Node<PuctAveraging>>) == 64);
 

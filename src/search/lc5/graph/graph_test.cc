@@ -51,17 +51,23 @@ Move M(File from, File to) {
 struct TestPolicy : PuctPolicy<TestPolicy> {
   static BackupValue MakeLeafParentBackup(const Node<TestPolicy>& node,
                                           const VisitValue& value,
+                                          float sample_weight,
                                           bool /*is_repetition*/) {
-    return {.value = value.Parent(), .bounds = node.stats.bounds.Parent()};
+    return {.value = value.Parent(),
+            .bounds = node.stats.bounds.Parent(),
+            .weight = sample_weight};
   }
 
   static BackupValue BackupThroughEdge(Node<TestPolicy>& node,
                                        EdgeStats& edge_stats,
-                                       const BackupValue& backup) {
+                                       const BackupValue& backup,
+                                       const Params& /*params*/) {
     node.stats.Add(backup.value);
     edge_stats.Add(backup.value);
     TightenEdgeBounds(node, edge_stats, backup.bounds);
-    return {backup.value.Parent(), node.stats.bounds.Parent()};
+    return {.value = backup.value.Parent(),
+            .bounds = node.stats.bounds.Parent(),
+            .weight = backup.weight};
   }
 };
 
@@ -69,7 +75,7 @@ using Graph = GameGraph<TestPolicy>;
 using BatchSelectResult = lc5::BatchSelectResult<TestPolicy>;
 using BatchEdgePick = lc5::BatchEdgePick<TestPolicy>;
 static_assert(std::is_trivially_copyable_v<TriedEdge<TestPolicy>>);
-static_assert(sizeof(TriedEdge<TestPolicy>) == 24);
+static_assert(sizeof(TriedEdge<TestPolicy>) == 28);
 static_assert(sizeof(Node<TestPolicy>) == 56);
 static_assert(sizeof(std::pair<const NodeKey, Node<TestPolicy>>) == 64);
 static_assert(!std::is_default_constructible_v<Node<TestPolicy>>);
@@ -1107,15 +1113,21 @@ TEST(Lc5GraphTest, NonPrefixEdgeReservationExpandsTriedCleanly) {
     }
     static BackupValue MakeLeafParentBackup(const Node<NonPrefixPolicy>& node,
                                             const VisitValue& value,
+                                            float sample_weight,
                                             bool /*is_repetition*/) {
-      return {.value = value.Parent(), .bounds = node.stats.bounds.Parent()};
+      return {.value = value.Parent(),
+              .bounds = node.stats.bounds.Parent(),
+              .weight = sample_weight};
     }
     static BackupValue BackupThroughEdge(Node<NonPrefixPolicy>& node,
                                          EdgeStats& edge_stats,
-                                         const BackupValue& backup) {
+                                         const BackupValue& backup,
+                                         const Params& /*params*/) {
       node.stats.Add(backup.value);
       edge_stats.Add(backup.value);
-      return {backup.value.Parent(), node.stats.bounds.Parent()};
+      return {.value = backup.value.Parent(),
+              .bounds = node.stats.bounds.Parent(),
+              .weight = backup.weight};
     }
   };
   GameGraph<NonPrefixPolicy> graph;
@@ -1169,10 +1181,12 @@ TEST(Lc5GraphTest, CustomNonValueStatsPolicyWorksWithGameGraph) {
       bool is_pin = false;
     };
 
-    static NodeStats MakeNodeStats(const NodeEval& eval) {
+    static NodeStats MakeNodeStats(const NodeEval& eval,
+                                   const Params& /*params*/) {
       return {.sample_count = 1, .is_pinned = IsExact(eval.terminal)};
     }
-    static BackupValue BackupTerminal(Node<CustomPolicy>& node) {
+    static BackupValue BackupTerminal(Node<CustomPolicy>& node,
+                                      const Params& /*params*/) {
       ++node.stats.sample_count;
       return {.is_pin = node.stats.is_pinned};
     }
@@ -1187,7 +1201,8 @@ TEST(Lc5GraphTest, CustomNonValueStatsPolicyWorksWithGameGraph) {
     }
     static BackupValue BackupThroughEdge(Node<CustomPolicy>& node,
                                          EdgeStats& edge_stats,
-                                         const BackupValue& backup) {
+                                         const BackupValue& backup,
+                                         const Params& /*params*/) {
       ++node.stats.sample_count;
       ++edge_stats.traversal_count;
       node.stats.is_pinned |= backup.is_pin;
@@ -1303,16 +1318,22 @@ TEST(Lc5GraphTest, SelectEdgesForBatchReturnsDivergedWithoutReserving) {
     }
     static BackupValue MakeLeafParentBackup(const Node<DivergingPolicy>& node,
                                             const VisitValue& value,
+                                            float sample_weight,
                                             bool /*is_repetition*/) {
-      return {.value = value.Parent(), .bounds = node.stats.bounds.Parent()};
+      return {.value = value.Parent(),
+              .bounds = node.stats.bounds.Parent(),
+              .weight = sample_weight};
     }
     static BackupValue BackupThroughEdge(Node<DivergingPolicy>& node,
                                          EdgeStats& edge_stats,
-                                         const BackupValue& backup) {
+                                         const BackupValue& backup,
+                                         const Params& /*params*/) {
       node.stats.Add(backup.value);
       edge_stats.Add(backup.value);
       TightenEdgeBounds(node, edge_stats, backup.bounds);
-      return {backup.value.Parent(), node.stats.bounds.Parent()};
+      return {.value = backup.value.Parent(),
+              .bounds = node.stats.bounds.Parent(),
+              .weight = backup.weight};
     }
   };
 
@@ -1407,15 +1428,21 @@ TEST(Lc5GraphTest, SelectEdgesForBatchAppliesMixedMultiEdgeReservations) {
     }
     static BackupValue MakeLeafParentBackup(const Node<MixedPicksPolicy>& node,
                                             const VisitValue& value,
+                                            float sample_weight,
                                             bool /*is_repetition*/) {
-      return {.value = value.Parent(), .bounds = node.stats.bounds.Parent()};
+      return {.value = value.Parent(),
+              .bounds = node.stats.bounds.Parent(),
+              .weight = sample_weight};
     }
     static BackupValue BackupThroughEdge(Node<MixedPicksPolicy>& node,
                                          EdgeStats& edge_stats,
-                                         const BackupValue& backup) {
+                                         const BackupValue& backup,
+                                         const Params& /*params*/) {
       node.stats.Add(backup.value);
       edge_stats.Add(backup.value);
-      return {backup.value.Parent(), node.stats.bounds.Parent()};
+      return {.value = backup.value.Parent(),
+              .bounds = node.stats.bounds.Parent(),
+              .weight = backup.weight};
     }
   };
 
@@ -1709,10 +1736,13 @@ TEST(Lc5GraphTest, NodeMoveConstructsDirectlyWithoutDefaultOrMoveAssignStats) {
       NodeStats& operator=(NodeStats&&) = delete;
       int value;
     };
+    struct Params {};
     struct EdgeStats {
       uint32_t visits = 0;
     };
-    static NodeStats MakeNodeStats(const NodeEval&) { return NodeStats(42); }
+    static NodeStats MakeNodeStats(const NodeEval&, const Params&) {
+      return NodeStats(42);
+    }
   };
   using MoveOnlyNode = Node<MoveConstructOnlyPolicy>;
   static_assert(

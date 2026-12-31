@@ -98,6 +98,27 @@ const OptionId kPriorDampFloor{
     "prior-damp-floor", "PriorDampFloor",
     "Minimum multiplier applied to a damped child prior so exploration is "
     "never hard-zeroed."};
+const OptionId kUseUncertaintyWeighting{
+    "use-uncertainty-weighting", "UseUncertaintyWeighting",
+    "Enable uncertainty weighting in MCTS. Uses a logistic function to convert "
+    "network value error into a per-visit weight factor."};
+const OptionId kUncertaintyWeightingMidPoint{
+    "uncertainty-weighting-mid-point", "UncertaintyWeightingMidPoint",
+    "The mid point of the logistic function, subtracted from sqrt(error)."};
+const OptionId kUncertaintyWeightingMinusExponent{
+    "uncertainty-weighting-minus-exponent", "UncertaintyWeightingMinusExponent",
+    "Minus exponent in the logistic function multiplying (sqrt(error) - "
+    "mid_point)."};
+const OptionId kUncertaintyWeightingScale{
+    "uncertainty-weighting-scale", "UncertaintyWeightingScale",
+    "Numerator in the uncertainty weighting logistic function."};
+const OptionId kUncertaintyWeightingBase{
+    "uncertainty-weighting-base", "UncertaintyWeightingBase",
+    "Base added to the uncertainty weighting logistic function output."};
+const OptionId kUncertaintyWeightingCap{
+    "uncertainty-weighting-cap", "UncertaintyWeightingCap",
+    "Maximum value of uncertainty weighting, also used for non-network "
+    "evaluations such as terminals and proven bounds."};
 
 }  // namespace
 
@@ -130,6 +151,15 @@ void PuctParams::Populate(OptionsParser* options) {
   options->Add<IntOption>(kPriorDampMinVisits, 1, 10000) = pd.min_visits;
   options->Add<FloatOption>(kPriorDampRampK, 0.0f, 10000.0f) = pd.ramp_k;
   options->Add<FloatOption>(kPriorDampFloor, 0.0f, 1.0f) = pd.floor;
+  const auto& uw = defaults.uncertainty_weighting;
+  options->Add<BoolOption>(kUseUncertaintyWeighting) = uw.enabled;
+  options->Add<FloatOption>(kUncertaintyWeightingMidPoint, 0.0f, 1.0f) =
+      uw.mid_point;
+  options->Add<FloatOption>(kUncertaintyWeightingMinusExponent, 0.0f,
+                            1000000.0f) = uw.minus_exponent;
+  options->Add<FloatOption>(kUncertaintyWeightingScale, 0.0f, 10.0f) = uw.scale;
+  options->Add<FloatOption>(kUncertaintyWeightingBase, 0.0f, 10.0f) = uw.base;
+  options->Add<FloatOption>(kUncertaintyWeightingCap, 0.0f, 10.0f) = uw.cap;
 }
 
 PuctParams PuctParams::FromOptions(const OptionsDict& options,
@@ -153,12 +183,20 @@ PuctParams PuctParams::FromOptions(const OptionsDict& options,
            .scaled_factor = options.Get<float>(kMovesLeftScaledFactor),
            .quadratic_factor = options.Get<float>(kMovesLeftQuadraticFactor)},
       .sticky_endgames = options.Get<bool>(kStickyEndgames),
-      .prior_damping = {
-          .beta = options.Get<float>(kPriorDampBeta),
-          .margin = options.Get<float>(kPriorDampMargin),
-          .min_visits = options.Get<int>(kPriorDampMinVisits),
-          .ramp_k = options.Get<float>(kPriorDampRampK),
-          .floor = options.Get<float>(kPriorDampFloor)}};
+      .prior_damping =
+          {.beta = options.Get<float>(kPriorDampBeta),
+           .margin = options.Get<float>(kPriorDampMargin),
+           .min_visits = options.Get<int>(kPriorDampMinVisits),
+           .ramp_k = options.Get<float>(kPriorDampRampK),
+           .floor = options.Get<float>(kPriorDampFloor)},
+      .uncertainty_weighting = {
+          .enabled = options.Get<bool>(kUseUncertaintyWeighting),
+          .mid_point = options.Get<float>(kUncertaintyWeightingMidPoint),
+          .minus_exponent =
+              options.Get<float>(kUncertaintyWeightingMinusExponent),
+          .scale = options.Get<float>(kUncertaintyWeightingScale),
+          .base = options.Get<float>(kUncertaintyWeightingBase),
+          .cap = options.Get<float>(kUncertaintyWeightingCap)}};
 }
 
 float PuctParams::MovesLeft::Utility(float child_m, float node_m,

@@ -598,6 +598,9 @@ void Lc0exCudaBackendComputation::ComputeBlocking() {
     if (entry.result.m) {
       *entry.result.m = mlh.empty() ? 0.0f : mlh[sample];
     }
+    if (entry.result.e) {
+      *entry.result.e = 0.0f;
+    }
   }
 }
 
