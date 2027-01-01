@@ -88,6 +88,7 @@ inline void DetectTerminal(const Position& position, bool is_root,
                            NodeEval& eval_out) {
   eval_out.terminal = TerminalKind::kNonTerminal;
   eval_out.leaf = {};
+  eval_out.error = 0.0f;
   eval_out.moves.clear();
   eval_out.priors.clear();
   const ChessBoard& board = position.GetBoard();

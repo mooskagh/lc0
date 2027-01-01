@@ -363,6 +363,18 @@ TEST(Lc5GraphTest, TerminalHelpersAndDetectTerminal) {
   const NodeEval rep_root = DetectTerminal(three_fold, /*is_root=*/true);
   EXPECT_EQ(rep_root.terminal, TerminalKind::kNonTerminal);
   EXPECT_EQ(rep_root.moves.size(), 20u);
+
+  // Reusing a NodeEval across leaves must clear stale error values for both
+  // non-terminal and terminal positions.
+  NodeEval reused;
+  reused.error = 0.42f;
+  DetectTerminal(start, /*is_root=*/false, reused);
+  EXPECT_EQ(reused.terminal, TerminalKind::kNonTerminal);
+  EXPECT_EQ(reused.error, 0.0f);
+  reused.error = 0.75f;
+  DetectTerminal(checkmate, /*is_root=*/false, reused);
+  EXPECT_EQ(reused.terminal, TerminalKind::kCheckmate);
+  EXPECT_EQ(reused.error, 0.0f);
 }
 
 TEST(Lc5GraphTest, ReadNodeReadsPresentAndAbsentNodes) {
