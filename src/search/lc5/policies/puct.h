@@ -800,14 +800,21 @@ NodeSummary PuctPolicy<Self>::MakeNodeSummary(const Node<Self>& node,
     summary.min_playouts_to_overtake_best =
         summary.best_edge_visits - summary.second_edge_visits;
   }
+  const bool is_minimax_active =
+      Self::kSupportsImplicitMinimax && params.implicit_minimax.alpha > 0.0f;
   summary.tried_edges.reserve(tried.size());
   for (const auto& edge : tried) {
     const float wl = StickyQ(edge.stats, params);
     const float d = params.sticky_endgames && edge.stats.bounds.Proven()
                         ? (edge.stats.bounds.lower == 0 ? 1.0f : 0.0f)
                         : edge.stats.D();
-    summary.tried_edges.push_back(
-        {.visits = edge.stats.visits, .wl = wl, .d = d});
+    const bool has_mm_wl = is_minimax_active && edge.stats.visits > 0;
+    const float mm_wl = has_mm_wl ? StickyMinimaxQ(edge.stats, params) : wl;
+    summary.tried_edges.push_back({.visits = edge.stats.visits,
+                                   .wl = wl,
+                                   .d = d,
+                                   .mm_wl = mm_wl,
+                                   .has_mm_wl = has_mm_wl});
   }
   return summary;
 }

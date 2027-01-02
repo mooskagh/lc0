@@ -67,6 +67,11 @@ class Settings {
   int rule50_key_threshold() const { return rule50_key_threshold_; }
   int64_t move_overhead_ms() const { return move_overhead_ms_; }
   float smart_pruning_factor() const { return smart_pruning_factor_; }
+  bool is_tm_vigilance_enabled() const { return is_tm_vigilance_enabled_; }
+  float tm_minimax_alarm_weight() const { return tm_minimax_alarm_weight_; }
+  float tm_falling_eval_weight() const { return tm_falling_eval_weight_; }
+  float tm_dead_draw_discount() const { return tm_dead_draw_discount_; }
+  float tm_decisive_win_q() const { return tm_decisive_win_q_; }
   bool is_abort_round_on_ooo() const { return is_abort_round_on_ooo_; }
 
  private:
@@ -75,6 +80,11 @@ class Settings {
   int rule50_key_threshold_;
   int64_t move_overhead_ms_;
   float smart_pruning_factor_;
+  bool is_tm_vigilance_enabled_;
+  float tm_minimax_alarm_weight_;
+  float tm_falling_eval_weight_;
+  float tm_dead_draw_discount_;
+  float tm_decisive_win_q_;
   bool is_abort_round_on_ooo_;
 };
 

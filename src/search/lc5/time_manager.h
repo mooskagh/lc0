@@ -51,6 +51,9 @@ class TimeManager {
     // Expected win-loss in [-1, 1] (higher is better for root).
     float wl = 0.0f;
     float d = 0.0f;  // Draw probability in [0, 1].
+    // Implicit-minimax win-loss in [-1, 1] (valid when `has_mm_wl` is true).
+    float mm_wl = 0.0f;
+    bool has_mm_wl = false;
   };
 
   struct Config {
@@ -58,6 +61,13 @@ class TimeManager {
     // Remaining visits are divided by this when deciding whether the best
     // root move can still be overtaken; 0 disables smart pruning.
     float smart_pruning_factor = 1.33f;
+    // Tactical-vigilance time management extensions; when false, behavior is
+    // bit-identical to the baseline adaptive pacing controller.
+    bool is_vigilance_enabled = true;
+    float minimax_alarm_weight = 0.50f;
+    float falling_eval_weight = 0.60f;
+    float dead_draw_discount = 0.35f;
+    float decisive_win_q = 0.68f;
   };
   using Clock = std::chrono::steady_clock;
 
@@ -137,46 +147,60 @@ class TimeManager {
       bool is_initialized = false;
     };
 
-    MoveBudget(Mode mode, TimeManager* manager, Clock::time_point start_time,
-               Clock::time_point hard_deadline, int64_t hard_cap_ms,
-               double fair_move_ms, double nom_target_base_ms,
-               int64_t sp_tolerance_ms, float smart_pruning_factor)
+    struct DifficultyResult {
+      double multiplier = 1.0;
+      bool is_q_overturn = false;
+      bool is_sp_vetoed = false;
+      float minimax_alarm = 0.0f;
+    };
+
+    MoveBudget(Mode mode, TimeManager* manager, Config config,
+               bool is_black_to_move, std::optional<float> prev_move_best_wl,
+               Clock::time_point start_time, Clock::time_point hard_deadline,
+               int64_t hard_cap_ms, double fair_move_ms,
+               double nom_target_base_ms, int64_t sp_tolerance_ms)
         : mode_(mode),
           manager_(manager),
+          config_(config),
+          is_black_to_move_(is_black_to_move),
+          prev_move_best_wl_(prev_move_best_wl),
           start_time_(start_time),
           hard_deadline_(hard_deadline),
           hard_cap_ms_(hard_cap_ms),
           fair_move_ms_(fair_move_ms),
           nom_target_base_ms_(nom_target_base_ms),
-          sp_tolerance_ms_(sp_tolerance_ms),
-          smart_pruning_factor_(smart_pruning_factor) {}
+          sp_tolerance_ms_(sp_tolerance_ms) {}
 
+    void RecordLastBestWl(std::span<const RootEdgeSummary> tried_edges);
     void UpdateBatchEma(std::span<const RootEdgeSummary> tried_edges);
-    double ComputeDifficultyMultiplier(const SearchProgress& progress,
-                                       int64_t elapsed_ms,
-                                       bool& is_q_overturn_out);
+    DifficultyResult ComputeDifficultyMultiplier(
+        const SearchProgress& progress, int64_t elapsed_ms);
     std::optional<uint64_t> ComputeRemainingVisitsEstimate(
         const SearchProgress& progress, Clock::time_point now,
         Clock::time_point target_deadline, int64_t elapsed_ms,
-        bool is_q_overturn);
+        bool is_q_overturn, bool is_sp_vetoed);
 
     Mode mode_ = Mode::kUnbounded;
     // Non-null only for an unfinished timed-game budget (kFirstMove or
     // kAdaptive).
     ManagerRef manager_;
+    Config config_{};
+    bool is_black_to_move_ = false;
+    std::optional<float> prev_move_best_wl_;
     Clock::time_point start_time_{};
     std::optional<Clock::time_point> hard_deadline_;
     int64_t hard_cap_ms_ = 0;
     double fair_move_ms_ = 0.0;
     double nom_target_base_ms_ = 0.0;
     int64_t sp_tolerance_ms_ = 0;
-    float smart_pruning_factor_ = 0.0f;
 
     // Per-move dynamic state (accessed on the controller thread only).
     std::optional<Clock::time_point> first_visit_time_;
     std::vector<EdgeEmaState> edge_states_;
     std::optional<size_t> initial_best_edge_index_;
     bool is_leader_flipped_ = false;
+    std::optional<float> last_best_wl_;
+    std::optional<int64_t> overtime_deadline_ms_;
   };
 
   TimeManager();
@@ -197,6 +221,8 @@ class TimeManager {
   bool is_first_move_of_game_ = true;
   double log_pace_ = 0.0;
   double ema_nps_ = 0.0;
+  std::optional<float> prev_move_best_wl_;
+  bool prev_move_is_black_to_move_ = false;
 };
 
 }  // namespace lc5

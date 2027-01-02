@@ -284,7 +284,11 @@ void SearchSession::RunControllerWorkerBlocking() {
     root_edges.clear();
     root_edges.reserve(root.tried_edges.size());
     for (const NodeSummary::Edge& edge : root.tried_edges) {
-      root_edges.push_back({.visits = edge.visits, .wl = edge.wl, .d = edge.d});
+      root_edges.push_back({.visits = edge.visits,
+                            .wl = edge.wl,
+                            .d = edge.d,
+                            .mm_wl = edge.mm_wl,
+                            .has_mm_wl = edge.has_mm_wl});
     }
     const TimeManager::BudgetUpdate budget_update =
         time_budget_.Update({.reused_root_visits_count = root_visits_at_start_,

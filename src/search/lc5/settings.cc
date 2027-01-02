@@ -72,6 +72,23 @@ const OptionId kSmartPruningFactor{
     "smart-pruning-factor", "SmartPruningFactor",
     "Stop early once the best root move cannot be overtaken by the remaining "
     "visits divided by this factor. 0 disables it."};
+const OptionId kTmVigilanceEnabled{
+    "tm-vigilance-enabled", "TmVigilanceEnabled",
+    "Enable tactical-vigilance time management extensions (minimax-disagreement "
+    "watchdog, signed falling-eval, asymmetric conversion, and dead-draw "
+    "banking)."};
+const OptionId kTmMinimaxAlarmWeight{
+    "tm-minimax-alarm-weight", "TmMinimaxAlarmWeight",
+    "Log-multiplier weight for the root implicit-minimax disagreement alarm."};
+const OptionId kTmFallingEvalWeight{
+    "tm-falling-eval-weight", "TmFallingEvalWeight",
+    "Log-multiplier weight for signed cross-move and in-move falling eval."};
+const OptionId kTmDeadDrawDiscount{
+    "tm-dead-draw-discount", "TmDeadDrawDiscount",
+    "Log-multiplier discount applied on safe high-draw positions to bank clock."};
+const OptionId kTmDecisiveWinQ{
+    "tm-decisive-win-q", "TmDecisiveWinQ",
+    "Positive WL threshold above which winning positions begin trimming time."};
 const OptionId kAbortRoundOnOoo{
     "abort-round-on-ooo", "AbortRoundOnOoo",
     "Abort remaining sibling visits in the parent batch-pick round when a "
@@ -111,6 +128,11 @@ void Settings::Populate(OptionsParser* options) {
   options->Add<FloatOption>(kMaxOutOfOrderEvalsFactor, 0.0f, 100.0f) = 2.4f;
   options->Add<IntOption>(kMoveOverhead, 0, 100000000) = 200;
   options->Add<FloatOption>(kSmartPruningFactor, 0.0f, 10.0f) = 1.33f;
+  options->Add<BoolOption>(kTmVigilanceEnabled) = true;
+  options->Add<FloatOption>(kTmMinimaxAlarmWeight, 0.0f, 3.0f) = 0.50f;
+  options->Add<FloatOption>(kTmFallingEvalWeight, 0.0f, 3.0f) = 0.60f;
+  options->Add<FloatOption>(kTmDeadDrawDiscount, 0.0f, 2.0f) = 0.35f;
+  options->Add<FloatOption>(kTmDecisiveWinQ, 0.30f, 1.0f) = 0.68f;
   options->Add<BoolOption>(kAbortRoundOnOoo) = true;
 }
 
@@ -131,6 +153,11 @@ Settings::Settings(const OptionsDict& options)
       rule50_key_threshold_(options.Get<int>(kRule50KeyThreshold)),
       move_overhead_ms_(options.Get<int>(kMoveOverhead)),
       smart_pruning_factor_(options.Get<float>(kSmartPruningFactor)),
+      is_tm_vigilance_enabled_(options.Get<bool>(kTmVigilanceEnabled)),
+      tm_minimax_alarm_weight_(options.Get<float>(kTmMinimaxAlarmWeight)),
+      tm_falling_eval_weight_(options.Get<float>(kTmFallingEvalWeight)),
+      tm_dead_draw_discount_(options.Get<float>(kTmDeadDrawDiscount)),
+      tm_decisive_win_q_(options.Get<float>(kTmDecisiveWinQ)),
       is_abort_round_on_ooo_(options.Get<bool>(kAbortRoundOnOoo)) {}
 
 Settings::Resolved Settings::Resolve(const BackendAttributes& backend) const {

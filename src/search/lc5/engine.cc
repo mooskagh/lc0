@@ -110,7 +110,12 @@ void Lc5Engine::StartSearch(const GoParams& params) {
   const auto start = clock_start.value_or(std::chrono::steady_clock::now());
   auto time_budget = time_manager_.StartMove(
       {.move_overhead_ms = settings.move_overhead_ms(),
-       .smart_pruning_factor = settings.smart_pruning_factor()},
+       .smart_pruning_factor = settings.smart_pruning_factor(),
+       .is_vigilance_enabled = settings.is_tm_vigilance_enabled(),
+       .minimax_alarm_weight = settings.tm_minimax_alarm_weight(),
+       .falling_eval_weight = settings.tm_falling_eval_weight(),
+       .dead_draw_discount = settings.tm_dead_draw_discount(),
+       .decisive_win_q = settings.tm_decisive_win_q()},
       params, root.history.Last().IsBlackToMove(),
       root.history.Last().GetGamePly(), start);
   const NodeKey root_key = root.key;

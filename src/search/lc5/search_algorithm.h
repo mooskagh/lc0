@@ -70,6 +70,9 @@ struct NodeSummary {
     // Expected win-loss in [-1, 1] (higher is better for side to move).
     float wl = 0.0f;
     float d = 0.0f;  // Draw probability in [0, 1].
+    // Implicit-minimax win-loss in [-1, 1] (valid when `has_mm_wl` is true).
+    float mm_wl = 0.0f;
+    bool has_mm_wl = false;
   };
 
   bool materialized = false;
